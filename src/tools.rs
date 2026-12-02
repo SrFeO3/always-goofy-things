@@ -256,11 +256,15 @@ pub fn get_tool_definitions(
             "type": "function",
             "function": {
                 "name": "list_directory",
-                "description": "List files and directories in a given directory (non-recursive). Use this tool to explore the project structure before reading or editing files.",
+                "description": "List files and directories in a directory. Results are sorted by path and capped; when truncated, continue with the returned `next_offset` or narrow the path.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string", "description": "Path relative to the workspace root. Do not start with '/' or '../'." },
+                        "recursive": { "type": "boolean", "default": false, "description": "Descend into subdirectories (like ls -R)." },
+                        "include_hidden": { "type": "boolean", "default": false, "description": "Include dot-entries such as .git and .env (like ls -a)." },
+                        "offset": { "type": "integer", "default": 0, "description": "Number of entries to skip (for pagination)." },
+                        "limit": { "type": "integer", "default": 200, "description": "Maximum entries to return (1-1000)." }
                     },
                     "required": ["path"]
                 }
@@ -461,7 +465,7 @@ where
         "write_file" => execute_write_file(args),
         "str_replace_editor" => execute_str_replace(args),
         "grep_search" => execute_grep_search(args).await,
-        "list_directory" => execute_list_directory(args),
+        "list_directory" => execute_list_directory(args, context.max_result_bytes),
         "execute_bash" => execute_bash(args).await,
         "fetch_web" => execute_fetch_web(args).await,
         "data_search" => {
@@ -1373,38 +1377,218 @@ fn try_fuzzy_replace(
     }))
 }
 
-fn execute_list_directory(args: &serde_json::Value) -> Result<serde_json::Value> {
+const LIST_DIR_DEFAULT_LIMIT: usize = 200;
+const LIST_DIR_MAX_LIMIT: usize = 1000;
+/// Safety cap on entries examined per call, bounding pathological trees.
+const LIST_DIR_MAX_VISITED: usize = 100_000;
+/// Longest possible truncation hint (max u64 offset digits), reserved when
+/// enforcing `--max-tool-result-bytes`.
+const LIST_DIR_HINT_RESERVE: &str =
+    "Results truncated; continue with offset=18446744073709551615 or narrow the path.";
+
+/// DFS pre-order accumulator for `list_directory`. Children are visited in
+/// name order at each level, so the output is sorted by relative path.
+struct ListWalk {
+    include_hidden: bool,
+    recursive: bool,
+    offset: usize,
+    limit: usize,
+    /// Filtered entries seen so far (used to apply `offset`).
+    index: usize,
+    /// Directory entries examined (bounds work on huge trees).
+    visited: usize,
+    hit_cap: bool,
+    entries: Vec<serde_json::Value>,
+}
+
+impl ListWalk {
+    /// True once `limit + 1` entries are buffered (enough to report truncation)
+    /// or the visited cap was hit.
+    fn has_enough(&self) -> bool {
+        self.entries.len() > self.limit || self.hit_cap
+    }
+
+    /// Recursively walk `dir`. When `strict` is set (the top-level call), read
+    /// errors are returned; deeper unreadable entries are skipped so a single
+    /// permission error does not discard the whole listing.
+    fn walk(&mut self, dir: &Path, prefix: &str, strict: bool) -> Result<()> {
+        if self.has_enough() {
+            return Ok(());
+        }
+
+        let read_dir = match fs::read_dir(dir) {
+            Ok(read_dir) => read_dir,
+            Err(_) if strict => {
+                return Err(anyhow!("[DIRECTORY_READ_FAILED] Could not read directory."));
+            }
+            Err(_) => return Ok(()),
+        };
+
+        let mut children = Vec::new();
+        for entry in read_dir {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) if strict => {
+                    return Err(anyhow!(
+                        "[DIRECTORY_READ_FAILED] Could not read directory entry."
+                    ));
+                }
+                Err(_) => continue,
+            };
+            self.visited += 1;
+            if self.visited > LIST_DIR_MAX_VISITED {
+                self.hit_cap = true;
+                return Ok(());
+            }
+            if !self.include_hidden && entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            children.push(entry);
+        }
+        children.sort_by_key(|a| a.file_name());
+
+        for entry in children {
+            let name = entry.file_name();
+            let rel = format!("{}{}", prefix, name.to_string_lossy());
+            let is_dir = match entry.file_type() {
+                Ok(file_type) => file_type.is_dir(),
+                Err(_) if strict => {
+                    return Err(anyhow!(
+                        "[DIRECTORY_READ_FAILED] Could not read entry type."
+                    ));
+                }
+                Err(_) => continue,
+            };
+            // Size is only meaningful for files; directories omit it.
+            let size = if is_dir {
+                None
+            } else {
+                match entry.metadata() {
+                    Ok(metadata) => Some(metadata.len()),
+                    Err(_) if strict => {
+                        return Err(anyhow!(
+                            "[DIRECTORY_READ_FAILED] Could not read file metadata."
+                        ));
+                    }
+                    Err(_) => continue,
+                }
+            };
+
+            if self.index >= self.offset {
+                let mut item = json!({
+                    "name": rel.clone(),
+                    "type": if is_dir { "directory" } else { "file" },
+                });
+                if let Some(size) = size {
+                    item["size"] = json!(size);
+                }
+                self.entries.push(item);
+            }
+            self.index += 1;
+            if self.has_enough() {
+                return Ok(());
+            }
+            // Symlinked directories report as files and are never followed,
+            // which also prevents traversal cycles.
+            if self.recursive && is_dir {
+                self.walk(&entry.path(), &format!("{}/", rel), false)?;
+                if self.has_enough() {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn execute_list_directory(
+    args: &serde_json::Value,
+    max_result_bytes: usize,
+) -> Result<serde_json::Value> {
     let path = args["path"]
         .as_str()
         .ok_or_else(|| anyhow!("[MISSING_PARAMETER] path is required"))?;
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(path).map_err(|e| {
-        anyhow!(
-            "[DIRECTORY_READ_FAILED] Could not read directory '{}': {}",
-            path,
-            e
-        )
-    })? {
-        let entry = entry.map_err(|e| {
-            anyhow!(
-                "[DIRECTORY_READ_FAILED] Error reading entry in '{}': {}",
-                path,
-                e
-            )
-        })?;
-        let file_type = entry
-            .file_type()
-            .map_err(|e| anyhow!("[DIRECTORY_READ_FAILED] Error getting file type: {}", e))?;
-        let metadata = entry
-            .metadata()
-            .map_err(|e| anyhow!("[DIRECTORY_READ_FAILED] Error getting metadata: {}", e))?;
-        entries.push(json!({
-           "name": entry.file_name().to_string_lossy(),
-           "type": if file_type.is_dir() { "directory" } else { "file" },
-           "size": metadata.len()
-        }));
+    let include_hidden = args["include_hidden"].as_bool().unwrap_or(false);
+    let recursive = args["recursive"].as_bool().unwrap_or(false);
+    let offset = usize::try_from(args["offset"].as_u64().unwrap_or(0)).unwrap_or(usize::MAX);
+    let limit = args["limit"]
+        .as_u64()
+        .unwrap_or(LIST_DIR_DEFAULT_LIMIT as u64)
+        .clamp(1, LIST_DIR_MAX_LIMIT as u64) as usize;
+
+    let mut walk = ListWalk {
+        include_hidden,
+        recursive,
+        offset,
+        limit,
+        index: 0,
+        visited: 0,
+        hit_cap: false,
+        entries: Vec::new(),
+    };
+    walk.walk(Path::new(path), "", true)?;
+
+    let mut entries = walk.entries;
+    let mut truncated = entries.len() > limit || walk.hit_cap;
+    entries.truncate(limit);
+
+    // Final guard: keep the serialized result within --max-tool-result-bytes.
+    if max_result_bytes > 0 {
+        let base = serde_json::to_vec(&json!({
+            "path": path,
+            "entries": [],
+            "truncated": true,
+            "next_offset": u64::MAX,
+            "hint": LIST_DIR_HINT_RESERVE,
+        }))
+        .map(|v| v.len())
+        .unwrap_or(0);
+        let mut budget = max_result_bytes.saturating_sub(base);
+        let mut keep = 0;
+        for entry in &entries {
+            let len = serde_json::to_vec(entry).map(|v| v.len()).unwrap_or(0) + 1;
+            if len > budget {
+                break;
+            }
+            budget -= len;
+            keep += 1;
+        }
+        if keep < entries.len() {
+            // Always keep one entry so a caller can make progress.
+            let new_len = keep.max(1);
+            let trimmed = new_len < entries.len();
+            entries.truncate(new_len);
+            if trimmed {
+                truncated = true;
+            }
+        }
     }
-    Ok(json!({ "path": path, "entries": entries }))
+
+    let next_offset = if truncated && !entries.is_empty() {
+        Some(offset.saturating_add(entries.len()))
+    } else {
+        None
+    };
+
+    let mut result = serde_json::Map::new();
+    result.insert("path".to_string(), json!(path));
+    result.insert("entries".to_string(), json!(entries));
+    result.insert("truncated".to_string(), json!(truncated));
+    if let Some(next_offset) = next_offset {
+        result.insert("next_offset".to_string(), json!(next_offset));
+        result.insert(
+            "hint".to_string(),
+            json!(format!(
+                "Results truncated; continue with offset={next_offset} or narrow the path."
+            )),
+        );
+    } else if truncated {
+        result.insert(
+            "hint".to_string(),
+            json!("Listing too large; narrow the path."),
+        );
+    }
+    Ok(json!(result))
 }
 
 /// Execution gate for `grep -E` patterns: a shallow allow-list of literals

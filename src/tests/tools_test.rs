@@ -499,7 +499,7 @@ fn test_fuzzy_vs_report_gap_analysis() {
 #[test]
 fn test_list_directory() {
     // Test directory listing for the project root
-    let res = execute_list_directory(&json!({ "path": "." })).unwrap();
+    let res = execute_list_directory(&json!({ "path": "." }), 0).unwrap();
     let entries: Vec<&str> = res["entries"]
         .as_array()
         .unwrap()
@@ -508,6 +508,204 @@ fn test_list_directory() {
         .collect();
     assert!(entries.contains(&"src"));
     assert!(entries.contains(&"Cargo.toml") || entries.contains(&"Cargo.lock"));
+}
+
+fn list_names(res: &serde_json::Value) -> Vec<String> {
+    res["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn test_list_directory_hidden_and_sorted() {
+    let dir = get_temp_path("ls_hidden");
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("b.txt"), "b").unwrap();
+    fs::write(dir.join("a.txt"), "a").unwrap();
+    fs::write(dir.join(".hidden"), "h").unwrap();
+
+    let res = execute_list_directory(&json!({ "path": dir.to_str().unwrap() }), 0).unwrap();
+    assert_eq!(list_names(&res), vec!["a.txt", "b.txt", "sub"]);
+    assert_eq!(res["truncated"], false);
+    assert!(res.get("hint").is_none());
+
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "include_hidden": true }),
+        0,
+    )
+    .unwrap();
+    assert!(list_names(&res).contains(&".hidden".to_string()));
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn test_list_directory_pagination() {
+    let dir = get_temp_path("ls_page");
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..5 {
+        fs::write(dir.join(format!("f{i}.txt")), "x").unwrap();
+    }
+
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "offset": 2, "limit": 2 }),
+        0,
+    )
+    .unwrap();
+    assert_eq!(list_names(&res), vec!["f2.txt", "f3.txt"]);
+    assert_eq!(res["truncated"], true);
+    assert_eq!(res["next_offset"], json!(4));
+    assert!(res.get("hint").is_some());
+
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "offset": 4, "limit": 2 }),
+        0,
+    )
+    .unwrap();
+    assert_eq!(list_names(&res), vec!["f4.txt"]);
+    assert_eq!(res["truncated"], false);
+    assert!(res.get("next_offset").is_none());
+
+    // An offset past the end yields an empty, non-truncated page.
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "offset": 10, "limit": 2 }),
+        0,
+    )
+    .unwrap();
+    assert!(list_names(&res).is_empty());
+    assert_eq!(res["truncated"], false);
+    assert!(res.get("next_offset").is_none());
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn test_list_directory_recursive() {
+    let dir = get_temp_path("ls_rec");
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("top.txt"), "t").unwrap();
+    fs::write(dir.join("sub").join("deep.txt"), "d").unwrap();
+
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "recursive": true }),
+        0,
+    )
+    .unwrap();
+    assert_eq!(list_names(&res), vec!["sub", "sub/deep.txt", "top.txt"]);
+    let sub = res["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "sub")
+        .unwrap();
+    assert_eq!(sub["type"], "directory");
+    assert!(sub.get("size").is_none(), "directories omit size");
+    let deep = res["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "sub/deep.txt")
+        .unwrap();
+    assert!(deep.get("size").is_some(), "files carry size");
+    assert_eq!(res["truncated"], false);
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_list_directory_does_not_follow_symlinked_dirs() {
+    let dir = get_temp_path("ls_link");
+    fs::create_dir_all(dir.join("real")).unwrap();
+    fs::write(dir.join("real").join("inner.txt"), "x").unwrap();
+    std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
+
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "recursive": true }),
+        0,
+    )
+    .unwrap();
+    let names = list_names(&res);
+    let link = res["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "link")
+        .unwrap();
+    assert_eq!(link["type"], "file", "symlinked dir must not be followed");
+    assert!(!names.contains(&"link/inner.txt".to_string()));
+    assert_eq!(names.iter().filter(|n| *n == "real/inner.txt").count(), 1);
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn test_list_directory_respects_max_result_bytes() {
+    let dir = get_temp_path("ls_bytes");
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..30 {
+        fs::write(dir.join(format!("entry_{i:02}.txt")), "x").unwrap();
+    }
+
+    let full = execute_list_directory(&json!({ "path": dir.to_str().unwrap() }), 0).unwrap();
+    assert_eq!(full["entries"].as_array().unwrap().len(), 30);
+    assert_eq!(full["truncated"], false);
+
+    let capped = execute_list_directory(&json!({ "path": dir.to_str().unwrap() }), 400).unwrap();
+    let kept = capped["entries"].as_array().unwrap().len();
+    assert!(kept > 0 && kept < 30, "should trim entries: {kept}");
+    assert_eq!(capped["truncated"], true);
+    assert_eq!(capped["next_offset"], json!(kept));
+    assert!(capped.get("hint").is_some());
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn test_list_directory_missing_path_is_generic() {
+    let missing = format!("./tmp/agt_missing_ls_{}", std::process::id());
+    let err = execute_list_directory(&json!({ "path": missing }), 0)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("[DIRECTORY_READ_FAILED]"), "{err}");
+    assert!(!err.contains(&missing), "must not leak the path: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_list_directory_recursive_skips_unreadable_subdir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = get_temp_path("ls_perm");
+    fs::create_dir_all(dir.join("ok")).unwrap();
+    fs::create_dir_all(dir.join("locked")).unwrap();
+    fs::write(dir.join("ok").join("a.txt"), "a").unwrap();
+    fs::write(dir.join("locked").join("secret.txt"), "s").unwrap();
+
+    let locked = dir.join("locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    // Running as root can still read it; skip the behavioral assertion there.
+    if fs::read_dir(&locked).is_ok() {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).ok();
+        fs::remove_dir_all(dir).ok();
+        return;
+    }
+
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "recursive": true }),
+        0,
+    )
+    .unwrap();
+    let names = list_names(&res);
+    assert!(names.contains(&"ok/a.txt".to_string()));
+    assert!(!names.iter().any(|n| n.contains("secret.txt")));
+    assert!(names.contains(&"locked".to_string()));
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).ok();
+    fs::remove_dir_all(dir).ok();
 }
 
 #[tokio::test]

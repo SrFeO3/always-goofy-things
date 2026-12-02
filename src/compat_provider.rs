@@ -832,15 +832,21 @@ fn render_tool_text(result: &Value, tool_name: &str) -> Option<String> {
         }
         "list_directory" => {
             let entries = result.get("entries").and_then(|v| v.as_array())?;
+            let hint = result.get("hint").and_then(|v| v.as_str());
             if entries.is_empty() {
-                return Some("(empty directory)".to_string());
+                return Some(hint.unwrap_or("(empty directory)").to_string());
             }
             let mut text = String::new();
             for entry in entries {
                 let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("?");
                 let typ = entry.get("type").and_then(|v| v.as_str()).unwrap_or("?");
-                let size = entry.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-                text.push_str(&format!("{}\t{}\t{} bytes\n", name, typ, size));
+                match entry.get("size").and_then(|v| v.as_u64()) {
+                    Some(size) => text.push_str(&format!("{}\t{}\t{} bytes\n", name, typ, size)),
+                    None => text.push_str(&format!("{}\t{}\n", name, typ)),
+                }
+            }
+            if let Some(hint) = hint {
+                text.push_str(&format!("({hint})"));
             }
             Some(text.trim_end().to_string())
         }

@@ -579,7 +579,19 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
                 }
             }
             let count = entries.map(|e| e.len()).unwrap_or(0);
-            println!("[{} item{}]", count, if count != 1 { "s" } else { "" });
+            let truncated = obj
+                .get("truncated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            println!(
+                "[{} item{}{}]",
+                count,
+                if count != 1 { "s" } else { "" },
+                if truncated { ", truncated" } else { "" }
+            );
+            if let Some(hint) = obj.get("hint").and_then(|v| v.as_str()) {
+                println!("({})", hint);
+            }
         }
         "execute_bash" => {
             let exit = obj.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(0);

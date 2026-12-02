@@ -406,7 +406,7 @@ fn base_system_sections(is_enabled: impl Fn(&str) -> bool) -> Vec<String> {
     if is_enabled("list_directory") {
         retrieval_names.push("list_directory");
         retrieval_lines.push(
-            "- list_directory: List files and directories (non-recursive) to explore the project structure.",
+            "- list_directory: List files and directories (optionally recursive) to explore the project structure.",
         );
     }
     if is_enabled("grep_search") {

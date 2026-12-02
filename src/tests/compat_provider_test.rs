@@ -1312,3 +1312,26 @@ fn test_render_grep_files_as_text() {
             .contains("truncated")
     );
 }
+
+#[test]
+fn test_render_list_directory_text() {
+    let result = json!({
+        "entries": [
+            {"name": "dir", "type": "directory"},
+            {"name": "file.txt", "type": "file", "size": 3}
+        ],
+        "truncated": true,
+        "next_offset": 2,
+        "hint": "Results truncated; continue with offset=2 or narrow the path."
+    });
+    assert_eq!(
+        render_tool_text(&result, "list_directory").unwrap(),
+        "dir\tdirectory\nfile.txt\tfile\t3 bytes\n(Results truncated; continue with offset=2 or narrow the path.)"
+    );
+
+    let empty = json!({"entries": [], "truncated": false});
+    assert_eq!(
+        render_tool_text(&empty, "list_directory").unwrap(),
+        "(empty directory)"
+    );
+}
