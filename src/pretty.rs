@@ -538,20 +538,31 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
             }
         }
         "grep_search" => {
-            let matches_arr = obj.get("matches").and_then(|v| v.as_array());
-            let total = obj
-                .get("total_matches")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            if let Some(m) = matches_arr {
-                for m in m {
-                    let path = m.get("path").and_then(|v| v.as_str()).unwrap_or("?");
-                    let line = m.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let text = m.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                    println!(" - {}:{}:{}", path, line, text);
+            if let Some(files) = obj.get("files").and_then(|v| v.as_array()) {
+                for file in files {
+                    println!(" - {}", file.as_str().unwrap_or("?"));
                 }
+                let total = obj
+                    .get("total_files")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(files.len() as u64);
+                println!("[{} file{}]", total, if total != 1 { "s" } else { "" });
+            } else {
+                let matches_arr = obj.get("matches").and_then(|v| v.as_array());
+                let total = obj
+                    .get("total_matches")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if let Some(m) = matches_arr {
+                    for m in m {
+                        let path = m.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+                        let line = m.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let text = m.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        println!(" - {}:{}:{}", path, line, text);
+                    }
+                }
+                println!("[{} match{}]", total, if total != 1 { "es" } else { "" });
             }
-            println!("[{} match{}]", total, if total != 1 { "es" } else { "" });
         }
         "list_directory" => {
             let entries = obj.get("entries").and_then(|v| v.as_array());

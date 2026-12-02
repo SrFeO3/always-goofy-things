@@ -1286,3 +1286,29 @@ fn test_anthropic_block_accumulator_returns_partial_blocks_when_truncated() {
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0]["signature"], "sig");
 }
+
+#[test]
+fn test_render_grep_files_as_text() {
+    let result = json!({
+        "files": ["src/a.rs", "src/b.rs"],
+        "total_files": 2,
+        "truncated": false
+    });
+    assert_eq!(
+        render_tool_text(&result, "grep_search").unwrap(),
+        "src/a.rs\nsrc/b.rs\n\u{2192} 2 files"
+    );
+
+    let empty = json!({"files": [], "total_files": 0, "truncated": false});
+    assert_eq!(
+        render_tool_text(&empty, "grep_search").unwrap(),
+        "No matching files."
+    );
+
+    let truncated = json!({"files": [], "total_files": 0, "truncated": true});
+    assert!(
+        render_tool_text(&truncated, "grep_search")
+            .unwrap()
+            .contains("truncated")
+    );
+}

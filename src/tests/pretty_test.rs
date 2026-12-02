@@ -177,3 +177,21 @@ fn test_pretty_print_result_write_file_error() {
     // Should print an error line without panicking
     pretty_print_result("write_file", &result, None);
 }
+
+#[test]
+fn test_pretty_print_result_grep_files_mode() {
+    let result = serde_json::json!({
+        "files": ["src/a.rs", "src/b.rs"],
+        "total_files": 2,
+        "truncated": false
+    });
+    // Must select the files branch instead of printing "0 matches".
+    pretty_print_result("grep_search", &result, None);
+
+    let empty = serde_json::json!({
+        "files": [],
+        "total_files": 0,
+        "truncated": false
+    });
+    pretty_print_result("grep_search", &empty, None);
+}

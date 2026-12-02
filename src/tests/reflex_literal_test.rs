@@ -159,3 +159,12 @@ fn subpath_rejects_trailing_slash() {
     // `list_directory artifacts/` is rejected by the subpath rule.
     assert!(!is_safe_subpath("artifacts/"));
 }
+
+#[test]
+fn query_length_is_capped() {
+    assert!(is_safe_grep_query(&"a".repeat(MAX_GREP_PATTERN_BYTES)));
+    assert!(!is_safe_grep_query(&"a".repeat(MAX_GREP_PATTERN_BYTES + 1)));
+    assert!(!is_safe_grep_query(
+        &"あ".repeat(MAX_GREP_PATTERN_BYTES / 3 + 1)
+    ));
+}

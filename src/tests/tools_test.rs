@@ -537,6 +537,157 @@ async fn test_grep_search() {
 }
 
 #[tokio::test]
+async fn test_grep_search_accepts_leading_dash_query() {
+    let dir = get_temp_path("grep_dash");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("flags.txt");
+    fs::write(&file, "--verbose\nother\n").unwrap();
+
+    let res = execute_grep_search(&json!({
+        "query": "--verbose",
+        "path": dir.to_str().unwrap()
+    }))
+    .await
+    .unwrap();
+    let matches = res["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["text"], "--verbose");
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn test_grep_search_files_with_matches() {
+    let dir = get_temp_path("grep_files");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("b.txt"), "needle\n").unwrap();
+    fs::write(dir.join("a.txt"), "needle\n").unwrap();
+    fs::write(dir.join("c.txt"), "other\n").unwrap();
+
+    let res = execute_grep_search(&json!({
+        "query": "needle",
+        "path": dir.to_str().unwrap(),
+        "files_with_matches": true
+    }))
+    .await
+    .unwrap();
+    let files = res["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(files[0].as_str().unwrap().ends_with("a.txt"));
+    assert!(files[1].as_str().unwrap().ends_with("b.txt"));
+    assert_eq!(res["total_files"], 2);
+    assert!(res.get("matches").is_none());
+    assert!(res.get("total_matches").is_none());
+    assert_eq!(res["truncated"], false);
+
+    // No matches -> empty files list, not an error.
+    let res = execute_grep_search(&json!({
+        "query": "absent_token",
+        "path": dir.to_str().unwrap(),
+        "files_with_matches": true
+    }))
+    .await
+    .unwrap();
+    assert_eq!(res["files"].as_array().unwrap().len(), 0);
+    assert_eq!(res["total_files"], 0);
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn test_grep_search_errors_are_generic() {
+    let err = execute_grep_search(&json!({ "query": "(?=foo)", "path": "." }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("[INVALID_QUERY]"), "{err}");
+    assert!(!err.contains("(?=foo)"), "must not echo the query: {err}");
+
+    let err = execute_grep_search(&json!({ "query": "", "path": "." }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("[INVALID_QUERY]"), "{err}");
+
+    let missing = format!("./tmp/agt_missing_grep_{}", std::process::id());
+    let err = execute_grep_search(&json!({ "query": "foo", "path": missing }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("[GREP_FAILED]"), "{err}");
+    assert!(!err.contains(&missing), "must not leak the path: {err}");
+}
+
+#[test]
+fn test_is_strict_grep_pattern_allow_list() {
+    for ok in [
+        "foo",
+        "foo.*bar",
+        "^fn main\\(",
+        "a|b",
+        "[a-z]+",
+        "日本語",
+        "--verbose",
+        "a{2,3}",
+        "foo\\.bar",
+        "a\\[b\\]",
+        "a\\*b",
+    ] {
+        assert!(super::is_strict_grep_pattern(ok), "should allow: {ok}");
+    }
+
+    for bad in [
+        "",
+        "(?=foo)",
+        "(?:foo)",
+        "(?i)foo",
+        "\\1",
+        "\\d+",
+        "\\w",
+        "\\bfoo",
+        "[[:alpha:]]",
+        "foo\nbar",
+        "foo\tbar",
+        "[abc",
+        "(abc",
+        "abc)",
+        "\\",
+        "a\\",
+        "a\\nb",
+    ] {
+        assert!(
+            !super::is_strict_grep_pattern(bad),
+            "should reject: {bad:?}"
+        );
+    }
+    assert!(!super::is_strict_grep_pattern(
+        &"a".repeat(crate::reflex_literal::MAX_GREP_PATTERN_BYTES + 1)
+    ));
+}
+
+#[test]
+fn test_safe_grep_query_implies_strict_pattern() {
+    for q in [
+        "abc",
+        "--verbose",
+        "^abc$",
+        "some query",
+        "日本語",
+        "a-b_c",
+        "   ",
+    ] {
+        assert!(
+            crate::reflex_literal::is_safe_grep_query(q),
+            "reflex-safe: {q:?}"
+        );
+        assert!(super::is_strict_grep_pattern(q), "strict: {q:?}");
+    }
+    let long = "a".repeat(crate::reflex_literal::MAX_GREP_PATTERN_BYTES + 1);
+    assert!(!crate::reflex_literal::is_safe_grep_query(&long));
+    assert!(!super::is_strict_grep_pattern(&long));
+}
+
+#[tokio::test]
 async fn test_grep_search_large_output_reports_truncated() {
     // Backed by more than the default output cap (128 KiB; the test binary
     // never overrides ToolLimits) so the tail is kept and the result must

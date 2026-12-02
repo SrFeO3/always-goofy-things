@@ -89,9 +89,12 @@ pub fn is_safe_url(url: &str) -> bool {
     })
 }
 
-/// Validates a safe grep query string by restricting input to ASCII alphanumerics, `_`, `-`, ` `
+/// Shared byte cap for grep patterns (auto-confirm and execution gates).
+pub(crate) const MAX_GREP_PATTERN_BYTES: usize = 1024;
+
+/// Validates a safe grep query string by restricting input to ASCII alphanumerics, `_`, `-`, ` ` (max `MAX_GREP_PATTERN_BYTES`).
 pub fn is_safe_grep_query(query: &str) -> bool {
-    if query.is_empty() {
+    if query.is_empty() || query.len() > MAX_GREP_PATTERN_BYTES {
         return false;
     }
 

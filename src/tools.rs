@@ -321,7 +321,8 @@ pub fn get_tool_definitions(
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Text pattern to search for." },
+                        "query": { "type": "string", "description": "Extended regex (`grep -E`, max 1024 bytes). Unsupported: lookarounds/flags (`(?...)`), backreferences, `\\d`/`\\w`-style escapes, POSIX `[[:...:]]` classes." },
+                        "files_with_matches": { "type": "boolean", "default": false, "description": "Return only the paths of files whose contents match (like grep -l)." },
                         "path": { "type": "string", "description": "Directory path relative to the workspace root. If omitted, searches the entire workspace." }
                     },
                     "required": ["query"]
@@ -1406,42 +1407,124 @@ fn execute_list_directory(args: &serde_json::Value) -> Result<serde_json::Value>
     Ok(json!({ "path": path, "entries": entries }))
 }
 
+/// Execution gate for `grep -E` patterns: a shallow allow-list of literals
+/// (including Unicode), common ERE operators, and punctuation escapes.
+///
+/// This is separate from the auto-confirm policy
+/// (`reflex_literal::is_safe_grep_query`), which is narrower.
+fn is_strict_grep_pattern(query: &str) -> bool {
+    if query.is_empty() || query.len() > crate::reflex_literal::MAX_GREP_PATTERN_BYTES {
+        return false;
+    }
+
+    let bytes = query.as_bytes();
+    let mut i = 0;
+    let mut parens = 0usize;
+    let mut in_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            let Some(&next) = bytes.get(i + 1) else {
+                return false;
+            };
+            // Only literal escapes of punctuation; blocks \d, \w, \b, \1, \n, \x, \Q...
+            if next.is_ascii_alphanumeric() || next < 0x20 || next == 0x7F {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if b < 0x20 || b == 0x7F {
+            return false;
+        }
+        if in_class {
+            match b {
+                b'[' => return false, // no nested / POSIX classes
+                b']' => in_class = false,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'[' => in_class = true,
+            b'(' => {
+                if bytes.get(i + 1) == Some(&b'?') {
+                    return false;
+                }
+                parens += 1;
+            }
+            b')' => {
+                if parens == 0 {
+                    return false;
+                }
+                parens -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    !in_class && parens == 0
+}
+
 async fn execute_grep_search(args: &serde_json::Value) -> Result<serde_json::Value> {
     let query = args["query"]
         .as_str()
         .ok_or_else(|| anyhow!("[MISSING_PARAMETER] query is required"))?;
+    if !is_strict_grep_pattern(query) {
+        return Err(anyhow!("[INVALID_QUERY] query is empty or unsupported."));
+    }
     let search_path = args["path"].as_str().unwrap_or(".");
+    let files_with_matches = args["files_with_matches"].as_bool().unwrap_or(false);
 
+    // `-l` lists one path per matching file; `-n` returns path:line:text.
+    // `-e` / `--` keep user input out of grep's option parsing. Failures are
+    // collapsed to a generic error so the LLM gets no stderr or path details.
+    let mode = if files_with_matches { "-rlE" } else { "-rnE" };
     let output =
-        crate::tools_process::run_captured("grep", &["-rnE", query, search_path], "GREP").await?;
-    // Exit code 1 means "no matches" (not an error); output is parsed below.
+        crate::tools_process::run_captured("grep", &[mode, "-e", query, "--", search_path], "GREP")
+            .await
+            .map_err(|_| anyhow!("[GREP_FAILED] search failed."))?;
+    // Exit 2 also happens when some files are unreadable but others matched, so
+    // keep whatever was printed and fail only when no usable output exists.
+    if output.signal.is_some() || (output.exit_code > 1 && output.stdout.trim().is_empty()) {
+        return Err(anyhow!("[GREP_FAILED] search failed."));
+    }
 
-    // The cap keeps the tail; drop the first (possibly partial) match line.
+    // Exit code 1 means "no matches" (not an error); output is parsed below.
+    // The cap keeps the tail; drop the first (possibly partial) line.
     let stdout = if output.stdout_truncated {
         output.stdout.split_once('\n').map_or("", |(_, rest)| rest)
     } else {
         output.stdout.as_str()
     };
 
-    let mut matches = Vec::new();
-
-    for line in stdout.lines() {
-        let parts: Vec<&str> = line.splitn(3, ':').collect();
-        if parts.len() == 3
-            && let Ok(line_num) = parts[1].parse::<usize>()
-        {
-            matches.push(json!({
-                "path": parts[0],
-                "line": line_num,
-                "text": parts[2]
-            }));
-        }
-    }
-
-    let total_matches = matches.len();
     let mut result = serde_json::Map::new();
-    result.insert("matches".to_string(), json!(matches));
-    result.insert("total_matches".to_string(), json!(total_matches));
+    if files_with_matches {
+        let mut files: Vec<&str> = stdout.lines().filter(|line| !line.is_empty()).collect();
+        files.sort_unstable();
+        files.dedup();
+        let total_files = files.len();
+        result.insert("files".to_string(), json!(files));
+        result.insert("total_files".to_string(), json!(total_files));
+    } else {
+        let mut matches = Vec::new();
+        for line in stdout.lines() {
+            let parts: Vec<&str> = line.splitn(3, ':').collect();
+            if parts.len() == 3
+                && let Ok(line_num) = parts[1].parse::<usize>()
+            {
+                matches.push(json!({
+                    "path": parts[0],
+                    "line": line_num,
+                    "text": parts[2]
+                }));
+            }
+        }
+        let total_matches = matches.len();
+        result.insert("matches".to_string(), json!(matches));
+        result.insert("total_matches".to_string(), json!(total_matches));
+    }
     result.insert("truncated".to_string(), json!(output.stdout_truncated));
     if output.stdout_truncated {
         // Exact byte count discarded by the cap (lower bound on drain abort).

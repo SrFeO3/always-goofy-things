@@ -790,6 +790,25 @@ fn render_tool_text(result: &Value, tool_name: &str) -> Option<String> {
                 .get("truncated")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            if let Some(files) = result.get("files").and_then(|v| v.as_array()) {
+                if files.is_empty() {
+                    return Some(if truncated {
+                        "File list was truncated (the kept tail has none); narrow the query or scope the path.".to_string()
+                    } else {
+                        "No matching files.".to_string()
+                    });
+                }
+                let mut text = String::new();
+                for file in files {
+                    text.push_str(file.as_str().unwrap_or("?"));
+                    text.push('\n');
+                }
+                text.push_str(&format!("\u{2192} {} files", files.len()));
+                if truncated {
+                    text.push_str(" (truncated; narrow the query or scope the path)");
+                }
+                return Some(text);
+            }
             let matches = result.get("matches").and_then(|v| v.as_array())?;
             if matches.is_empty() {
                 return Some(if truncated {
