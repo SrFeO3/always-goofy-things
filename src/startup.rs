@@ -368,8 +368,12 @@ fn base_system_sections(is_enabled: impl Fn(&str) -> bool) -> Vec<String> {
         tool_sections.push(format!(
             "## 2-1. Command Execution (execute_bash)\n\
              - Allowed command patterns: [{}]\n\
+             - A pipeline (`|`) may only feed: [{}]\n\
+             - Shell syntax is rejected: ;, &, <, >, $, backticks, quotes, backslash, parentheses, braces, ~\n\
+             - Globbing is disabled; pass explicit paths instead.\n\
              - Interactive commands (e.g., nano, vim, top, ssh) are strictly forbidden. Always check the whitelist.",
-            crate::tools::ALLOW_COMMAND_LIST.join(", ")
+            crate::tools::ALLOW_COMMAND_LIST.join(", "),
+            crate::tools::ALLOW_PIPE_COMMAND_LIST.join(", ")
         ));
     }
 

@@ -113,7 +113,6 @@ pub const ALLOW_COMMAND_LIST: &[&str] = &[
     "^head",
     "^tail",
     "^file",
-    "^find",
     "^diff",
     "^rg",
     "^cargo build",
@@ -137,10 +136,46 @@ pub const ALLOW_COMMAND_LIST: &[&str] = &[
 
 const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10MB
 
+/// Commands allowed as later stages of a `|` pipeline.
+pub const ALLOW_PIPE_COMMAND_LIST: &[&str] = &[
+    "cat", "wc", "sort", "uniq", "nl", "head", "tail", "cut", "tr", "grep",
+];
+
+/// Rejected shell metacharacters. Quotes and backslashes too, so a `|` split
+/// is unambiguous and matches bash.
+const DENY_SHELL_METACHAR_LIST: &[char] = &[
+    ';', '&', '<', '>', '$', '`', '(', ')', '{', '}', '~', '\'', '"', '\\', '\n', '\r',
+];
+
+/// Flags that make an allowed program run another command, with the minimum
+/// prefix length to reject. `git diff --no-index` and getopt_long accept
+/// abbreviations; the bound keeps valid exact flags such as `--text`.
+/// Best-effort, not a sandbox: plain `git diff`/`git status` still run
+/// workspace helpers by default, so git should move to a dedicated tool.
+const DENY_COMMAND_ARG_PREFIX_LIST: &[(&str, usize)] = &[
+    ("--ext-diff", 5),
+    ("--textconv", 7),
+    ("--pre", 4),
+    ("--pre-glob", 4),
+    ("--compress-program", 4),
+];
+
+/// Programs that must never run (interactive / session-taking).
+const INTERACTIVE_COMMAND_LIST: &[&str] = &[
+    "nano", "vim", "vi", "emacs", "less", "more", "top", "htop", "ssh", "tmux", "screen",
+];
+
 static ALLOW_COMMAND_LIST_RE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     ALLOW_COMMAND_LIST
         .iter()
-        .map(|&p| Regex::new(p).unwrap())
+        .map(|&pattern| {
+            // Require a word boundary so `^ls` does not also match `lsof`.
+            let regex = match pattern.strip_suffix('$') {
+                Some(stem) => format!("{stem}\\s*$"),
+                None => format!("{pattern}(\\s|$)"),
+            };
+            Regex::new(&regex).unwrap()
+        })
         .collect()
 });
 
@@ -148,6 +183,55 @@ static ABSOLUTE_PATH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|[\s=
 
 static PATH_TRAVERSAL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(^|[\s=])\.\.($|[\s/])|/\.\.($|[\s/])").unwrap());
+
+fn has_shell_metachar(command: &str) -> bool {
+    command
+        .chars()
+        .any(|c| DENY_SHELL_METACHAR_LIST.contains(&c))
+}
+
+fn is_allowed_command(command: &str) -> bool {
+    ALLOW_COMMAND_LIST_RE.iter().any(|re| re.is_match(command))
+}
+
+fn is_allowed_pipe_command(stage: &str) -> bool {
+    stage
+        .split_whitespace()
+        .next()
+        .is_some_and(|program| ALLOW_PIPE_COMMAND_LIST.contains(&program))
+}
+
+fn is_denied_command(command: &str) -> bool {
+    command.split_whitespace().any(|token| {
+        let name = token.split('=').next().unwrap_or(token);
+        DENY_COMMAND_ARG_PREFIX_LIST
+            .iter()
+            .any(|(flag, min)| name.len() >= *min && flag.starts_with(name))
+    })
+}
+
+/// A leading `NAME=value` can hijack `PATH` (or another lookup) for the command.
+fn has_env_assignment(command: &str) -> bool {
+    let head = command.split_whitespace().next().unwrap_or("");
+    match head.split_once('=') {
+        Some((name, _)) => {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        None => false,
+    }
+}
+
+fn is_interactive_command(command: &str) -> bool {
+    command
+        .split_whitespace()
+        .next()
+        .is_some_and(|program| INTERACTIVE_COMMAND_LIST.contains(&program))
+}
 
 /// Canonicalized workspace root, registered once at startup (CLI / GUI).
 static WORKSPACE_ROOT: OnceLock<PathBuf> = OnceLock::new();
@@ -341,7 +425,7 @@ pub fn get_tool_definitions(
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "command": { "type": "string", "description": "The shell command to execute. Examples: 'ls -la', 'git status', 'cargo build'." }
+                        "command": { "type": "string", "description": "The shell command to execute. Only whitelisted commands are allowed; other shell operators are rejected and `|` may only feed safe filters (e.g. tail, wc, sort). Examples: 'ls -la', 'git status', 'cargo build'." }
                     },
                     "required": ["command"]
                 }
@@ -1763,14 +1847,29 @@ async fn execute_bash(args: &serde_json::Value) -> Result<serde_json::Value> {
         .ok_or_else(|| anyhow!("[MISSING_PARAMETER] command is required"))?;
     let cmd_trim = command.trim();
 
-    // Whitelist verification using pre-compiled regexes
-    let is_allowed = ALLOW_COMMAND_LIST_RE.iter().any(|re| re.is_match(cmd_trim));
+    // Split on `|`; quotes/backslashes are rejected below, so this is exact.
+    let stages: Vec<&str> = cmd_trim.split('|').map(str::trim).collect();
+    let first = stages.first().copied().unwrap_or("");
+    let pipes_allowed = stages
+        .iter()
+        .skip(1)
+        .all(|stage| is_allowed_pipe_command(stage));
+    let denied = stages.iter().any(|stage| is_denied_command(stage));
 
-    if !is_allowed {
+    if is_interactive_command(first) {
         return Err(anyhow!(
-            "[BASH_NOT_WHITELISTED] Command not in whitelist: {}",
-            cmd_trim
+            "[BASH_INTERACTIVE] Interactive commands are not allowed."
         ));
+    }
+
+    let allowed = !has_shell_metachar(cmd_trim)
+        && !has_env_assignment(first)
+        && is_allowed_command(first)
+        && !denied
+        && pipes_allowed;
+
+    if !allowed {
+        return Err(anyhow!("[BASH_NOT_WHITELISTED] Command not in whitelist."));
     }
 
     // Robust check for absolute paths and directory traversal
@@ -1780,17 +1879,9 @@ async fn execute_bash(args: &serde_json::Value) -> Result<serde_json::Value> {
         ));
     }
 
-    // Basic check for interactive commands
-    if ["nano", "vim", "top", "ssh"]
-        .iter()
-        .any(|&c| cmd_trim.contains(c))
-    {
-        return Err(anyhow!(
-            "[BASH_INTERACTIVE] Interactive commands are not allowed."
-        ));
-    }
-
-    let output = crate::tools_process::run_captured("bash", &["-c", cmd_trim], "BASH").await?;
+    // `-f` disables globbing so a filename cannot become an option.
+    let output =
+        crate::tools_process::run_captured("bash", &["-f", "-c", cmd_trim], "BASH").await?;
     let crate::tools_process::CapturedOutput {
         stdout: stdout_raw,
         stderr: stderr_raw,

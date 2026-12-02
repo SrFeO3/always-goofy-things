@@ -927,8 +927,8 @@ async fn test_grep_search_large_output_reports_truncated() {
 
 #[tokio::test]
 async fn test_execute_bash_security() {
-    // Test an allowed command from the whitelist
-    let res = execute_bash(&json!({ "command": "echo 'test execution'" }))
+    // Test an allowed command from the whitelist (no quotes: they are rejected).
+    let res = execute_bash(&json!({ "command": "echo test execution" }))
         .await
         .unwrap();
     assert_eq!(res["exit_code"], 0);
@@ -942,6 +942,91 @@ async fn test_execute_bash_security() {
             .to_string()
             .contains("BASH_NOT_WHITELISTED")
     );
+}
+
+#[test]
+fn test_is_denied_command() {
+    for denied in [
+        "git diff --ext-diff",
+        "git diff --textconv",
+        "git diff --ext --no-index a b",
+        "git diff --ext-dif --no-index a b",
+        "git diff --textc --no-index a b",
+        "git diff --textcon --no-index a b",
+        "rg --pre rm foo",
+        "rg --pre=rm foo",
+        "sort --compress-program=bash",
+        "sort --compress-prog=bash",
+    ] {
+        assert!(super::is_denied_command(denied), "should deny: {denied}");
+    }
+
+    // Legitimate flags that merely share a prefix must not be rejected.
+    for allowed in [
+        "grep --text src/tools.rs",
+        "git diff --text --no-index a b",
+        "git diff --no-index a b",
+        "rg --pretty",
+        "sort -n",
+        "git diff --no-ext-diff",
+        "git diff --no-textconv",
+    ] {
+        assert!(
+            !super::is_denied_command(allowed),
+            "should allow: {allowed}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_execute_bash_rejects_shell_syntax() {
+    for command in [
+        "ls; rm -rf x",
+        "ls && echo hi",
+        "ls || echo hi",
+        "ls | sh",
+        "ls $(rm -rf x)",
+        "ls `id`",
+        "ls > out.txt",
+        "ls 2>&1",
+        "ls &",
+        "echo 'quoted'",
+        "PATH=. ls",
+        "find . -delete",
+        "rg --pre rm foo",
+        "git diff --ext-diff",
+        "git diff --textconv",
+        "git diff --ext --no-index a b",
+        "git diff --textc --no-index a b",
+        "echo x | sort --compress-program=bash",
+        "echo x | sort --compress-prog=bash",
+        "lsof -i",
+    ] {
+        let res = execute_bash(&json!({ "command": command })).await;
+        assert!(
+            res.is_err(),
+            "must reject shell syntax / non-whitelisted: {command:?}"
+        );
+    }
+
+    // Interactive programs are rejected explicitly.
+    let err = execute_bash(&json!({ "command": "vim foo" }))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("BASH_INTERACTIVE"), "{err}");
+
+    // Safe pipelines still run.
+    let res = execute_bash(&json!({ "command": "echo hi | wc -l" }))
+        .await
+        .unwrap();
+    assert_eq!(res["exit_code"], 0);
+    assert_eq!(res["stdout"].as_str().unwrap().trim(), "1");
+
+    // Globbing is disabled: `*` is passed literally, so a crafted filename
+    // cannot be expanded into an option.
+    let res = execute_bash(&json!({ "command": "echo *" })).await.unwrap();
+    assert_eq!(res["stdout"].as_str().unwrap().trim(), "*");
 }
 
 #[tokio::test]
@@ -989,14 +1074,16 @@ async fn test_execute_bash_env_scrubbed() {
         std::env::set_var("AGT_TEST_SECRET_KEY", "hunter2");
     }
 
-    let res = execute_bash(&json!({ "command": "echo $AGT_TEST_SECRET_KEY" }))
-        .await
-        .unwrap();
-    let stdout = res["stdout"].as_str().unwrap();
+    // `$` is rejected by the execute_bash gate, so verify scrubbing at the
+    // capture layer directly (bypassing the gate).
+    let output =
+        crate::tools_process::run_captured("bash", &["-c", "echo $AGT_TEST_SECRET_KEY"], "TEST")
+            .await
+            .unwrap();
     assert!(
-        !stdout.contains("hunter2"),
+        !output.stdout.contains("hunter2"),
         "secret leaked into bash env: {}",
-        stdout
+        output.stdout
     );
 
     // Control: PATH is still passed through, so ordinary commands work.
