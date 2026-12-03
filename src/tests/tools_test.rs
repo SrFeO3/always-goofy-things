@@ -203,13 +203,12 @@ fn test_str_replace_exact_and_fuzzy() {
     let res2 = execute_str_replace(
         &json!({ "path": path_str, "old_string": "println! ( \"world\" ) ;", "new_string": "fixed();" }),
     );
+    let res2 = res2.unwrap();
+    assert_ne!(res2["match_type"], "exact_match", "expected a fuzzy stage");
     assert!(
-        res2.as_ref().unwrap()["match_type"]
-            .as_str()
-            .unwrap()
-            .contains("mismatch"),
+        res2["match_message"].as_str().unwrap().contains("mismatch"),
         "Fuzzy match failed: {}",
-        res2.as_ref().unwrap()
+        res2
     );
 
     let content = fs::read_to_string(path_str).unwrap();
@@ -230,7 +229,11 @@ fn test_four_stage_fuzzy_match() {
         "old_string": "println!(\"hi\");",
         "new_string": "println!(\"bye\");"
     }));
-    assert_eq!(res.as_ref().unwrap()["match_type"], "Perfect match.");
+    assert_eq!(res.as_ref().unwrap()["match_type"], "exact_match");
+    assert!(
+        res.as_ref().unwrap().get("match_message").is_none(),
+        "exact match needs no explanatory message"
+    );
     assert!(
         fs::read_to_string(path_str)
             .unwrap()
@@ -244,8 +247,9 @@ fn test_four_stage_fuzzy_match() {
         "old_string": "let x = 1 + 2;", // single spaces
         "new_string": "let x = 3;"
     }));
+    assert_eq!(res.as_ref().unwrap()["match_type"], "space_fuzzy_match");
     assert_eq!(
-        res.as_ref().unwrap()["match_type"],
+        res.as_ref().unwrap()["match_message"],
         "Space count mismatch: matched by allowing flexible space runs."
     );
     assert!(res.as_ref().unwrap().get("fuzzy_match_detail").is_some());
@@ -257,8 +261,9 @@ fn test_four_stage_fuzzy_match() {
         "old_string": "    println!(\"hi\");", // 4 spaces
         "new_string": "println!(\"bye\");"
     }));
+    assert_eq!(res.as_ref().unwrap()["match_type"], "tab_fuzzy_match");
     assert_eq!(
-        res.as_ref().unwrap()["match_type"],
+        res.as_ref().unwrap()["match_message"],
         "Tab/Space mismatch: matched by treating tabs and spaces as equivalent."
     );
     assert!(res.as_ref().unwrap().get("fuzzy_match_detail").is_some());
@@ -270,8 +275,9 @@ fn test_four_stage_fuzzy_match() {
         "old_string": "fn hello() { println!(\"hi\"); }", // flattened
         "new_string": "fn hello() { /* replaced */ }"
     }));
+    assert_eq!(res.as_ref().unwrap()["match_type"], "full_fuzzy_match");
     assert_eq!(
-        res.as_ref().unwrap()["match_type"],
+        res.as_ref().unwrap()["match_message"],
         "Line break/Structure mismatch: matched by ignoring all whitespace and newlines."
     );
     assert!(res.as_ref().unwrap().get("fuzzy_match_detail").is_some());
@@ -283,8 +289,9 @@ fn test_four_stage_fuzzy_match() {
         "old_string": "fn foo ( x : i32 ) { x + 1 }", // added spaces
         "new_string": "fn foo(x: i32) { x + 2 }"
     }));
+    assert_eq!(res.as_ref().unwrap()["match_type"], "tab_fuzzy_match");
     assert_eq!(
-        res.as_ref().unwrap()["match_type"],
+        res.as_ref().unwrap()["match_message"],
         "Tab/Space mismatch: matched by treating tabs and spaces as equivalent."
     );
     assert!(
@@ -1273,11 +1280,15 @@ fn test_tab_skip_blank_replace_old_has_extra_blank() {
         "Stage 3.5 should match despite extra blank: {:?}",
         res.err()
     );
-    let match_type = res.unwrap()["match_type"].as_str().unwrap().to_string();
+    let res = res.unwrap();
+    assert_eq!(res["match_type"], "tab_skip_blank_match");
     assert!(
-        match_type.contains("blank-line tolerant"),
-        "match_type should indicate blank-line tolerance: {}",
-        match_type
+        res["match_message"]
+            .as_str()
+            .unwrap()
+            .contains("blank-line tolerant"),
+        "match_message should indicate blank-line tolerance: {}",
+        res["match_message"]
     );
     let content = fs::read_to_string(path_str).unwrap();
     assert!(
@@ -1303,11 +1314,15 @@ fn test_tab_skip_blank_replace_file_has_extra_blank() {
         "Stage 3.5 should match despite file having extra blank: {:?}",
         res.err()
     );
-    let match_type = res.unwrap()["match_type"].as_str().unwrap().to_string();
+    let res = res.unwrap();
+    assert_eq!(res["match_type"], "tab_skip_blank_match");
     assert!(
-        match_type.contains("blank-line tolerant"),
-        "match_type should indicate blank-line tolerance: {}",
-        match_type
+        res["match_message"]
+            .as_str()
+            .unwrap()
+            .contains("blank-line tolerant"),
+        "match_message should indicate blank-line tolerance: {}",
+        res["match_message"]
     );
     let content = fs::read_to_string(path_str).unwrap();
     assert!(
@@ -1333,11 +1348,15 @@ fn test_tab_skip_blank_with_mixed_whitespace_indent() {
         "Stage 3.5 should match with tab/space + blank: {:?}",
         res.err()
     );
-    let match_type = res.unwrap()["match_type"].as_str().unwrap().to_string();
+    let res = res.unwrap();
+    assert_eq!(res["match_type"], "tab_skip_blank_match");
     assert!(
-        match_type.contains("blank-line tolerant"),
-        "match_type should indicate blank-line tolerance: {}",
-        match_type
+        res["match_message"]
+            .as_str()
+            .unwrap()
+            .contains("blank-line tolerant"),
+        "match_message should indicate blank-line tolerance: {}",
+        res["match_message"]
     );
     let content = fs::read_to_string(path_str).unwrap();
     assert!(
@@ -1532,14 +1551,22 @@ fn test_full_skip_blank_replace() {
         "new_string": "fn hello() {\n    bar();\n}"
     }));
     assert!(res.is_ok(), "Skip-blank should match: {:?}", res.err());
-    let match_type = res.as_ref().unwrap()["match_type"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let res = res.as_ref().unwrap();
     assert!(
-        match_type.contains("blank-line tolerant"),
-        "match_type should indicate blank-line tolerance: {}",
-        match_type
+        matches!(
+            res["match_type"].as_str().unwrap(),
+            "tab_skip_blank_match" | "full_skip_blank_match"
+        ),
+        "expected a blank-line tolerant stage: {}",
+        res["match_type"]
+    );
+    assert!(
+        res["match_message"]
+            .as_str()
+            .unwrap()
+            .contains("blank-line tolerant"),
+        "match_message should indicate blank-line tolerance: {}",
+        res["match_message"]
     );
     let content = fs::read_to_string(path_str).unwrap();
     assert!(
@@ -1607,11 +1634,11 @@ fn test_skip_blank_stage_order() {
     }));
     assert!(res.is_ok());
     // Should be exact match, not skip_blank
-    let match_type = res.unwrap()["match_type"].as_str().unwrap().to_string();
+    let res = res.unwrap();
     assert_eq!(
-        match_type, "Perfect match.",
+        res["match_type"], "exact_match",
         "Simple content should be exact match: {}",
-        match_type
+        res["match_type"]
     );
     fs::remove_file(path).ok();
 }

@@ -158,6 +158,22 @@ fn test_pretty_print_command_write_file_multiline() {
 }
 
 #[test]
+fn test_pretty_print_command_mini_python() {
+    let args = serde_json::json!({
+        "code": "import math\n\nprint(math.sqrt(2))\nprint(\"done\")"
+    });
+    // Should render every line of the program with line numbers, like write_file
+    pretty_print_command("mini_python_interpreter", &args);
+}
+
+#[test]
+fn test_pretty_print_command_mini_python_empty() {
+    let args = serde_json::json!({ "code": "" });
+    // Should not panic even with empty code
+    pretty_print_command("mini_python_interpreter", &args);
+}
+
+#[test]
 fn test_pretty_print_result_write_file_success() {
     let result = serde_json::json!({
         "success": true,
@@ -194,4 +210,141 @@ fn test_pretty_print_result_grep_files_mode() {
         "truncated": false
     });
     pretty_print_result("grep_search", &empty, None);
+}
+
+#[test]
+fn test_pretty_print_result_grep_truncated_hint() {
+    let result = serde_json::json!({
+        "matches": [{"path": "src/a.rs", "line": 1, "text": "x"}],
+        "total_matches": 1,
+        "truncated": true,
+        "output_bytes_omitted": 4096,
+        "hint": "Results capped at 1024 bytes; narrow the path or query."
+    });
+    // The summary and hint must not be dropped when results were cut short.
+    pretty_print_result("grep_search", &result, None);
+}
+
+#[test]
+fn test_pretty_print_command_grep_files_only() {
+    let args = serde_json::json!({
+        "query": "fn main",
+        "path": "src",
+        "files_with_matches": true
+    });
+    pretty_print_command("grep_search", &args);
+}
+
+#[test]
+fn is_error_result_covers_tool_failures_only() {
+    let failed = serde_json::json!({ "error": "[BASH_NOT_WHITELISTED] Command not in whitelist." });
+    assert!(is_error_result(failed.as_object().unwrap()));
+
+    let cancelled = serde_json::json!({ "status": "denied", "message": "skipped" });
+    assert!(is_error_result(cancelled.as_object().unwrap()));
+
+    // `mini_python_interpreter` reports errors as an object with no top-level
+    // `message`, so it must keep its own rendering.
+    let mini = serde_json::json!({
+        "status": "error",
+        "error": { "code": "PYTHON_ERROR", "message": "boom" }
+    });
+    assert!(!is_error_result(mini.as_object().unwrap()));
+
+    let kb_ok = serde_json::json!({ "status": "ok", "units": [] });
+    assert!(!is_error_result(kb_ok.as_object().unwrap()));
+}
+
+#[test]
+fn test_pretty_print_result_tool_failure() {
+    let result = serde_json::json!({ "error": "[GREP_FAILED] search failed." });
+    // Must not fall through to a success-shaped "[0 matches]" summary.
+    pretty_print_result("grep_search", &result, None);
+    pretty_print_result("execute_bash", &result, None);
+}
+
+#[test]
+fn match_stage_label_maps_result_tags() {
+    // `str_replace_editor` results carry a stable `match_type` tag.
+    assert!(match_stage_label(Some("exact_match")).contains("Perfect match."));
+    assert!(match_stage_label(Some("space_fuzzy_match")).contains("Space-only fuzzy match."));
+    assert!(match_stage_label(Some("tab_fuzzy_match")).contains("Tab characters detected"));
+    assert!(match_stage_label(Some("tab_skip_blank_match")).contains("blank lines ignored"));
+    assert!(match_stage_label(Some("full_fuzzy_match")).contains("Major mismatch in line breaks"));
+    assert!(
+        match_stage_label(Some("full_skip_blank_match"))
+            .contains("Major mismatch, blank lines ignored")
+    );
+    assert_eq!(match_stage_label(Some("unknown")), "");
+    assert_eq!(match_stage_label(None), "");
+}
+
+#[test]
+fn test_pretty_print_result_read_file_truncated_hint() {
+    let result = serde_json::json!({
+        "path": "big.txt",
+        "start": 1,
+        "end": 10,
+        "total": 100,
+        "unit": "lines",
+        "content": "head\ntail",
+        "truncated": true,
+        "hint": "Output capped at 1024 bytes; continue with start=11."
+    });
+    pretty_print_result("read_file", &result, None);
+}
+
+#[test]
+fn test_pretty_print_result_read_file_image() {
+    let result = serde_json::json!({
+        "path": "pic.png",
+        "content_type": "image",
+        "mime": "image/png",
+        "content": "data:image/png;base64,AAAA"
+    });
+    // No line range exists for encoded payloads.
+    pretty_print_result("read_file", &result, None);
+}
+
+#[test]
+fn test_pretty_print_command_data_schema() {
+    pretty_print_command("data_schema", &serde_json::json!({ "table": "users" }));
+    pretty_print_command("data_schema", &serde_json::json!({}));
+}
+
+#[cfg(feature = "kb")]
+#[test]
+fn test_pretty_print_result_kb_search_truncated_notice() {
+    let result = serde_json::json!({
+        "content": "h1,h2\n1,2\n3,4\n5,6\n7,8\n[KB_TRUNCATED] Result truncated at 40 bytes."
+    });
+    // The notice must be split from the CSV body and still shown.
+    pretty_print_result("kb_search", &result, None);
+}
+
+#[test]
+fn test_pretty_print_result_execute_bash_signal_hint() {
+    let result = serde_json::json!({
+        "stdout": "",
+        "stderr": "",
+        "exit_code": 1,
+        "signal": 9,
+        "truncated": true,
+        "hint": "Output was truncated by the display limit 1000 bytes (--max-bash-output-bytes)."
+    });
+    pretty_print_result("execute_bash", &result, None);
+}
+
+#[test]
+fn test_pretty_print_result_data_empty() {
+    pretty_print_result("data_search", &serde_json::json!({ "content": "" }), None);
+    pretty_print_result("data_schema", &serde_json::json!({ "content": "" }), None);
+}
+
+#[test]
+fn test_pretty_print_result_calc_whole_call_error() {
+    let result = serde_json::json!({
+        "error": { "code": "LIMIT_EXCEEDED", "message": "too many expressions" }
+    });
+    pretty_print_result("calc", &result, None);
 }

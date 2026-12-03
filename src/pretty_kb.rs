@@ -87,7 +87,12 @@ pub(crate) fn pretty_print_kb_command(name: &str, args: &Value) {
 pub(crate) fn pretty_print_kb_result(result: &Value) {
     // kb_search: CSV content
     if let Some(content) = result.get("content").and_then(|v| v.as_str()) {
-        let lines: Vec<&str> = content.lines().collect();
+        // `truncate_body` appends a [KB_TRUNCATED] notice; keep it visible.
+        let (body, notice) = match content.find("[KB_TRUNCATED]") {
+            Some(pos) => (&content[..pos], Some(content[pos..].trim())),
+            None => (content, None),
+        };
+        let lines: Vec<&str> = body.lines().collect();
         let shown: Vec<&str> = lines.iter().take(5).copied().collect();
         println!(
             "KB Result: [{} line{}]",
@@ -105,6 +110,9 @@ pub(crate) fn pretty_print_kb_result(result: &Value) {
                 if lines.len() - 5 == 1 { "" } else { "s" },
                 RESET
             );
+        }
+        if let Some(notice) = notice {
+            println!("{}{}{}", C_GRAY, notice, RESET);
         }
         return;
     }

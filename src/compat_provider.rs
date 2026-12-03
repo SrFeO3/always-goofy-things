@@ -756,11 +756,12 @@ fn render_tool_text(result: &Value, tool_name: &str) -> Option<String> {
                 .get("occurrences_replaced")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            let match_type = result
-                .get("match_type")
+            let match_label = result
+                .get("match_message")
                 .and_then(|v| v.as_str())
+                .or_else(|| result.get("match_type").and_then(|v| v.as_str()))
                 .unwrap_or("");
-            let mut text = format!("Replaced {} occurrence(s) in {} ({})", n, path, match_type);
+            let mut text = format!("Replaced {} occurrence(s) in {} ({})", n, path, match_label);
             // Append fuzzy detail if present
             if let Some(detail) = result.get("fuzzy_match_detail") {
                 if let Some(issues) = detail.get("line_issues").and_then(|v| v.as_array()) {

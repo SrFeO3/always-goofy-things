@@ -1297,7 +1297,7 @@ fn execute_str_replace(args: &serde_json::Value) -> Result<serde_json::Value> {
         return Ok(json!({
             "path": path,
             "occurrences_replaced": 1,
-            "match_type": "Perfect match."
+            "match_type": "exact_match"
         }));
     }
 
@@ -1436,7 +1436,7 @@ fn try_fuzzy_replace(
     // Build a mismatch report
     let mismatch_report = build_fuzzy_mismatch_report(old_str, actual_matched);
 
-    let match_result = match match_type {
+    let match_message = match match_type {
         "space_fuzzy_match" => "Space count mismatch: matched by allowing flexible space runs.",
         "tab_fuzzy_match" => {
             "Tab/Space mismatch: matched by treating tabs and spaces as equivalent."
@@ -1456,7 +1456,8 @@ fn try_fuzzy_replace(
     Ok(json!({
          "path": path,
          "occurrences_replaced": 1,
-         "match_type": match_result,
+         "match_type": match_type,
+         "match_message": match_message,
          "fuzzy_match_detail": mismatch_report
     }))
 }

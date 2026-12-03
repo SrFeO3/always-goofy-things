@@ -6,35 +6,51 @@
 //! # Pretty-Printed Tools
 //!
 //! - `read_file`: Read a file's content, optionally within a specific line range.
-//!     - Success: File size, first 10 chars, and last 10 chars (excluding newlines) (1 line)
+//!     - Preview: Show the target path (1 line)
+//!     - Success: File size, range, head/tail preview (mime and size for images/audio); adds `, truncated` and a hint when capped (1-2 lines)
 //!     - Error: Error reason (1 line)
 //! - `write_file`: Create a new file or overwrite an existing one with full content.
 //!     - Arguments view (existing UI): Shorten `content` for a compact CLI display.
 //!     - Preview: Show a modern, single-pane red/green code diff for user confirmation (multi-line)
-//!     - Success: File size, first 10 chars, and last 10 chars (excluding newlines) (1 line)
+//!     - Success: File size and path (1 line)
 //!     - Error: Error reason (1 line)
 //! - `str_replace_editor`: Replace specific text blocks in a file for code modification.
 //!     - Arguments view (existing UI): Shorten `old_string` and `new_string` for a compact CLI display.
 //!     - Preview: Show a modern, single-pane red/green code diff for user confirmation (multi-line), on preview error, show full `old_string` and `new_string` with error message.
-//!     - Success: Modification summary with changed line numbers and match type (1 line)
+//!     - Success: Modification summary with changed line numbers and match stage label (1 line)
 //!     - Error: Error reason (1 line)
 //! - `grep_search`: Search for text patterns across files in the workspace.
-//!     - Success: Minimal, `grep`-like terminal output (multi-line)
+//!     - Preview: Show the query, path, and `[files only]` mode (1 line)
+//!     - Success: Minimal, `grep`-like terminal output; adds `, truncated` and a hint when capped (multi-line)
 //!     - Error: Error reason (1 line)
 //! - `list_directory`: List the contents of a directory to explore the project structure.
-//!     - Success: Minimal, `ls`-like terminal output (multi-line)
+//!     - Preview: Show the target path (1 line)
+//!     - Success: Minimal, `ls`-like terminal output; adds `, truncated` and a hint when capped (multi-line)
 //!     - Error: Error reason (1 line)
 //! - `execute_bash`: Run terminal commands to perform development tasks.
 //!     - Preview: Show the command to be executed (1 line)
 //!     - Success: Minimal terminal output (multi-line)
-//!     - Error: Error reason (multi-line)
+//!     - Error: Error reason (1 line)
 //! - `fetch_web`: Fetch and extract text content from a specified URL.
-//!     - Success: Extracted size, first 10 chars, and last 10 chars (excluding newlines) (1 line)
-//!     - Error: Error reason (multi-line)
+//!     - Preview: Show the target URL (1 line)
+//!     - Success: Extracted size plus a head/tail preview (1 line)
+//!     - Error: Error reason (1 line)
 //! - `mini_python_interpreter`: Run a sandboxed Python program in the workspace.
-//!     - Preview: First lines of the code plus the total line count (multi-line)
+//!     - Preview: Full numbered source, like the `write_file` code preview (multi-line)
 //!     - Success: status and stdout/stderr byte summary (1 line)
 //!     - Error: error code and message (1 line)
+//! - `calc`: Evaluate mathematical expressions.
+//!     - Preview: First 3 expressions, then `(+N more)` (1 line)
+//!     - Success: One `[id] expr = result` line per expression (multi-line)
+//!     - Error: One line per failed expression, or the whole-call error (multi-line)
+//! - `data_search` / `data_schema`: Query a remote database (rendering in `pretty_data`).
+//!     - Preview: The SQL query, or the target table for `data_schema` (1 line)
+//!     - Success: Compact, column-aligned table, or `[0 rows]` (multi-line)
+//!     - Error: Error reason (1 line)
+//! - `kb_search` / `kb_schema` / `kb_read` / `kb_insert` / `kb_update` (feature `kb`, rendering in `pretty_kb`).
+//!     - Preview: One `-- KB ...` line describing the target (1 line)
+//!     - Success: Up to 5 CSV lines, or a status summary with counts (multi-line)
+//!     - Error: Error reason (1 line)
 
 use serde_json::{Value, json};
 
@@ -206,6 +222,22 @@ fn show_diff_preview(path: &str, start_line: usize, diff: Vec<DiffLine>, match_t
     println!(
         "\n[{}+{}{}, {}-{}{}]",
         C_GREEN, added, RESET, C_RED, removed, RESET
+    );
+}
+
+// Print a numbered source preview for tools that run code instead of editing a file.
+fn show_code_preview(label: &str, code: &str) {
+    println!();
+    println!("-- Code Preview: {} --", label);
+    let mut line_no = 0;
+    for line in code.lines() {
+        line_no += 1;
+        println!(" {}{:<5}{} {}", C_GRAY, line_no, RESET, line);
+    }
+    println!(
+        "\n[{} line{}]",
+        line_no,
+        if line_no == 1 { "" } else { "s" }
     );
 }
 
@@ -442,6 +474,48 @@ fn compute_replace_lines(path: &str, args: &Value) -> Option<(u64, u64)> {
     Some((start_line, end_line))
 }
 
+/// Whether a tool result is a failure object.
+///
+/// `execute_tool` failures are `{"error": "<message>"}` and cancelled runs are
+/// `{"status": "error"|"denied", "message": "<reason>"}`. Tools that report
+/// errors inside their own result (`calc`, `mini_python_interpreter`) keep
+/// their dedicated rendering.
+fn is_error_result(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.get("error").and_then(|v| v.as_str()).is_some()
+        || (matches!(
+            obj.get("status").and_then(|v| v.as_str()),
+            Some("error" | "denied")
+        ) && obj.get("message").and_then(|v| v.as_str()).is_some())
+}
+
+/// Compact label for a `str_replace_editor` result `match_type` tag.
+fn match_stage_label(match_type: Option<&str>) -> String {
+    match match_type {
+        Some("exact_match") => format!("[{}exact{}] {}", C_GREEN, RESET, "Perfect match."),
+        Some("space_fuzzy_match") => format!(
+            "[{}space_fuzzy{}] {}",
+            C_GREEN, RESET, "Space-only fuzzy match."
+        ),
+        Some("tab_fuzzy_match") => format!(
+            "[{}tab_fuzzy{}] {}",
+            C_YELLOW, RESET, "Tab characters detected in indents."
+        ),
+        Some("full_fuzzy_match") => format!(
+            "[{}fuzzy{}] {}",
+            C_RED, RESET, "Major mismatch in line breaks or structure. "
+        ),
+        Some("tab_skip_blank_match") => format!(
+            "[{}tab_skip_blank{}] {}",
+            C_YELLOW, RESET, "Tab/Space mismatch, blank lines ignored."
+        ),
+        Some("full_skip_blank_match") => format!(
+            "[{}full_skip_blank{}] {}",
+            C_RED, RESET, "Major mismatch, blank lines ignored."
+        ),
+        _ => String::new(),
+    }
+}
+
 pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>) {
     // calc returns a JSON array (one element per expression), unlike the
     // object-returning tools below.
@@ -457,15 +531,28 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
         }
     };
 
+    // The reasoning loop already reports the failure; only suppress the
+    // success-shaped summary here (the message would repeat verbatim).
+    if is_error_result(obj) {
+        println!("{}[error]{}", C_RED, RESET);
+        return;
+    }
+
     match name {
         "read_file" => {
             let path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+            let content = obj.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let bytes = content.len() as u64;
+            // Image/audio results carry an encoded payload instead of a range.
+            if let Some(kind) = obj.get("content_type").and_then(|v| v.as_str()) {
+                let mime = obj.get("mime").and_then(|v| v.as_str()).unwrap_or(kind);
+                println!("[{}, {} bytes ({})]", mime, bytes, path);
+                return;
+            }
             let total = obj.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
             let start = obj.get("start").and_then(|v| v.as_u64()).unwrap_or(0);
             let end = obj.get("end").and_then(|v| v.as_u64()).unwrap_or(0);
             let unit = obj.get("unit").and_then(|v| v.as_str()).unwrap_or("lines");
-            let content = obj.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let bytes = content.len() as u64;
             let trimmed = content.trim();
             let first = truncate_str(trimmed.split('\n').next().unwrap_or(""), 20);
             let last = {
@@ -477,10 +564,27 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
             } else {
                 ("L", "lines")
             };
+            let truncated = obj
+                .get("truncated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             println!(
-                "[{} bytes, {}{}-{}{} (file total: {} {}) ({})] {} ... {}",
-                bytes, prefix, start, prefix, end, total, total_label, path, first, last
+                "[{} bytes, {}{}-{}{} (file total: {} {}) ({}){}] {} ... {}",
+                bytes,
+                prefix,
+                start,
+                prefix,
+                end,
+                total,
+                total_label,
+                path,
+                if truncated { ", truncated" } else { "" },
+                first,
+                last
             );
+            if let Some(hint) = obj.get("hint").and_then(|v| v.as_str()) {
+                println!("({})", hint);
+            }
         }
         "write_file" => {
             let path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("?");
@@ -493,7 +597,7 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
         "str_replace_editor" => {
             let path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("?");
 
-            // Extract match_type from the result JSON
+            // Extract the match stage tag from the result JSON
             let match_type = obj.get("match_type").and_then(|v| v.as_str());
 
             // Try to compute changed line numbers from the file and args
@@ -502,31 +606,7 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
             } else {
                 None
             };
-            let match_label = match match_type {
-                Some("exact_match") => format!("[{}exact{}] {}", C_GREEN, RESET, "Perfect match."),
-                Some("space_fuzzy_match") => format!(
-                    "[{}space_fuzzy{}] {}",
-                    C_GREEN, RESET, "Space-only fuzzy match."
-                ),
-                Some("tab_fuzzy_match") => format!(
-                    "[{}tab_fuzzy{}] {}",
-                    C_YELLOW, RESET, "Tab characters detected in indents."
-                ),
-                Some("full_fuzzy_match") => format!(
-                    "[{}fuzzy{}] {}",
-                    C_RED, RESET, "Major mismatch in line breaks or structure. "
-                ),
-                Some("tab_skip_blank_match") => format!(
-                    "[{}tab_skip_blank{}] {}",
-                    C_YELLOW, RESET, "Tab/Space mismatch, blank lines ignored."
-                ),
-                Some("full_skip_blank_match") => format!(
-                    "[{}full_skip_blank{}] {}",
-                    C_RED, RESET, "Major mismatch, blank lines ignored."
-                ),
-                Some(_) => String::new(),
-                None => String::new(),
-            };
+            let match_label = match_stage_label(match_type);
 
             match line_range {
                 Some((start_l, end_l)) => {
@@ -538,6 +618,11 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
             }
         }
         "grep_search" => {
+            let truncated = obj
+                .get("truncated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let truncated_suffix = if truncated { ", truncated" } else { "" };
             if let Some(files) = obj.get("files").and_then(|v| v.as_array()) {
                 for file in files {
                     println!(" - {}", file.as_str().unwrap_or("?"));
@@ -546,7 +631,12 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
                     .get("total_files")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(files.len() as u64);
-                println!("[{} file{}]", total, if total != 1 { "s" } else { "" });
+                println!(
+                    "[{} file{}{}]",
+                    total,
+                    if total != 1 { "s" } else { "" },
+                    truncated_suffix
+                );
             } else {
                 let matches_arr = obj.get("matches").and_then(|v| v.as_array());
                 let total = obj
@@ -561,7 +651,15 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
                         println!(" - {}:{}:{}", path, line, text);
                     }
                 }
-                println!("[{} match{}]", total, if total != 1 { "es" } else { "" });
+                println!(
+                    "[{} match{}{}]",
+                    total,
+                    if total != 1 { "es" } else { "" },
+                    truncated_suffix
+                );
+            }
+            if let Some(hint) = obj.get("hint").and_then(|v| v.as_str()) {
+                println!("({})", hint);
             }
         }
         "list_directory" => {
@@ -615,10 +713,14 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
                     println!();
                 }
             }
-            if exit == 0 {
-                println!("[exit {}{}{}]", C_GREEN, exit, RESET);
-            } else {
-                println!("[exit {}{}{}]", C_RED, exit, RESET);
+            let signal_suffix = match obj.get("signal").and_then(|v| v.as_i64()) {
+                Some(signal) => format!(", signal {}", signal),
+                None => String::new(),
+            };
+            let color = if exit == 0 { C_GREEN } else { C_RED };
+            println!("[exit {}{}{}{}]", color, exit, signal_suffix, RESET);
+            if let Some(hint) = obj.get("hint").and_then(|v| v.as_str()) {
+                println!("({})", hint);
             }
         }
         "fetch_web" => {
@@ -702,8 +804,14 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
 /// Pretty-print a calc result array: one line per expression element.
 fn pretty_print_calc_result(result: &Value) {
     let Some(arr) = result.as_array() else {
-        // Whole-call error object (e.g. LIMIT_EXCEEDED).
-        println!("{}Result:{} {}", C_GRAY, RESET, result);
+        // Whole-call error (e.g. LIMIT_EXCEEDED); same shape as element errors.
+        if let Some(err) = result.get("error") {
+            let code = err.get("code").and_then(|v| v.as_str()).unwrap_or("?");
+            let msg = err.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            println!("{}[{}] {}{}", C_RED, code, msg, RESET);
+        } else {
+            println!("{}Result:{} {}", C_GRAY, RESET, result);
+        }
         return;
     };
     for el in arr {
@@ -850,14 +958,18 @@ pub fn pretty_print_command(name: &str, args: &Value) {
                 Some(q) => q.to_string(),
                 None => return,
             };
+            let mut line = format!("-- Grep: {}{}{}", C_YELLOW, query, RESET);
             if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
-                println!(
-                    "-- Grep: {}{}{} (in {}{}{})",
-                    C_YELLOW, query, RESET, C_YELLOW, RESET, path
-                );
-            } else {
-                println!("-- Grep: {}{}{}", C_YELLOW, query, RESET);
+                line.push_str(&format!(" (in {}{}{})", C_YELLOW, path, RESET));
             }
+            if args
+                .get("files_with_matches")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                line.push_str(" [files only]");
+            }
+            println!("{}", line);
         }
         "list_directory" => {
             let path = match args.get("path").and_then(|v| v.as_str()) {
@@ -896,19 +1008,7 @@ pub fn pretty_print_command(name: &str, args: &Value) {
                 Some(c) => c,
                 None => return,
             };
-            let total = code.lines().count();
-            println!(
-                "-- Python ({} line{}):",
-                total,
-                if total != 1 { "s" } else { "" }
-            );
-            for line in code.lines().take(3) {
-                println!("    {}{}{}", C_GRAY, line, RESET);
-            }
-            let shown = code.lines().take(3).count();
-            if total > shown {
-                println!("    ... (+{} more)", total - shown);
-            }
+            show_code_preview("Python", code);
         }
         _ => {}
     }

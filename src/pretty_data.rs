@@ -7,11 +7,11 @@
 //!
 //! - `data_search`: Execute a read-only SQL query against a remote database.
 //!     - Preview: Show the SQL query to be executed (1 line)
-//!     - Success: Compact table with headers, column-aligned, up to 16 rows (multi-line)
+//!     - Success: Compact table with headers, column-aligned, up to 16 rows; `[0 rows]` when empty (multi-line)
 //!     - Error: Error reason (1 line)
 //! - `data_schema`: List tables or describe a specific table's columns.
-//!     - Preview: Show the schema query to be executed (1 line)
-//!     - Success: Compact table with headers (multi-line)
+//!     - Preview: The target table, or "(all tables)" (1 line)
+//!     - Success: Compact table with headers; `[0 rows]` when empty (multi-line)
 //!     - Error: Error reason (1 line)
 
 use serde_json::Value;
@@ -45,8 +45,16 @@ fn terminal_width() -> usize {
         .unwrap_or(DEFAULT_TERM_WIDTH)
 }
 
-/// Pretty-print the SQL query about to be executed.
-pub(crate) fn pretty_print_data_command(_name: &str, args: &Value) {
+/// Pretty-print the query or schema target about to be executed.
+pub(crate) fn pretty_print_data_command(name: &str, args: &Value) {
+    if name == "data_schema" {
+        let table = args
+            .get("table")
+            .and_then(|v| v.as_str())
+            .unwrap_or("(all tables)");
+        println!("-- Schema: {}{}{}", C_YELLOW, table, RESET);
+        return;
+    }
     let query = match args.get("query").and_then(|v| v.as_str()) {
         Some(q) => q,
         None => return,
@@ -173,6 +181,8 @@ pub(crate) fn pretty_print_data_result(result: &Value) {
     if body.is_empty() {
         if let Some(notice) = truncated_notice {
             println!("{}{}{}", C_GRAY, notice, RESET);
+        } else {
+            println!("[0 rows]");
         }
         return;
     }
