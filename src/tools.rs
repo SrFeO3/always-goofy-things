@@ -118,7 +118,9 @@ pub const ALLOW_COMMAND_LIST: &[&str] = &[
     "^cargo build",
     "^cargo check",
     "^cargo clean",
-    "^cargo fmt",
+    "^cargo clippy",
+    "^cargo fmt --check$",
+    "^cargo fmt -- --check$",
     "^cargo init",
     "^cargo test",
     "^cargo --version$",
@@ -127,6 +129,12 @@ pub const ALLOW_COMMAND_LIST: &[&str] = &[
     "^cargo doc",
     "^rustdoc",
     "^rustc --version$",
+    "^jq",
+    "^stat",
+    "^md5sum",
+    "^sha256sum",
+    "^wc",
+    "^nl",
     "^git status",
     "^git diff",
     "^git log",
@@ -138,7 +146,7 @@ const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10MB
 
 /// Commands allowed as later stages of a `|` pipeline.
 pub const ALLOW_PIPE_COMMAND_LIST: &[&str] = &[
-    "cat", "wc", "sort", "uniq", "nl", "head", "tail", "cut", "tr", "grep",
+    "cat", "wc", "sort", "uniq", "nl", "head", "tail", "cut", "tr", "grep", "jq",
 ];
 
 /// Rejected shell metacharacters. Quotes and backslashes too, so a `|` split
@@ -158,6 +166,8 @@ const DENY_COMMAND_ARG_PREFIX_LIST: &[(&str, usize)] = &[
     ("--pre", 4),
     ("--pre-glob", 4),
     ("--compress-program", 4),
+    // `cargo clippy --fix` rewrites source files; lint-only invocation only.
+    ("--fix", 5),
 ];
 
 /// Programs that must never run (interactive / session-taking).
@@ -231,6 +241,28 @@ fn is_interactive_command(command: &str) -> bool {
         .split_whitespace()
         .next()
         .is_some_and(|program| INTERACTIVE_COMMAND_LIST.contains(&program))
+}
+
+/// Reject the common `jq` environment-reading forms (`-n` / `env`).
+///
+/// All stages are checked because `jq` is also an allowed pipe filter.
+/// Secrets are scrubbed from the child env; this is defense in depth.
+fn check_jq_env_guard(stages: &[&str]) -> Result<()> {
+    for stage in stages {
+        let prog = stage.split_whitespace().next().unwrap_or("");
+        if prog == "jq" {
+            let toks: Vec<&str> = stage.split_whitespace().collect();
+            if toks
+                .iter()
+                .any(|t| *t == "-n" || *t == "--null-input" || *t == "env")
+            {
+                return Err(anyhow!(
+                    "[BASH_NOT_WHITELISTED] jq -n/env would read process environment; use 'jq -r <filter> <path>' instead."
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Canonicalized workspace root, registered once at startup (CLI / GUI).
@@ -1879,6 +1911,8 @@ async fn execute_bash(args: &serde_json::Value) -> Result<serde_json::Value> {
             "[SECURITY_VIOLATION] Absolute paths or directory traversal detected in bash command."
         ));
     }
+
+    check_jq_env_guard(&stages)?;
 
     // `-f` disables globbing so a filename cannot become an option.
     let output =

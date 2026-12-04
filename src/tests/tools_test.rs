@@ -985,6 +985,142 @@ fn test_is_denied_command() {
     }
 }
 
+/// Run the jq env guard the same way `execute_bash` does, without spawning.
+fn jq_env_guard(command: &str) -> anyhow::Result<()> {
+    let stages: Vec<&str> = command.trim().split('|').map(str::trim).collect();
+    super::check_jq_env_guard(&stages)
+}
+
+#[test]
+fn cargo_fmt_allows_only_exact_check_forms() {
+    // Only these two literal forms are accepted. The `$`-anchored allow-list
+    // rejects any extra argument, so rustfmt cannot re-enable file writes.
+    for cmd in ["cargo fmt --check", "cargo fmt -- --check"] {
+        assert!(super::is_allowed_command(cmd), "must accept {cmd}");
+    }
+
+    for cmd in [
+        "cargo fmt",
+        "cargo fmt --check --all",
+        "cargo fmt --all --check",
+        "cargo fmt --check -- --config emit_mode=files",
+        "cargo fmt -- --check --config emit_mode=files",
+        "cargo fmt --check --config emit_mode=files",
+        "cargo fmt --check -- --emit files",
+        "cargo fmt -- --check --file-lines spec.json",
+        "cargo fmt --check -- --config-path rustfmt.toml",
+        "cargo fmt --check extra",
+    ] {
+        assert!(!super::is_allowed_command(cmd), "must reject {cmd}");
+    }
+}
+
+#[test]
+fn cargo_fmt_rejects_any_appended_token() {
+    // Property-style check for the exact-match design: appending anything to a
+    // safe form must fail the allow-list.
+    let suffixes = [
+        "--all",
+        "-v",
+        "-q",
+        "--manifest-path Cargo.toml",
+        "--config emit_mode=files",
+        "--config-path rustfmt.toml",
+        "--emit files",
+        "x",
+    ];
+    for base in ["cargo fmt", "cargo fmt --check", "cargo fmt -- --check"] {
+        for suffix in suffixes {
+            let cmd = format!("{base} {suffix}");
+            assert!(!super::is_allowed_command(&cmd), "must reject {cmd}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn cargo_fmt_override_is_rejected_by_execute_bash() {
+    // End-to-end gate check: these must fail before spawning a process, so the
+    // check-only guarantee cannot be bypassed through execute_bash.
+    for cmd in [
+        "cargo fmt --check -- --config emit_mode=files",
+        "cargo fmt -- --check --config emit_mode=files",
+        "cargo fmt --check --all",
+        "cargo fmt",
+    ] {
+        let err = execute_bash(&json!({ "command": cmd })).await.unwrap_err();
+        assert!(
+            err.to_string().contains("BASH_NOT_WHITELISTED"),
+            "{cmd} must be rejected by the gate: {err}"
+        );
+    }
+}
+
+#[test]
+fn metadata_and_rev_parse_are_rejected() {
+    // Removed from the allow-list for simplicity; lock the removal in place.
+    for cmd in [
+        "cargo metadata --no-deps",
+        "cargo metadata --no-deps --format-version 1",
+        "cargo metadata --format-version 1 --no-deps",
+        "git rev-parse --show-toplevel",
+        "git rev-parse --verify HEAD",
+        "git rev-parse HEAD",
+    ] {
+        assert!(!super::is_allowed_command(cmd), "must not allow {cmd}");
+    }
+}
+
+#[tokio::test]
+async fn removed_commands_are_rejected_by_execute_bash() {
+    for cmd in ["cargo metadata --no-deps", "git rev-parse --show-toplevel"] {
+        let err = execute_bash(&json!({ "command": cmd })).await.unwrap_err();
+        assert!(
+            err.to_string().contains("BASH_NOT_WHITELISTED"),
+            "{cmd} must be rejected by the gate: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn clippy_fix_is_rejected_by_execute_bash() {
+    let err = execute_bash(&json!({ "command": "cargo clippy --fix" }))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("BASH_NOT_WHITELISTED"),
+        "clippy --fix must be rejected by the gate: {err}"
+    );
+}
+
+#[test]
+fn clippy_fix_is_denied_by_arg_list() {
+    // clippy: `--fix` is blocked by the shared arg deny-list.
+    for cmd in [
+        "cargo clippy --fix",
+        "cargo clippy --fix --allow-dirty",
+        "cargo clippy --fix=all",
+        "cargo clippy -- --fix",
+    ] {
+        assert!(super::is_denied_command(cmd), "must deny {cmd}");
+    }
+    for cmd in [
+        "cargo clippy",
+        "cargo clippy -- -D warnings",
+        "cargo clippy --all-targets",
+    ] {
+        assert!(!super::is_denied_command(cmd), "must allow {cmd}");
+    }
+}
+
+#[test]
+fn jq_env_access_is_rejected() {
+    // Common env-reading forms are blocked; secrets are scrubbed regardless.
+    assert!(jq_env_guard("jq . file.json").is_ok());
+    for cmd in ["jq -n .", "jq --null-input .", "jq env", "echo x | jq env"] {
+        assert!(jq_env_guard(cmd).is_err(), "must reject {cmd}");
+    }
+}
+
 #[tokio::test]
 async fn test_execute_bash_rejects_shell_syntax() {
     for command in [
