@@ -27,7 +27,9 @@ fn run_input_frames(events: Vec<egui::Event>) -> (String, bool) {
     let ctx = egui::Context::default();
     let mut input = String::from("ab");
 
-    let _ = ctx.run_ui(
+    // epaint 0.38 panics when a TexturesDelta is dropped unhandled; the
+    // headless harness has no renderer, so clear it explicitly.
+    let mut output = ctx.run_ui(
         egui::RawInput {
             focused: true,
             ..Default::default()
@@ -38,9 +40,10 @@ fn run_input_frames(events: Vec<egui::Event>) -> (String, bool) {
             });
         },
     );
+    output.textures_delta.clear();
 
     let mut send = false;
-    let _ = ctx.run_ui(
+    let mut output = ctx.run_ui(
         egui::RawInput {
             focused: true,
             events,
@@ -53,6 +56,7 @@ fn run_input_frames(events: Vec<egui::Event>) -> (String, bool) {
             });
         },
     );
+    output.textures_delta.clear();
 
     (input, send)
 }

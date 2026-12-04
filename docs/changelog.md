@@ -43,3 +43,6 @@ Todo mode (`-t`, `todo.md`) replaced by todo job runs (`/job run <todo.json> [--
 
 ## v0.9.6 (2026-11 late) - rework todo and drop batch mode
 Todo mode runs a single status-driven loop over a live plan (`todo.json` seed -> `todo.live.json`), with mechanical verification, safe replans, and resume. Batch mode (`-q`) is dropped. KB extraction verifies evidence slices, caps chunks by unit count, and finalizes empty documents.
+
+## v0.9.10 (2026-12 early) - leaner tools, clearer turns
+Small efficiency work for lean & explicit operation: bash allow-list additions, filename filters for `list_directory`, and per-turn additions (turn count, cut-off warning, input growth).

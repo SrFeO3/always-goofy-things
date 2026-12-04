@@ -82,12 +82,15 @@ fn smoke_completed_prints_stdout() {
 fn stdlib_subset_imports_work() {
     let resp = run_rw(
         "imports",
-        "import json, math, re, collections\nprint(json.dumps({'x': math.sqrt(4)}))\nprint(re.sub(r'[0-9]+', 'N', 'a1b22'))",
+        "import json, math, re, collections, csv\nprint(json.dumps({'x': math.sqrt(4)}))\nprint(re.sub(r'[0-9]+', 'N', 'a1b22'))\nprint(list(csv.reader(['a,b']))[0][1])",
     );
     assert_eq!(resp.status, MiniPythonStatus::Completed);
     let co = completed(&resp);
     assert!(co.stdout.contains("\"x\": 2.0"), "stdout: {}", co.stdout);
     assert!(co.stdout.contains("aNbN"), "stdout: {}", co.stdout);
+    // csv joined the sandboxed stdlib subset in monty 1.7 (pure string
+    // parsing, no host access).
+    assert!(co.stdout.contains("\nb\n"), "stdout: {}", co.stdout);
 }
 
 #[test]
@@ -445,7 +448,9 @@ fn environment_and_entropy_are_unavailable() {
 
 #[test]
 fn host_modules_do_not_exist() {
-    for module in ["socket", "subprocess", "ctypes", "pandas", "numpy", "csv"] {
+    // csv is intentionally absent here: it is a sandboxed stdlib module
+    // since monty 1.7 (see stdlib_subset_imports_work), not a host leak.
+    for module in ["socket", "subprocess", "ctypes", "pandas", "numpy"] {
         let resp = run_rw("mods", &format!("import {module}\nprint('IMPORTED')"));
         assert_eq!(resp.status, MiniPythonStatus::Completed);
         let co = completed(&resp);
