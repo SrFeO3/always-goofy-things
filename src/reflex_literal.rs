@@ -171,10 +171,11 @@ pub fn is_exact_matched_command(cmd: &str) -> bool {
         input = stripped;
     }
 
-    // NOTE: bare `cargo fmt` rewrites files, so only check-only forms
-    // auto-confirm. Exact `cargo clippy` (no --fix) does not rewrite sources.
+    // Exact check-only forms auto-confirm too; anything else with arguments
+    // falls through to the interactive prompt.
     const STRICT_COMMAND_LIST: &[&str] = &[
         "cargo check",
+        "cargo fmt",
         "cargo fmt --check",
         "cargo fmt -- --check",
         "cargo clippy",

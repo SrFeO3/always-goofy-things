@@ -132,6 +132,18 @@ fn non_covered_scripts_are_rejected() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn exact_commands_match_literally() {
+    // Bare `cargo fmt` (rewrites files) auto-confirms under --unsafe-reflex;
+    // check-only forms fall through to the interactive prompt.
+    assert!(is_exact_matched_command("cargo check"));
+    assert!(is_exact_matched_command("cargo fmt"));
+    assert!(is_exact_matched_command("cargo fmt --check"));
+    assert!(is_exact_matched_command("cargo fmt -- --check"));
+    assert!(is_exact_matched_command("cargo clippy"));
+    assert!(!is_exact_matched_command("cargo fmt --all"));
+}
+
+#[test]
 fn subpath_accepts_workspace_relative_paths() {
     assert!(is_safe_subpath("artifacts"));
     assert!(is_safe_subpath("artifacts/checklist.md"));

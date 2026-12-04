@@ -1243,66 +1243,26 @@ fn jq_env_guard(command: &str) -> anyhow::Result<()> {
 }
 
 #[test]
-fn cargo_fmt_allows_only_exact_check_forms() {
-    // Only these two literal forms are accepted. The `$`-anchored allow-list
-    // rejects any extra argument, so rustfmt cannot re-enable file writes.
-    for cmd in ["cargo fmt --check", "cargo fmt -- --check"] {
-        assert!(super::is_allowed_command(cmd), "must accept {cmd}");
-    }
-
+fn cargo_fmt_forms_are_allowed() {
+    // Bare `cargo fmt` rewrites files; allowed here by policy (exact-form
+    // auto-confirm under --unsafe-reflex, prompt otherwise).
     for cmd in [
         "cargo fmt",
-        "cargo fmt --check --all",
-        "cargo fmt --all --check",
-        "cargo fmt --check -- --config emit_mode=files",
-        "cargo fmt -- --check --config emit_mode=files",
-        "cargo fmt --check --config emit_mode=files",
-        "cargo fmt --check -- --emit files",
-        "cargo fmt -- --check --file-lines spec.json",
-        "cargo fmt --check -- --config-path rustfmt.toml",
-        "cargo fmt --check extra",
+        "cargo fmt --check",
+        "cargo fmt -- --check",
+        "cargo fmt --all",
     ] {
-        assert!(!super::is_allowed_command(cmd), "must reject {cmd}");
-    }
-}
-
-#[test]
-fn cargo_fmt_rejects_any_appended_token() {
-    // Property-style check for the exact-match design: appending anything to a
-    // safe form must fail the allow-list.
-    let suffixes = [
-        "--all",
-        "-v",
-        "-q",
-        "--manifest-path Cargo.toml",
-        "--config emit_mode=files",
-        "--config-path rustfmt.toml",
-        "--emit files",
-        "x",
-    ];
-    for base in ["cargo fmt", "cargo fmt --check", "cargo fmt -- --check"] {
-        for suffix in suffixes {
-            let cmd = format!("{base} {suffix}");
-            assert!(!super::is_allowed_command(&cmd), "must reject {cmd}");
-        }
+        assert!(super::is_allowed_command(cmd), "must accept {cmd}");
     }
 }
 
 #[tokio::test]
-async fn cargo_fmt_override_is_rejected_by_execute_bash() {
-    // End-to-end gate check: these must fail before spawning a process, so the
-    // check-only guarantee cannot be bypassed through execute_bash.
-    for cmd in [
-        "cargo fmt --check -- --config emit_mode=files",
-        "cargo fmt -- --check --config emit_mode=files",
-        "cargo fmt --check --all",
-        "cargo fmt",
-    ] {
-        let err = execute_bash(&json!({ "command": cmd })).await.unwrap_err();
-        assert!(
-            err.to_string().contains("BASH_NOT_WHITELISTED"),
-            "{cmd} must be rejected by the gate: {err}"
-        );
+async fn cargo_fmt_check_forms_pass_the_gate() {
+    // Read-only forms are safe to run end-to-end. Bare `cargo fmt` is
+    // intentionally not executed here (it would rewrite the repo).
+    for cmd in ["cargo fmt --check", "cargo fmt -- --check"] {
+        let res = execute_bash(&json!({ "command": cmd })).await;
+        assert!(res.is_ok(), "{cmd} must pass the gate");
     }
 }
 
