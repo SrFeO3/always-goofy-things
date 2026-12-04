@@ -622,6 +622,257 @@ fn test_list_directory_recursive() {
     fs::remove_dir_all(dir).ok();
 }
 
+#[test]
+fn test_list_directory_name_filters() {
+    let dir = get_temp_path("ls_name");
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("main.rs"), "r").unwrap();
+    fs::write(dir.join("lib.rs"), "r").unwrap();
+    fs::write(dir.join("notes.md"), "m").unwrap();
+    fs::write(dir.join("sub").join("deep.rs"), "d").unwrap();
+    fs::write(dir.join("sub").join("test_helper.rs"), "t").unwrap();
+
+    // ends_with: full recursive set narrowed to Rust sources.
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "recursive": true, "file_name_ends_with": ".rs" }),
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        list_names(&res),
+        vec!["lib.rs", "main.rs", "sub/deep.rs", "sub/test_helper.rs"]
+    );
+
+    // contains: a filtered-out directory is still descended into.
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "recursive": true, "file_name_contains": "test" }),
+        0,
+    )
+    .unwrap();
+    assert_eq!(list_names(&res), vec!["sub/test_helper.rs"]);
+
+    // starts_with + ends_with combine with AND.
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "recursive": true, "file_name_starts_with": "test_", "file_name_ends_with": ".rs" }),
+        0,
+    )
+    .unwrap();
+    assert_eq!(list_names(&res), vec!["sub/test_helper.rs"]);
+
+    // Non-recursive: names only, no descent.
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "file_name_ends_with": ".rs" }),
+        0,
+    )
+    .unwrap();
+    assert_eq!(list_names(&res), vec!["lib.rs", "main.rs"]);
+
+    // Empty string means no filtering.
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "file_name_ends_with": "" }),
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        list_names(&res),
+        vec!["lib.rs", "main.rs", "notes.md", "sub"]
+    );
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn test_list_directory_exclude_dirs() {
+    let dir = get_temp_path("ls_excl");
+    fs::create_dir_all(dir.join("target").join("build")).unwrap();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("target").join("build").join("out.rs"), "x").unwrap();
+    fs::write(dir.join("target").join("cached.txt"), "x").unwrap();
+    fs::write(dir.join("src").join("main.rs"), "x").unwrap();
+    fs::write(dir.join("top.rs"), "x").unwrap();
+
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "recursive": true, "exclude_dirs": ["target"] }),
+        0,
+    )
+    .unwrap();
+    // The excluded directory itself is not listed either.
+    assert_eq!(list_names(&res), vec!["src", "src/main.rs", "top.rs"]);
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn test_list_directory_entry_type() {
+    let dir = get_temp_path("ls_type");
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("a.txt"), "a").unwrap();
+
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "entry_type": "file" }),
+        0,
+    )
+    .unwrap();
+    assert_eq!(list_names(&res), vec!["a.txt"]);
+
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "entry_type": "directory" }),
+        0,
+    )
+    .unwrap();
+    assert_eq!(list_names(&res), vec!["sub"]);
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn test_list_directory_offset_counts_filtered_entries() {
+    let dir = get_temp_path("ls_off");
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..5 {
+        fs::write(dir.join(format!("f{i}.txt")), "x").unwrap();
+        fs::write(dir.join(format!("g{i}.md")), "x").unwrap();
+    }
+
+    // The filtered set is f0..f4; offset applies to it, not to the raw walk.
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "file_name_ends_with": ".txt", "offset": 2, "limit": 2 }),
+        0,
+    )
+    .unwrap();
+    assert_eq!(list_names(&res), vec!["f2.txt", "f3.txt"]);
+    assert_eq!(res["next_offset"], json!(4));
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn test_list_directory_rejects_bad_filters() {
+    let dir = get_temp_path("ls_bad");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.txt"), "a").unwrap();
+
+    // A slash belongs in `path`, never in the name-only filters.
+    for bad in [
+        json!({ "path": dir.to_str().unwrap(), "file_name_ends_with": "src/main.rs" }),
+        json!({ "path": dir.to_str().unwrap(), "file_name_contains": 42 }),
+        json!({ "path": dir.to_str().unwrap(), "entry_type": "symlink" }),
+        json!({ "path": dir.to_str().unwrap(), "entry_type": 1 }),
+        json!({ "path": dir.to_str().unwrap(), "exclude_dirs": ["a/b"] }),
+        json!({ "path": dir.to_str().unwrap(), "exclude_dirs": [".."] }),
+        json!({ "path": dir.to_str().unwrap(), "exclude_dirs": "target" }),
+    ] {
+        let err = execute_list_directory(&bad, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("INVALID_ARGUMENTS"),
+            "{bad} must be rejected: {err}"
+        );
+    }
+
+    // Too many exclusions are rejected instead of silently truncated.
+    let many: Vec<String> = (0..21).map(|i| format!("d{i}")).collect();
+    let err = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "exclude_dirs": many }),
+        0,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("INVALID_ARGUMENTS"), "{err}");
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn test_list_directory_exclude_dirs_nested() {
+    let dir = get_temp_path("ls_excl_nest");
+    fs::create_dir_all(dir.join("a").join("target")).unwrap();
+    fs::create_dir_all(dir.join("b")).unwrap();
+    fs::write(dir.join("a").join("target").join("out.rs"), "x").unwrap();
+    fs::write(dir.join("a").join("keep.rs"), "x").unwrap();
+    fs::write(dir.join("b").join("main.rs"), "x").unwrap();
+
+    // Exclusion applies at any depth: no listing, no descent.
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "recursive": true, "exclude_dirs": ["target"] }),
+        0,
+    )
+    .unwrap();
+    assert_eq!(list_names(&res), vec!["a", "a/keep.rs", "b", "b/main.rs"]);
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn test_list_directory_exclude_dirs_allows_double_dots_in_name() {
+    let dir = get_temp_path("ls_dots");
+    fs::create_dir_all(dir.join("foo..bar")).unwrap();
+    fs::write(dir.join("foo..bar").join("x.txt"), "x").unwrap();
+    fs::write(dir.join("keep.txt"), "x").unwrap();
+
+    // ".." is only rejected as a whole name; "foo..bar" is a legal name.
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "recursive": true, "exclude_dirs": ["foo..bar"] }),
+        0,
+    )
+    .unwrap();
+    assert_eq!(list_names(&res), vec!["keep.txt"]);
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn test_list_directory_file_type_still_descends() {
+    let dir = get_temp_path("ls_file_desc");
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("sub").join("deep.rs"), "x").unwrap();
+    fs::write(dir.join("top.txt"), "x").unwrap();
+
+    // Directories are descended into even though only files are listed.
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "recursive": true, "entry_type": "file" }),
+        0,
+    )
+    .unwrap();
+    assert_eq!(list_names(&res), vec!["sub/deep.rs", "top.txt"]);
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn test_list_directory_exact_limit_is_not_truncated() {
+    let dir = get_temp_path("ls_exact");
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..3 {
+        fs::write(dir.join(format!("f{i}.txt")), "x").unwrap();
+    }
+
+    let res =
+        execute_list_directory(&json!({ "path": dir.to_str().unwrap(), "limit": 3 }), 0).unwrap();
+    assert_eq!(list_names(&res), vec!["f0.txt", "f1.txt", "f2.txt"]);
+    assert_eq!(res["truncated"], false);
+    assert!(res.get("next_offset").is_none());
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn test_list_directory_no_match_has_no_hint() {
+    let dir = get_temp_path("ls_nomatch");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.txt"), "a").unwrap();
+
+    let res = execute_list_directory(
+        &json!({ "path": dir.to_str().unwrap(), "file_name_ends_with": ".zzz" }),
+        0,
+    )
+    .unwrap();
+    assert!(list_names(&res).is_empty());
+    assert_eq!(res["truncated"], false);
+    assert!(res.get("next_offset").is_none());
+    assert!(res.get("hint").is_none());
+
+    fs::remove_dir_all(dir).ok();
+}
+
 #[cfg(unix)]
 #[test]
 fn test_list_directory_does_not_follow_symlinked_dirs() {

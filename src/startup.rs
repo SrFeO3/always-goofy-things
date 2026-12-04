@@ -410,7 +410,7 @@ fn base_system_sections(is_enabled: impl Fn(&str) -> bool) -> Vec<String> {
     if is_enabled("list_directory") {
         retrieval_names.push("list_directory");
         retrieval_lines.push(
-            "- list_directory: List files and directories (optionally recursive) to explore the project structure.",
+            "- list_directory: List files and directories (optionally recursive) to explore the project structure. Prefer file_name_ends_with / file_name_contains over a full recursive dump when looking for a file by name.",
         );
     }
     if is_enabled("grep_search") {

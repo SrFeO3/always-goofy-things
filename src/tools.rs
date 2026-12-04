@@ -372,15 +372,20 @@ pub fn get_tool_definitions(
             "type": "function",
             "function": {
                 "name": "list_directory",
-                "description": "List files and directories in a directory. Results are sorted by path and capped; when truncated, continue with the returned `next_offset` or narrow the path.",
+                "description": "List files and directories in a directory. Results are sorted by path and capped; when truncated, continue with the returned `next_offset` or narrow the path. Prefer file_name_ends_with / file_name_contains over listing everything when looking for a file by name.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string", "description": "Path relative to the workspace root. Do not start with '/' or '../'." },
                         "recursive": { "type": "boolean", "default": false, "description": "Descend into subdirectories (like ls -R)." },
                         "include_hidden": { "type": "boolean", "default": false, "description": "Include dot-entries such as .git and .env (like ls -a)." },
-                        "offset": { "type": "integer", "default": 0, "description": "Number of entries to skip (for pagination)." },
-                        "limit": { "type": "integer", "default": 200, "description": "Maximum entries to return (1-1000)." }
+                        "offset": { "type": "integer", "default": 0, "description": "Number of entries to skip (for pagination). Counts filtered entries." },
+                        "limit": { "type": "integer", "default": 200, "description": "Maximum entries to return (1-1000, after filtering)." },
+                        "file_name_starts_with": { "type": "string", "description": "Match against the entry name only (not the path), case-sensitively. Empty or omitted means no filtering." },
+                        "file_name_ends_with": { "type": "string", "description": "Same matching rule. Example: \".rs\" lists only Rust sources; with \"recursive\": true, \"Cargo.toml\" matches that suffix at every level." },
+                        "file_name_contains": { "type": "string", "description": "Same matching rule. Example: \"test\". The three file_name_* conditions combine with AND; call again for OR." },
+                        "exclude_dirs": { "type": "array", "items": { "type": "string" }, "maxItems": 20, "description": "Directory names to skip entirely at any depth (exact match, no wildcards; at most 20). Example: [\"target\", \".git\"]. Pruned before walking, not just hidden." },
+                        "entry_type": { "type": "string", "enum": ["file", "directory", "both"], "default": "both", "description": "Filter by entry kind. \"file\" avoids spending the limit on directories." }
                     },
                     "required": ["path"]
                 }
@@ -1498,10 +1503,20 @@ const LIST_DIR_DEFAULT_LIMIT: usize = 200;
 const LIST_DIR_MAX_LIMIT: usize = 1000;
 /// Safety cap on entries examined per call, bounding pathological trees.
 const LIST_DIR_MAX_VISITED: usize = 100_000;
-/// Longest possible truncation hint (max u64 offset digits), reserved when
-/// enforcing `--max-tool-result-bytes`.
+/// Reserved hint budget for `--max-tool-result-bytes`. Sized for the
+/// next_offset hint with a max-u64 offset; the longer no-entries hint omits
+/// next_offset, so this reserve remains conservative.
 const LIST_DIR_HINT_RESERVE: &str =
     "Results truncated; continue with offset=18446744073709551615 or narrow the path.";
+
+/// Entry-kind filter for `list_directory`.
+#[derive(Clone, Copy, Default)]
+enum ListEntryType {
+    File,
+    Directory,
+    #[default]
+    Both,
+}
 
 /// DFS pre-order accumulator for `list_directory`. Children are visited in
 /// name order at each level, so the output is sorted by relative path.
@@ -1516,6 +1531,11 @@ struct ListWalk {
     visited: usize,
     hit_cap: bool,
     entries: Vec<serde_json::Value>,
+    name_starts_with: Option<String>,
+    name_ends_with: Option<String>,
+    name_contains: Option<String>,
+    exclude_dirs: Vec<String>,
+    entry_type: ListEntryType,
 }
 
 impl ListWalk {
@@ -1566,7 +1586,8 @@ impl ListWalk {
 
         for entry in children {
             let name = entry.file_name();
-            let rel = format!("{}{}", prefix, name.to_string_lossy());
+            let base: &str = &name.to_string_lossy();
+            let rel = format!("{}{}", prefix, base);
             let is_dir = match entry.file_type() {
                 Ok(file_type) => file_type.is_dir(),
                 Err(_) if strict => {
@@ -1576,34 +1597,61 @@ impl ListWalk {
                 }
                 Err(_) => continue,
             };
-            // Size is only meaningful for files; directories omit it.
-            let size = if is_dir {
-                None
-            } else {
-                match entry.metadata() {
-                    Ok(metadata) => Some(metadata.len()),
-                    Err(_) if strict => {
-                        return Err(anyhow!(
-                            "[DIRECTORY_READ_FAILED] Could not read file metadata."
-                        ));
-                    }
-                    Err(_) => continue,
-                }
-            };
-
-            if self.index >= self.offset {
-                let mut item = json!({
-                    "name": rel.clone(),
-                    "type": if is_dir { "directory" } else { "file" },
-                });
-                if let Some(size) = size {
-                    item["size"] = json!(size);
-                }
-                self.entries.push(item);
+            // Excluded directories are skipped entirely: neither listed
+            // nor descended into (they still count toward the visit cap).
+            if is_dir && self.exclude_dirs.iter().any(|d| d.as_str() == base) {
+                continue;
             }
-            self.index += 1;
-            if self.has_enough() {
-                return Ok(());
+            // Name and kind filters apply to the listed entries, not to
+            // traversal: a filtered-out directory is still descended into
+            // (e.g. ends_with ".rs" must look inside "src").
+            let name_ok = self
+                .name_starts_with
+                .as_ref()
+                .is_none_or(|s| base.starts_with(s.as_str()))
+                && self
+                    .name_ends_with
+                    .as_ref()
+                    .is_none_or(|s| base.ends_with(s.as_str()))
+                && self
+                    .name_contains
+                    .as_ref()
+                    .is_none_or(|s| base.contains(s.as_str()));
+            let kind_ok = match self.entry_type {
+                ListEntryType::Both => true,
+                ListEntryType::File => !is_dir,
+                ListEntryType::Directory => is_dir,
+            };
+            if name_ok && kind_ok {
+                // Size is only meaningful for files; directories omit it.
+                let size = if is_dir {
+                    None
+                } else {
+                    match entry.metadata() {
+                        Ok(metadata) => Some(metadata.len()),
+                        Err(_) if strict => {
+                            return Err(anyhow!(
+                                "[DIRECTORY_READ_FAILED] Could not read file metadata."
+                            ));
+                        }
+                        Err(_) => continue,
+                    }
+                };
+
+                if self.index >= self.offset {
+                    let mut item = json!({
+                        "name": rel.clone(),
+                        "type": if is_dir { "directory" } else { "file" },
+                    });
+                    if let Some(size) = size {
+                        item["size"] = json!(size);
+                    }
+                    self.entries.push(item);
+                }
+                self.index += 1;
+                if self.has_enough() {
+                    return Ok(());
+                }
             }
             // Symlinked directories report as files and are never followed,
             // which also prevents traversal cycles.
@@ -1615,6 +1663,68 @@ impl ListWalk {
             }
         }
         Ok(())
+    }
+}
+
+/// Optional basename filter for `list_directory`: missing/null/empty means
+/// no filtering. Values match the entry name only, so a `/` is rejected to
+/// keep the name-only contract explicit (a path belongs in `path`).
+fn parse_name_filter(args: &serde_json::Value, key: &str) -> Result<Option<String>> {
+    match &args[key] {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) if s.is_empty() => Ok(None),
+        serde_json::Value::String(s) if s.contains('/') => Err(anyhow!(
+            "[INVALID_ARGUMENTS] '{key}' matches the entry name only; must not contain '/'."
+        )),
+        serde_json::Value::String(s) => Ok(Some(s.clone())),
+        _ => Err(anyhow!("[INVALID_ARGUMENTS] '{key}' must be a string.")),
+    }
+}
+
+/// Directory basenames to skip entirely in `list_directory`.
+fn parse_exclude_dirs(value: &serde_json::Value) -> Result<Vec<String>> {
+    match value {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Array(items) => {
+            if items.len() > 20 {
+                return Err(anyhow!(
+                    "[INVALID_ARGUMENTS] 'exclude_dirs' accepts at most 20 entries."
+                ));
+            }
+            let mut dirs = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item.as_str().ok_or_else(|| {
+                    anyhow!("[INVALID_ARGUMENTS] 'exclude_dirs' entries must be strings.")
+                })?;
+                if s.is_empty() || s.contains('/') || s == "." || s == ".." {
+                    return Err(anyhow!(
+                        "[INVALID_ARGUMENTS] 'exclude_dirs' entries must be plain directory names."
+                    ));
+                }
+                dirs.push(s.to_string());
+            }
+            Ok(dirs)
+        }
+        _ => Err(anyhow!(
+            "[INVALID_ARGUMENTS] 'exclude_dirs' must be an array of strings."
+        )),
+    }
+}
+
+fn parse_entry_type(value: &serde_json::Value) -> Result<ListEntryType> {
+    match value {
+        serde_json::Value::Null => Ok(ListEntryType::Both),
+        serde_json::Value::String(s) => match s.as_str() {
+            "file" => Ok(ListEntryType::File),
+            "directory" => Ok(ListEntryType::Directory),
+            "both" => Ok(ListEntryType::Both),
+            _ => Err(anyhow!(
+                "[INVALID_ARGUMENTS] 'entry_type' must be one of: file, directory, both."
+            )),
+        },
+        _ => Err(anyhow!(
+            "[INVALID_ARGUMENTS] 'entry_type' must be one of: file, directory, both."
+        )),
     }
 }
 
@@ -1632,7 +1742,17 @@ fn execute_list_directory(
         .as_u64()
         .unwrap_or(LIST_DIR_DEFAULT_LIMIT as u64)
         .clamp(1, LIST_DIR_MAX_LIMIT as u64) as usize;
+    let name_starts_with = parse_name_filter(args, "file_name_starts_with")?;
+    let name_ends_with = parse_name_filter(args, "file_name_ends_with")?;
+    let name_contains = parse_name_filter(args, "file_name_contains")?;
+    let exclude_dirs = parse_exclude_dirs(&args["exclude_dirs"])?;
+    let entry_type = parse_entry_type(&args["entry_type"])?;
 
+    let filters_active = name_starts_with.is_some()
+        || name_ends_with.is_some()
+        || name_contains.is_some()
+        || !exclude_dirs.is_empty()
+        || !matches!(entry_type, ListEntryType::Both);
     let mut walk = ListWalk {
         include_hidden,
         recursive,
@@ -1642,6 +1762,11 @@ fn execute_list_directory(
         visited: 0,
         hit_cap: false,
         entries: Vec::new(),
+        name_starts_with,
+        name_ends_with,
+        name_contains,
+        exclude_dirs,
+        entry_type,
     };
     walk.walk(Path::new(path), "", true)?;
 
@@ -1702,7 +1827,11 @@ fn execute_list_directory(
     } else if truncated {
         result.insert(
             "hint".to_string(),
-            json!("Listing too large; narrow the path."),
+            json!(if filters_active {
+                "No entries returned within the visit cap; narrow the path or loosen the filters / exclusions."
+            } else {
+                "Listing too large; narrow the path."
+            }),
         );
     }
     Ok(json!(result))

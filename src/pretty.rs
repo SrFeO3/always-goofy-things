@@ -24,7 +24,7 @@
 //!     - Success: Minimal, `grep`-like terminal output; adds `, truncated` and a hint when capped (multi-line)
 //!     - Error: Error reason (1 line)
 //! - `list_directory`: List the contents of a directory to explore the project structure.
-//!     - Preview: Show the target path (1 line)
+//!     - Preview: Show the target path plus active scope and filters (1 line)
 //!     - Success: Minimal, `ls`-like terminal output; adds `, truncated` and a hint when capped (multi-line)
 //!     - Error: Error reason (1 line)
 //! - `execute_bash`: Run terminal commands to perform development tasks.
@@ -912,6 +912,65 @@ pub fn pretty_print_broken_tool_call(
     println!("\x1b[91m----------------------------------------------\x1b[0m\n");
 }
 
+/// One-line summary of `list_directory` scope for the approval preview.
+/// Returns `None` when no scope flag or filter is set. Values come from the
+/// unvalidated LLM call, so names are debug-formatted (no raw control
+/// characters reach the terminal) and `entry_type` only ever shows the two
+/// known values.
+fn list_directory_filter_summary(args: &Value) -> Option<String> {
+    let mut filters: Vec<String> = Vec::new();
+    if args
+        .get("recursive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        filters.push("recursive".to_string());
+    }
+    if args
+        .get("include_hidden")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        filters.push("hidden".to_string());
+    }
+    for key in [
+        "file_name_starts_with",
+        "file_name_ends_with",
+        "file_name_contains",
+    ] {
+        if let Some(v) = args
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            let label = key
+                .strip_prefix("file_name_")
+                .unwrap_or(key)
+                .replace('_', " ");
+            filters.push(format!("{} {:?}", label, v));
+        }
+    }
+    if let Some(arr) = args.get("exclude_dirs").and_then(|v| v.as_array()) {
+        let names: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| format!("{:?}", s)))
+            .collect();
+        if !names.is_empty() {
+            filters.push(format!("excluding {}", names.join(", ")));
+        }
+    }
+    if let Some(t) = args.get("entry_type").and_then(|v| v.as_str())
+        && matches!(t, "file" | "directory")
+    {
+        filters.push(format!("{} only", t));
+    }
+    if filters.is_empty() {
+        None
+    } else {
+        Some(filters.join("; "))
+    }
+}
+
 // Pretty-print command preview before execution.
 pub fn pretty_print_command(name: &str, args: &Value) {
     match name {
@@ -976,7 +1035,11 @@ pub fn pretty_print_command(name: &str, args: &Value) {
                 Some(p) => p.to_string(),
                 None => return,
             };
-            println!("-- List: {}{}{}", C_YELLOW, path, RESET);
+            let mut line = format!("-- List: {}{}{}", C_YELLOW, path, RESET);
+            if let Some(summary) = list_directory_filter_summary(args) {
+                line.push_str(&format!(" [{}]", summary));
+            }
+            println!("{}", line);
         }
         "fetch_web" => {
             let url = match args.get("url").and_then(|v| v.as_str()) {

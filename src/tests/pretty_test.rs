@@ -236,6 +236,51 @@ fn test_pretty_print_command_grep_files_only() {
 }
 
 #[test]
+fn test_list_directory_filter_summary() {
+    // No scope flags or filters: no summary.
+    assert_eq!(
+        list_directory_filter_summary(&serde_json::json!({ "path": "." })),
+        None
+    );
+    // Empty and default values are treated as unset.
+    assert_eq!(
+        list_directory_filter_summary(
+            &serde_json::json!({ "path": ".", "file_name_ends_with": "", "entry_type": "both" })
+        ),
+        None
+    );
+    // Scope flags, name filters, exclusions, and kind in one line.
+    assert_eq!(
+        list_directory_filter_summary(&serde_json::json!({
+            "path": ".",
+            "recursive": true,
+            "file_name_ends_with": ".rs",
+            "exclude_dirs": ["target"],
+            "entry_type": "file",
+        })),
+        Some("recursive; ends with \".rs\"; excluding \"target\"; file only".to_string())
+    );
+    // Control characters are escaped; unknown entry types never show.
+    assert_eq!(
+        list_directory_filter_summary(&serde_json::json!({
+            "path": ".",
+            "exclude_dirs": ["a\nb", "x\ty"],
+            "entry_type": "symlink",
+        })),
+        Some("excluding \"a\\nb\", \"x\\ty\"".to_string())
+    );
+    // Non-array / non-string filter values are ignored here (the tool gate rejects them).
+    assert_eq!(
+        list_directory_filter_summary(&serde_json::json!({
+            "path": ".",
+            "exclude_dirs": "target",
+            "entry_type": 1,
+        })),
+        None
+    );
+}
+
+#[test]
 fn is_error_result_covers_tool_failures_only() {
     let failed = serde_json::json!({ "error": "[BASH_NOT_WHITELISTED] Command not in whitelist." });
     assert!(is_error_result(failed.as_object().unwrap()));
