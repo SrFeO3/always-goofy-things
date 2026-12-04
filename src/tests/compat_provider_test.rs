@@ -57,6 +57,42 @@ fn test_anthropic_user_with_text_only_blocks_passes_through() {
 }
 
 // ------------------------------------------------------------------
+// ------------------------------------------------------------------
+// Anthropic message_delta: stop_reason must survive as finish_reason
+// ------------------------------------------------------------------
+
+#[test]
+fn test_anthropic_message_delta_keeps_stop_reason_and_usage() {
+    // A cut-off response: usage for accounting plus max_tokens for the
+    // cut-off warning downstream.
+    let event = json!({
+        "type": "message_delta",
+        "delta": { "stop_reason": "max_tokens" },
+        "usage": { "output_tokens": 100 }
+    });
+    let converted = convert_anth_to_openai_format(event, &mut 0);
+    assert_eq!(
+        converted["usage"],
+        json!({ "prompt_tokens": 0, "completion_tokens": 100 })
+    );
+    assert_eq!(
+        converted["choices"][0]["finish_reason"],
+        json!("max_tokens")
+    );
+}
+
+#[test]
+fn test_anthropic_message_delta_without_usage_keeps_stop_reason() {
+    // stop_reason alone (no usage block) must still surface.
+    let event = json!({
+        "type": "message_delta",
+        "delta": { "stop_reason": "end_turn" }
+    });
+    let converted = convert_anth_to_openai_format(event, &mut 0);
+    assert_eq!(converted["choices"][0]["finish_reason"], json!("end_turn"));
+    assert!(converted.get("usage").is_none());
+}
+
 // Ollama image extraction tests
 // ------------------------------------------------------------------
 

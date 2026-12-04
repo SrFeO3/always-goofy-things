@@ -207,7 +207,7 @@ fn line_after(usage: Usage, model: &str) -> String {
     };
     let mut m = Metrics::default();
     m.record_call(rec, 0);
-    format_token_line(&usage, &m.totals)
+    format_token_line(&usage, &m.totals, None)
 }
 
 /// Non-cache models keep the legacy `---` cache columns.
@@ -233,6 +233,92 @@ fn test_format_token_line_with_cache_and_reasoning() {
          (Reasoning 0.1K (100)) | Total: In 1.5K (1500), Cache 0.2K (200), \
          CacheW 0.1K (100), Out 0.2K (200) (Reasoning 0.1K (100))"
     );
+}
+
+/// Growth delta against the previous turn's input size.
+#[test]
+fn test_format_token_line_shows_prompt_growth() {
+    // normal = 1500; +0.5K up, -0.5K down, exact match hides the suffix.
+    let up = format_token_line(
+        &usage(1500, 0, 0, 300, 0),
+        &ModelTotals::default(),
+        Some(1000),
+    );
+    assert!(up.starts_with("Turn: In 1.5K (1500) (+0.5K),"), "{up}");
+    let down = format_token_line(
+        &usage(1500, 0, 0, 300, 0),
+        &ModelTotals::default(),
+        Some(2000),
+    );
+    assert!(down.starts_with("Turn: In 1.5K (1500) (-0.5K),"), "{down}");
+    let same = format_token_line(
+        &usage(1500, 0, 0, 300, 0),
+        &ModelTotals::default(),
+        Some(1500),
+    );
+    assert!(same.starts_with("Turn: In 1.5K (1500),"), "{same}");
+    // Sub-50-token wobble is hidden: K-notation cannot represent it.
+    let tiny = format_token_line(
+        &usage(1500, 0, 0, 300, 0),
+        &ModelTotals::default(),
+        Some(1499),
+    );
+    assert!(tiny.starts_with("Turn: In 1.5K (1500),"), "{tiny}");
+    let tiny_neg = format_token_line(
+        &usage(1500, 0, 0, 300, 0),
+        &ModelTotals::default(),
+        Some(1451),
+    );
+    assert!(tiny_neg.starts_with("Turn: In 1.5K (1500),"), "{tiny_neg}");
+    let edge = format_token_line(
+        &usage(1500, 0, 0, 300, 0),
+        &ModelTotals::default(),
+        Some(1450),
+    );
+    assert!(edge.starts_with("Turn: In 1.5K (1500) (+0.1K),"), "{edge}");
+    // Zero-usage calls carry no input signal: no growth marker even with a
+    // previous turn on record.
+    let zero = format_token_line(&usage(0, 0, 0, 0, 0), &ModelTotals::default(), Some(1200));
+    assert!(zero.starts_with("Turn: In 0.0K (0),"), "{zero}");
+    let first = format_token_line(&usage(1500, 0, 0, 300, 0), &ModelTotals::default(), None);
+    assert!(first.starts_with("Turn: In 1.5K (1500),"), "{first}");
+}
+
+/// The last-turn input size tracks real usage and survives zero-usage records.
+#[test]
+fn test_last_prompt_tokens_ignores_zero_usage_records() {
+    let mut m = Metrics::default();
+    let (r, tc) = rec(
+        "gpt-4o",
+        "main",
+        usage(1500, 200, 100, 300, 0),
+        CallStatus::Ok,
+        100,
+        0,
+    );
+    m.record_call(r, tc);
+    // normal = 1500 - 200 - 100 = 1200.
+    assert_eq!(m.last_prompt_tokens, Some(1200));
+    let (r, tc) = rec(
+        "gpt-4o",
+        "main",
+        usage(0, 0, 0, 0, 0),
+        CallStatus::Ok,
+        100,
+        0,
+    );
+    m.record_call(r, tc);
+    assert_eq!(m.last_prompt_tokens, Some(1200));
+    let (r, tc) = rec(
+        "gpt-4o",
+        "main",
+        Usage::default(),
+        CallStatus::HttpError,
+        100,
+        0,
+    );
+    m.record_call(r, tc);
+    assert_eq!(m.last_prompt_tokens, Some(1200));
 }
 
 /// Numeric compatibility with the legacy aggregation:

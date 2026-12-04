@@ -1,6 +1,6 @@
 # Always-Goofy-Things
 
-To demonstrate the core mechanics of iterative LLM function-calling, this lightweight, experimental CLI application showcases the workflow in the context of AI-assisted software development. It interacts with LLMs to reason about tasks, executes system tools with user confirmation when needed, and processes long todo lists sequentially in an outer loop, spawning a fresh LLM instance for each task.
+To demonstrate the core mechanics of iterative LLM function-calling, this lightweight, experimental CLI application showcases a lean and explicit workflow for AI-assisted software development and investigation beyond code. It interacts with LLMs to reason about tasks, executes system tools with user confirmation when needed, and processes long todo lists sequentially in an outer loop, spawning a fresh LLM instance for each task.
 
 > [!CAUTION]
 > **Experimental Implementation**: AI unpredictability and bugs may cause unexpected behavior.

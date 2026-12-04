@@ -140,6 +140,7 @@ pub(crate) struct Metrics {
     pub(crate) calls: Vec<LlmCallRecord>,
     pub(crate) by_model: HashMap<String, ModelTotals>,
     pub(crate) totals: ModelTotals,
+    pub(crate) last_prompt_tokens: Option<u64>,
 }
 
 /// Cap on the in-memory per-call log (oldest records dropped).
@@ -154,6 +155,13 @@ impl Metrics {
             .entry(rec.model.clone())
             .or_default()
             .accumulate(&rec, tool_call_count);
+        if rec.usage.prompt_tokens > 0 {
+            let details = rec.usage.prompt_tokens_details.as_ref();
+            let cached = details.map(|d| d.cached_tokens as u64).unwrap_or(0);
+            let cache_write = details.map(|d| d.cache_creation_tokens as u64).unwrap_or(0);
+            self.last_prompt_tokens =
+                Some((rec.usage.prompt_tokens as u64).saturating_sub(cached + cache_write));
+        }
         self.calls.push(rec);
         if self.calls.len() > MAX_CALL_RECORDS {
             let overflow = self.calls.len() - MAX_CALL_RECORDS;
@@ -191,7 +199,13 @@ pub(crate) fn fmt_ms(ms: u64) -> String {
 ///
 /// Turn values come from the call's own `Usage`; totals come from the
 /// already-accumulated session `totals` (they include the current call).
-pub(crate) fn format_token_line(usage: &Usage, totals: &ModelTotals) -> String {
+/// `prev_prompt_tokens`, if given, adds a `(+x.xK)` / `(-x.xK)` growth
+/// marker for changes of 50+ tokens.
+pub(crate) fn format_token_line(
+    usage: &Usage,
+    totals: &ModelTotals,
+    prev_prompt_tokens: Option<u64>,
+) -> String {
     let details = usage.prompt_tokens_details.as_ref();
     let cached = details.map(|d| d.cached_tokens as u64).unwrap_or(0);
     let cache_write = details.map(|d| d.cache_creation_tokens as u64).unwrap_or(0);
@@ -216,9 +230,25 @@ pub(crate) fn format_token_line(usage: &Usage, totals: &ModelTotals) -> String {
     } else {
         "---".to_string()
     };
+    // No marker for zero-usage calls or sub-50-token wobble (unrepresentable
+    // in K-notation).
+    let growth = match prev_prompt_tokens {
+        Some(prev) if normal > 0 => {
+            let diff = normal as i64 - prev as i64;
+            if diff.abs() < 50 {
+                String::new()
+            } else if diff >= 0 {
+                format!(" (+{:.1}K)", diff as f64 / 1000.0)
+            } else {
+                format!(" (-{:.1}K)", (-diff) as f64 / 1000.0)
+            }
+        }
+        _ => String::new(),
+    };
     let mut turn = format!(
-        "In {}, Cache {}, CacheW {}, Out {}",
+        "In {}{}, Cache {}, CacheW {}, Out {}",
         fmt_tokens(normal),
+        growth,
         cache_turn,
         cachew_turn,
         fmt_tokens(out_normal)

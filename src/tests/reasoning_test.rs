@@ -67,6 +67,36 @@ async fn test_tool_smoke_read_file_and_grep() {
     assert!(res.to_string().contains("unique_probe_token_42"));
 }
 
+#[test]
+fn test_truncated_finish_reason_matching() {
+    // Token-limit stops across providers; Ollama appends " (ollama)",
+    // Responses reports "max_output_tokens".
+    for hit in [
+        "length",
+        "LENGTH",
+        "length (ollama)",
+        "max_tokens",
+        "MAX_TOKENS",
+        "max_output_tokens (responses)",
+    ] {
+        assert!(super::is_truncated_finish_reason(hit), "must match {hit}");
+    }
+    // Normal stops, tool calls, filters, and bare abnormal states.
+    for miss in [
+        "stop",
+        "end_turn",
+        "tool_calls",
+        "content_filter",
+        "incomplete (responses)",
+        "",
+    ] {
+        assert!(
+            !super::is_truncated_finish_reason(miss),
+            "must not match {miss}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_tool_smoke_disabled_tool_refused() {
     // Defense in depth: disabled tools must be refused even if called.

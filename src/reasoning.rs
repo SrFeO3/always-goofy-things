@@ -91,6 +91,13 @@ fn capture_chunk_diagnostics(
     None
 }
 
+/// Whether a finish reason means the output was cut by a token limit
+/// (matched case-insensitively: `length`, `max_tokens`, `max_output_tokens`).
+fn is_truncated_finish_reason(reason: &str) -> bool {
+    let r = reason.to_ascii_lowercase();
+    r.contains("length") || r.contains("max_tokens") || r.contains("max_output_tokens")
+}
+
 /// OpenAI-style chunks may carry the text in `refusal` while `content` stays
 /// empty; fall back to it so refusals are shown instead of an empty reply.
 fn openai_content_or_refusal(provider: LlmProvider, msg_base: &serde_json::Value) -> Option<&str> {
@@ -311,7 +318,14 @@ pub(crate) async fn run_reasoning_loop<'a>(
         // Only `LlmError` is retried here; empty responses have their own path.
         let (assistant_msg, usage_opt, request_info) = 'llm_call: loop {
             let attempt_start = std::time::Instant::now();
-            let llm_future = call_llm(config, settings, provider, tool_policy, &session.messages);
+            let llm_future = call_llm(
+                config,
+                settings,
+                provider,
+                tool_policy,
+                &session.messages,
+                reasoning_turn,
+            );
             let ctrl_c_future = tokio::signal::ctrl_c();
             let result = tokio::select! {
                 r = llm_future => r,
@@ -403,6 +417,8 @@ pub(crate) async fn run_reasoning_loop<'a>(
             .as_ref()
             .map(|c| c.len())
             .unwrap_or(0);
+        // Snapshot the previous input size before recording overwrites it.
+        let prev_prompt_tokens = metrics.last_prompt_tokens;
         let record = LlmCallRecord {
             timestamp: chrono::Utc::now(),
             model: settings.llm_model.clone(),
@@ -484,13 +500,23 @@ pub(crate) async fn run_reasoning_loop<'a>(
         if let Some(usage) = &usage_opt {
             println!(
                 "\x1b[90m[Tokens] {}\x1b[0m",
-                format_token_line(usage, &metrics.totals)
+                format_token_line(usage, &metrics.totals, prev_prompt_tokens)
             );
             println!();
         } else {
             // No usage info captured - notify user
             println!("\x1b[90m[Tokens] (token info not available for this response)\x1b[0m");
             println!();
+        }
+
+        // Cut-off warning (same style as the max-turns notice).
+        if let Some(reason) = request_info.finish_reason.as_deref()
+            && is_truncated_finish_reason(reason)
+        {
+            eprintln!(
+                "\x1b[93m⚠️ Output stopped early: token limit ({}) reached. Narrow the task or raise --max-output-tokens.\x1b[0m",
+                settings.max_output_tokens
+            );
         }
 
         if let Some(tool_calls) = assistant_msg.tool_calls {
@@ -723,6 +749,7 @@ pub(crate) async fn call_llm(
     provider: LlmProvider,
     tool_policy: ToolPolicy,
     messages: &[Message],
+    reasoning_turn: u32,
 ) -> Result<(Message, Option<Usage>, LlmRequestInfo)> {
     let client = reqwest::Client::new();
     let tools = tools::get_tool_definitions(
@@ -796,9 +823,22 @@ pub(crate) async fn call_llm(
         }
     };
 
+    // Turn budget display: [n/N], yellow when 5 or fewer remain.
+    // Unlimited (0) shows nothing to avoid noise.
+    let max_turns = config.max_reasoning_turns;
+    let turn_mark = if max_turns == 0 {
+        String::new()
+    } else {
+        let mark = format!(" [{}/{}]", reasoning_turn, max_turns);
+        if max_turns.saturating_sub(reasoning_turn) <= 5 {
+            format!("{}{}{}", C_YELLOW, mark, RESET)
+        } else {
+            mark
+        }
+    };
     println!(
-        "... Waiting for response from {} (Ctrl+C to interrupt) ...",
-        settings.llm_model
+        "... Waiting for response from {}{} (Ctrl+C to interrupt) ...",
+        settings.llm_model, turn_mark
     );
 
     // Request builder with headers + auth; re-used by the max_tokens fallback retry.
@@ -1033,9 +1073,12 @@ pub(crate) async fn call_llm(
 
                 let msg_base = extract_msg_base(&json);
 
+                // Always capture (only the print is gated): feeds the cut-off
+                // warning and empty-response diagnostics in silent mode too.
+                let backend_msg =
+                    capture_chunk_diagnostics(&json, &mut finish_reason, &mut backend_error);
                 if settings.verbose_level >= 1
-                    && let Some(msg) =
-                        capture_chunk_diagnostics(&json, &mut finish_reason, &mut backend_error)
+                    && let Some(msg) = backend_msg
                 {
                     println!("\x1b[91m[Backend Error] {}\x1b[0m", msg);
                 }
@@ -1137,9 +1180,11 @@ pub(crate) async fn call_llm(
                 used_nonstandard_format |= compat_resilience::normalize_tool_call_format(&mut json);
                 compat_provider::accumulate_usage(&json, &mut usage_captured);
 
+                // Always capture: see the streaming loop above.
+                let backend_msg =
+                    capture_chunk_diagnostics(&json, &mut finish_reason, &mut backend_error);
                 if settings.verbose_level >= 1
-                    && let Some(msg) =
-                        capture_chunk_diagnostics(&json, &mut finish_reason, &mut backend_error)
+                    && let Some(msg) = backend_msg
                 {
                     println!("\x1b[91m[Backend Error] {}\x1b[0m", msg);
                 }

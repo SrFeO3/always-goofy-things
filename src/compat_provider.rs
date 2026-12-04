@@ -1394,16 +1394,31 @@ pub fn convert_anth_to_openai_format(
                 }
             });
         }
-    } else if anth.get("type") == Some(&json!("message_delta"))
-        && let Some(usage) = anth.get("usage")
-    {
-        let output_tokens = usage
-            .get("output_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        return json!({
-            "usage": { "prompt_tokens": 0, "completion_tokens": output_tokens }
-        });
+    } else if anth.get("type") == Some(&json!("message_delta")) {
+        // Keep both halves of `message_delta`: usage for accounting,
+        // `delta.stop_reason` for finish-reason diagnostics.
+        let mut converted = serde_json::Map::new();
+        if let Some(usage) = anth.get("usage") {
+            let output_tokens = usage
+                .get("output_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            converted.insert(
+                "usage".to_string(),
+                json!({ "prompt_tokens": 0, "completion_tokens": output_tokens }),
+            );
+        }
+        if let Some(stop) = anth
+            .get("delta")
+            .and_then(|d| d.get("stop_reason"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            converted.insert("choices".to_string(), json!([{ "finish_reason": stop }]));
+        }
+        if !converted.is_empty() {
+            return serde_json::Value::Object(converted);
+        }
     }
 
     json!({})
