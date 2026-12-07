@@ -1084,15 +1084,15 @@ fn kb_read_source_reports_ambiguity_and_errors() {
     assert!(err.contains("[KB_MISSING_FIELDS]"), "{}", err);
 }
 
-/// v4 migration adds composite indexes for the hot dedup lookups.
+/// The current schema has the composite indexes and the extract chunk table.
 #[test]
-fn migrate_v5_keeps_v4_indexes_and_adds_chunks() {
+fn migrate_creates_current_indexes_and_chunks() {
     let ctx = mem_ctx();
     let conn = ctx.conn.lock().unwrap();
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 1, "single current schema version");
     for name in [
         "idx_entities_doc_norm_type",
         "idx_claims_doc_fingerprint",
@@ -1386,6 +1386,28 @@ fn read_returns_units_in_position_order() {
     assert_eq!(out["total"], 3, "total must ignore limit/offset");
 }
 
+/// kb_read exposes the PDF page number stored in paragraph metadata.
+#[test]
+fn read_reports_pdf_page_from_metadata() {
+    let ctx = mem_ctx();
+    let doc = add_doc(&ctx, "p", "data/p.pdf");
+    ctx.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO document_units (id, document_id, unit_type, text, position, metadata) \
+             VALUES (?1, ?2, 'paragraph', 'body text', 0, ?3)",
+            params![
+                Uuid::new_v4().to_string(),
+                doc,
+                json!({ "source": { "page": 7 } }).to_string()
+            ],
+        )
+        .unwrap();
+    let out = execute_kb_read(&ctx, &json!({ "document_id": doc })).unwrap();
+    assert_eq!(out["units"][0]["page"].as_i64(), Some(7));
+}
+
 /// 5. Deleting a document cascades its rows and removes cross-document
 ///    relations referencing its endpoints.
 #[test]
@@ -1675,7 +1697,7 @@ fn kb_add_sync_versions_missing_and_orphans() {
         .lock()
         .unwrap()
         .query_row(
-            "SELECT version FROM documents WHERE source='data/kb-src.md' AND superseded_by IS NULL",
+            "SELECT version FROM documents WHERE source='kb-src.md' AND superseded_by IS NULL",
             [],
             |r| r.get(0),
         )
@@ -1691,7 +1713,7 @@ fn kb_add_sync_versions_missing_and_orphans() {
         .lock()
         .unwrap()
         .query_row(
-            "SELECT metadata FROM documents WHERE source='data/kb-src.md' AND superseded_by IS NULL",
+            "SELECT metadata FROM documents WHERE source='kb-src.md' AND superseded_by IS NULL",
             [],
             |r| r.get(0),
         )
@@ -1713,4 +1735,448 @@ fn kb_add_sync_versions_missing_and_orphans() {
 
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_file(&src);
+}
+
+/// Seed a file-based KB with one document whose row was committed but whose
+/// machine extraction never ran (an interrupted registration): no units, no
+/// `machine_extract_ok` marker, and already marked `analyzed`.
+fn seed_unit_less_doc(ctx: &KbContext, stale_mtime: bool) -> (String, std::path::PathBuf) {
+    let data = std::path::Path::new(&ctx.kb_dir).join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let file = data.join("doc.md");
+    std::fs::write(&file, "第1段落\n\n第2段落").unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    let size = bytes.len() as u64;
+    let mtime = std::fs::metadata(&file)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let stored_mtime = if stale_mtime {
+        mtime.saturating_sub(100)
+    } else {
+        mtime
+    };
+    let doc_id = Uuid::new_v4().to_string();
+    ctx.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO documents \
+             (id, title, source, document_type, version, analysis_status, analyzed_at, file_hash, metadata) \
+             VALUES (?1, 'doc', 'doc.md', 'md', '1', 'analyzed', '2026-01-01T00:00:00Z', ?2, ?3)",
+            params![
+                doc_id,
+                sha256_bytes(&bytes),
+                json!({ "size": size, "mtime": stored_mtime }).to_string()
+            ],
+        )
+        .unwrap();
+    (doc_id, file)
+}
+
+/// Run a query returning a single integer.
+fn count_i64(ctx: &KbContext, sql: &str) -> i64 {
+    ctx.conn
+        .lock()
+        .unwrap()
+        .query_row(sql, [], |r| r.get(0))
+        .unwrap()
+}
+
+/// Interrupted registration (unchanged size/mtime): `/kb sync` must repair the
+/// missing units and put the document back to `pending` instead of leaving it
+/// `analyzed` with zero units.
+#[test]
+fn sync_repairs_interrupted_registration_unchanged() {
+    let ctx = file_ctx();
+    let (doc_id, _file) = seed_unit_less_doc(&ctx, false);
+
+    let msg = kb_sync(&ctx).unwrap();
+    assert!(msg.contains("repaired 1"), "{}", msg);
+
+    assert_eq!(
+        count_i64(
+            &ctx,
+            "SELECT COUNT(*) FROM document_units WHERE document_id =
+             (SELECT id FROM documents WHERE source='doc.md' AND superseded_by IS NULL)"
+        ),
+        2,
+        "units must be re-extracted"
+    );
+    let (status, analyzed_at, metadata): (String, Option<String>, String) = ctx
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT analysis_status, analyzed_at, metadata FROM documents WHERE id = ?1",
+            [&doc_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        status, "pending",
+        "repaired document must be extractable again"
+    );
+    assert!(analyzed_at.is_none(), "analyzed_at must be cleared");
+    assert!(metadata.contains("machine_extract_ok"), "{}", metadata);
+
+    // Idempotent: the marker prevents a second extraction on the next sync.
+    let msg = kb_sync(&ctx).unwrap();
+    assert!(msg.contains("repaired 0"), "{}", msg);
+    let _ = std::fs::remove_dir_all(&ctx.kb_dir);
+}
+
+/// Interrupted registration whose stored mtime is stale goes through
+/// `register_file`, which must detect the matching hash and repair instead of
+/// treating the document as an already-complete version.
+#[test]
+fn sync_repairs_interrupted_registration_with_stale_mtime() {
+    let ctx = file_ctx();
+    let (doc_id, _file) = seed_unit_less_doc(&ctx, true);
+
+    let msg = kb_sync(&ctx).unwrap();
+    assert!(msg.contains("repaired 1"), "{}", msg);
+
+    let version: String = ctx
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT version FROM documents WHERE id = ?1",
+            [&doc_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "1", "repair must not create a new version");
+    let units: i64 = ctx
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM document_units WHERE document_id = ?1",
+            [&doc_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(units, 2, "units must be re-extracted");
+    let (status, metadata): (String, String) = ctx
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT analysis_status, metadata FROM documents WHERE id = ?1",
+            [&doc_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "pending");
+    assert!(metadata.contains("machine_extract_ok"), "{}", metadata);
+    let _ = std::fs::remove_dir_all(&ctx.kb_dir);
+}
+
+/// Insert a single paragraph unit directly; returns its id.
+fn add_unit_text(ctx: &KbContext, doc: &str, text: &str) -> String {
+    let id = Uuid::new_v4().to_string();
+    ctx.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO document_units (id, document_id, unit_type, text, position) \
+             VALUES (?1, ?2, 'paragraph', ?3, 0)",
+            params![id, doc, text],
+        )
+        .unwrap();
+    id
+}
+
+/// Insert one claim (with a subject_value) plus one evidence item.
+fn insert_claim_with_evidence(
+    ctx: &KbContext,
+    doc: &str,
+    evidence: Value,
+) -> anyhow::Result<Value> {
+    execute_kb_insert(
+        ctx,
+        &json!({
+            "document_id": doc,
+            "claims": [{
+                "ref": "c1",
+                "predicate": "states",
+                "subject_value": { "type": "document" },
+                "object_value": { "value": "x" }
+            }],
+            "evidence": [evidence]
+        }),
+    )
+}
+
+fn only_evidence_offsets(ctx: &KbContext) -> (i64, i64, String) {
+    ctx.conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT start_offset, end_offset, matched_text FROM evidence WHERE obsolete = 0",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+}
+
+/// A registered unit holds the document body only (metadata already stripped).
+const EVIDENCE_UNIT: &str = "Body sentence is here.";
+
+/// Omitted offsets are re-anchored from `matched_text` inside the body.
+#[test]
+fn evidence_offsets_are_anchored_from_matched_text() {
+    let ctx = mem_ctx();
+    let doc = add_doc(&ctx, "d", "data/d.md");
+    let unit = add_unit_text(&ctx, &doc, EVIDENCE_UNIT);
+    insert_claim_with_evidence(
+        &ctx,
+        &doc,
+        json!({
+            "target_type": "claim",
+            "target_ref": "c1",
+            "source_unit_id": unit,
+            "matched_text": "Body sentence is here."
+        }),
+    )
+    .unwrap();
+
+    let (start, end, matched) = only_evidence_offsets(&ctx);
+    let expected = EVIDENCE_UNIT[..EVIDENCE_UNIT.find(matched.as_str()).unwrap()]
+        .chars()
+        .count() as i64;
+    assert_eq!(start, expected);
+    assert_eq!(end, start + matched.chars().count() as i64);
+}
+
+/// Wrong provided offsets are repaired from `matched_text`.
+#[test]
+fn evidence_offsets_are_reanchored_when_wrong() {
+    let ctx = mem_ctx();
+    let doc = add_doc(&ctx, "d", "data/d.md");
+    let unit = add_unit_text(&ctx, &doc, EVIDENCE_UNIT);
+    insert_claim_with_evidence(
+        &ctx,
+        &doc,
+        json!({
+            "target_type": "claim",
+            "target_ref": "c1",
+            "source_unit_id": unit,
+            "matched_text": "Body sentence is here.",
+            "start_offset": 0,
+            "end_offset": 5
+        }),
+    )
+    .unwrap();
+
+    let (start, _end, matched) = only_evidence_offsets(&ctx);
+    let expected = EVIDENCE_UNIT[..EVIDENCE_UNIT.find(matched.as_str()).unwrap()]
+        .chars()
+        .count() as i64;
+    assert_eq!(start, expected);
+    let slice: String = EVIDENCE_UNIT
+        .chars()
+        .skip(start as usize)
+        .take(matched.chars().count())
+        .collect();
+    assert_eq!(slice, matched);
+}
+
+/// A `matched_text` absent from the unit body is an actionable insert error and
+/// rolls the whole call back.
+#[test]
+fn evidence_rejects_unfound_matched_text() {
+    let ctx = mem_ctx();
+    let doc = add_doc(&ctx, "d", "data/d.md");
+    let unit = add_unit_text(&ctx, &doc, EVIDENCE_UNIT);
+    let err = insert_claim_with_evidence(
+        &ctx,
+        &doc,
+        json!({
+            "target_type": "claim",
+            "target_ref": "c1",
+            "source_unit_id": unit,
+            "matched_text": "this sentence does not exist"
+        }),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("KB_EVIDENCE_REQUIRED"), "{}", err);
+    assert_eq!(
+        count_i64(&ctx, "SELECT COUNT(*) FROM evidence"),
+        0,
+        "rejected evidence must not be stored"
+    );
+}
+
+/// A miss names the unit that actually contains the excerpt, so the model can
+/// fix `source_unit_id` on the next call.
+#[test]
+fn evidence_miss_names_the_unit_that_contains_it() {
+    let ctx = mem_ctx();
+    let doc = add_doc(&ctx, "d", "data/d.md");
+    let a = add_unit_text(&ctx, &doc, "alpha body text");
+    let b = Uuid::new_v4().to_string();
+    ctx.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO document_units (id, document_id, unit_type, text, position) \
+             VALUES (?1, ?2, 'paragraph', 'beta body text', 1)",
+            params![b, doc],
+        )
+        .unwrap();
+    let err = insert_claim_with_evidence(
+        &ctx,
+        &doc,
+        json!({
+            "target_type": "claim",
+            "target_ref": "c1",
+            "source_unit_id": a,
+            "matched_text": "beta body text"
+        }),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("KB_EVIDENCE_REQUIRED"), "{}", err);
+    assert!(
+        err.contains(&b),
+        "the hint should name the matching unit: {}",
+        err
+    );
+}
+
+/// A numeric `source_unit_id` is a position, not a unit id; say so.
+#[test]
+fn evidence_position_is_not_a_unit_id() {
+    let ctx = mem_ctx();
+    let doc = add_doc(&ctx, "d", "data/d.md");
+    let _ = add_unit_text(&ctx, &doc, EVIDENCE_UNIT);
+    let err = insert_claim_with_evidence(
+        &ctx,
+        &doc,
+        json!({
+            "target_type": "claim",
+            "target_ref": "c1",
+            "source_unit_id": "0",
+            "matched_text": "Body"
+        }),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("position, not a unit id"), "{}", err);
+}
+
+/// Offsets sent as numeric strings are accepted.
+#[test]
+fn evidence_accepts_numeric_string_offsets() {
+    let ctx = mem_ctx();
+    let doc = add_doc(&ctx, "d", "data/d.md");
+    let text = "The body sentence is here.";
+    let unit = add_unit_text(&ctx, &doc, text);
+    insert_claim_with_evidence(
+        &ctx,
+        &doc,
+        json!({
+            "target_type": "claim",
+            "target_ref": "c1",
+            "source_unit_id": unit,
+            "matched_text": "body",
+            "start_offset": "4",
+            "end_offset": "8"
+        }),
+    )
+    .unwrap();
+    let (start, end, _) = only_evidence_offsets(&ctx);
+    assert_eq!((start, end), (4, 8));
+}
+
+/// `pdf_review_body` drops the preamble, the page marker, and chrome lines
+/// anywhere on the page.
+#[test]
+fn pdf_review_body_strips_metadata() {
+    let text = "[pdf-review] doc (2 pages)\n[format-facts]\npages: 2\n--- page 2 ---\n[header] H\n[page-number] 2\n\nBody starts here.\n[footer] F\n[image] 10x10\n";
+    assert_eq!(pdf_review_body(text), "Body starts here.\n");
+    assert_eq!(pdf_review_body("plain text"), "plain text");
+}
+
+/// A bare `object` field is rejected instead of being silently dropped.
+#[test]
+fn claim_rejects_bare_object_field() {
+    let ctx = mem_ctx();
+    let doc = add_doc(&ctx, "d", "data/d.md");
+    let unit = add_unit_text(&ctx, &doc, "The body sentence is here.");
+    let err = execute_kb_insert(
+        &ctx,
+        &json!({
+            "document_id": doc,
+            "claims": [{
+                "ref": "c1",
+                "predicate": "states",
+                "subject_value": { "type": "document" },
+                "object": true
+            }],
+            "evidence": [{
+                "target_type": "claim",
+                "target_ref": "c1",
+                "source_unit_id": unit,
+                "matched_text": "The body sentence is here."
+            }]
+        }),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("KB_MISSING_FIELDS"), "{}", err);
+    assert_eq!(count_i64(&ctx, "SELECT COUNT(*) FROM claims"), 0);
+}
+
+/// Item collections must be arrays, not JSON-encoded strings.
+#[test]
+fn insert_rejects_json_string_for_items() {
+    let ctx = mem_ctx();
+    let doc = add_doc(&ctx, "d", "d.md");
+    let err = execute_kb_insert(&ctx, &json!({ "document_id": doc, "claims": "[]" }))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("KB_MISSING_FIELDS") && err.contains("array"),
+        "{}",
+        err
+    );
+}
+
+/// An excerpt that differs only by whitespace/punctuation is snapped to the
+/// actual body slice, so `matched_text` and the offsets stay verbatim.
+#[test]
+fn evidence_snaps_near_verbatim_excerpt_to_body() {
+    let ctx = mem_ctx();
+    let doc = add_doc(&ctx, "d", "d.md");
+    let text = "This publication is\navailable free of charge.";
+    let unit = add_unit_text(&ctx, &doc, text);
+    insert_claim_with_evidence(
+        &ctx,
+        &doc,
+        json!({
+            "target_type": "claim",
+            "target_ref": "c1",
+            "source_unit_id": unit,
+            // Differs from the body by a newline and a missing trailing period.
+            "matched_text": "This publication is available free of charge"
+        }),
+    )
+    .unwrap();
+
+    let (start, end, matched) = only_evidence_offsets(&ctx);
+    let slice: String = text
+        .chars()
+        .skip(start as usize)
+        .take((end - start) as usize)
+        .collect();
+    assert_eq!(slice, matched);
+    assert_eq!(matched, "This publication is\navailable free of charge");
 }

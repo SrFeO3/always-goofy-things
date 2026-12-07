@@ -31,7 +31,17 @@ const KB_DEFAULT_MAX_BYTES: usize = 65536;
 /// Stale `running` threshold: runs older than this are marked failed.
 const STALE_RUN_HOURS: i64 = 24;
 /// Machine-extraction label used in unit metadata.
-const KB_PARSER_VERSION: &str = "0.1.0";
+const KB_PARSER_VERSION: &str = "0.3.0";
+
+/// Keys of `documents.metadata` (JSON); single-use unit-metadata keys stay inline.
+mod doc_meta {
+    pub(super) const SIZE: &str = "size";
+    pub(super) const MTIME: &str = "mtime";
+    pub(super) const FILE_MISSING: &str = "file_missing";
+    pub(super) const MISSING_AT: &str = "missing_at";
+    pub(super) const EXTRACTION_ERROR: &str = "extraction_error";
+    pub(super) const MACHINE_EXTRACT_OK: &str = "machine_extract_ok";
+}
 
 // ---------------------------------------------------------------------------
 // Connection lock (single process-wide connection)
@@ -313,8 +323,8 @@ fn resolve_id_ref(
         (None, Some(r)) => {
             let found = refs.get(r).ok_or_else(|| {
                 anyhow!(
-                    "[KB_REF_NOT_FOUND] Reference not found: '{}'. Insert the referenced item \
-                     first or fix the id (query kb_search to find existing ids).",
+                    "[KB_REF_NOT_FOUND] Reference not found: '{}'. Refs are local to one kb_insert \
+                     call: define the referenced item in the same call, or pass its UUID.",
                     r
                 )
             })?;
@@ -495,7 +505,7 @@ pub(crate) fn build_kb_read_def() -> Value {
         "type": "function",
         "function": {
             "name": "kb_read",
-            "description": "Read the text of document units (paragraphs/pages) from the Knowledge Base so you can analyze a document's content. Returns units in position order with their id, unit_type, position, parent_id, and text, plus a total count of matching units. Prefer this over kb_search for reading a document's body. For a PDF, pass unit_type=\"page\" to read full page text in page order. Identify the document by EITHER its exact document_id (UUID) or a source/title key: pass 'source' and it is resolved to the CURRENT version automatically; if it matches several current documents the tool returns the candidate list for you to pick the right document_id.",
+            "description": "Read the text of document units (paragraphs) from the Knowledge Base so you can analyze a document's content. Returns units in position order with their id, unit_type, position, page (for PDFs), parent_id, and text, plus a total count of matching units. Prefer this over kb_search for reading a document's body. A PDF paragraph carries its page number in `page`; read paragraphs in position order for the full text. Identify the document by EITHER its exact document_id (UUID) or a source/title key: pass 'source' and it is resolved to the CURRENT version automatically; if it matches several current documents the tool returns the candidate list for you to pick the right document_id.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -509,15 +519,15 @@ pub(crate) fn build_kb_read_def() -> Value {
                     },
                     "unit_type": {
                         "type": "string",
-                        "description": "Optional filter: \"paragraph\" or \"page\". Omit to return all unit types."
+                        "description": "Optional filter; current documents use \"paragraph\"."
                     },
                     "start_position": {
                         "type": "integer",
-                        "description": "Optional inclusive start position (0-based)."
+                        "description": "Optional inclusive start position (0-based, document-wide paragraph index)."
                     },
                     "end_position": {
                         "type": "integer",
-                        "description": "Optional inclusive end position (0-based)."
+                        "description": "Optional inclusive end position (0-based, document-wide paragraph index)."
                     },
                     "limit": {
                         "type": "integer",
@@ -534,8 +544,8 @@ pub(crate) fn build_kb_read_def() -> Value {
     })
 }
 
-/// Read document units (paragraphs/pages) in position order, bounded by
-/// `max_bytes` (trailing units are trimmed to keep the JSON valid).
+/// Read paragraph units in position order, bounded by `max_bytes` (trailing
+/// units are trimmed to keep the JSON valid).
 pub(crate) fn execute_kb_read(ctx: &KbContext, args: &Value) -> Result<Value> {
     let doc_id_arg = args
         .get("document_id")
@@ -588,7 +598,8 @@ pub(crate) fn execute_kb_read(ctx: &KbContext, args: &Value) -> Result<Value> {
         .unwrap_or(0);
     let mut stmt = conn
         .prepare(
-            "SELECT id, unit_type, position, parent_id, text \
+            "SELECT id, unit_type, position, parent_id, text, \
+                    json_extract(metadata, '$.source.page') AS page \
              FROM document_units \
              WHERE document_id = ?1 AND obsolete = 0 \
                AND (?2 IS NULL OR unit_type = ?2) \
@@ -608,6 +619,7 @@ pub(crate) fn execute_kb_read(ctx: &KbContext, args: &Value) -> Result<Value> {
                 "position": r.get::<_, i64>(2)?,
                 "parent_id": r.get::<_, Option<String>>(3)?,
                 "text": r.get::<_, String>(4)?,
+                "page": r.get::<_, Option<i64>>(5)?,
             }))
         })?;
         for row in rows.flatten() {
@@ -887,12 +899,12 @@ pub(crate) fn build_kb_insert_def() -> Value {
                     },
                     "claims": {
                         "type": "array",
-                        "description": "Claims/facts to insert. Item fields: predicate (required), subject (required: subject_id UUID, subject_ref local ref, or subject_value JSON object for unextracted subjects), object (optional: object_id UUID, object_ref local ref, or object_value JSON object for unextracted objects), modality (optional, default assertion: fact/assertion/hypothesis/prediction/possibility/requirement/recommendation/opinion), confidence (optional 0..1), attributes (optional object), ref (required so evidence can target this item).",
+                        "description": "Claims/facts to insert. Item fields (all TOP-LEVEL, not nested): predicate (required); subject_id (UUID) OR subject_ref (local ref) OR subject_value (JSON object for an unextracted subject) — one is required; object_id / object_ref / object_value (optional, same forms); modality (optional, default assertion: fact/assertion/hypothesis/prediction/possibility/requirement/recommendation/opinion); polarity (optional: positive/negative); confidence (optional 0..1); attributes (optional object); ref (required so evidence can target this item).",
                         "items": { "type": "object" }
                     },
                     "relations": {
                         "type": "array",
-                        "description": "Relations between knowledge items. Item fields: relation_type (required, e.g. causes/depends_on/contradicts/supports/precedes/qualifies), source_type + source_id (or source_ref), target_type + target_id (or target_ref), confidence (optional), attributes (optional). source_type/target_type: entity/claim/event/document_unit. ref (required so evidence can target this item).",
+                        "description": "Relations between knowledge items. Required: source_type + source_id (or source_ref), relation_type, target_type + target_id (or target_ref), and ref. Every relation needs an evidence item in the same call (target_type=\"relation\", target_ref=<ref>). Refs are local to one call: define referenced items in the same call. source_type/target_type: entity/claim/event/document_unit.",
                         "items": { "type": "object" }
                     },
                     "conditions": {
@@ -902,12 +914,12 @@ pub(crate) fn build_kb_insert_def() -> Value {
                     },
                     "events": {
                         "type": "array",
-                        "description": "Events/timeline items. Item fields: event_type (optional), subject_id (or subject_ref, optional), start_time (optional text, ambiguous allowed e.g. \"around 2026\"), end_time (optional), sort_key (optional normalized key for sorting, e.g. \"2026-00-00\"), precision (optional: year/month/day). ref (required so evidence can target this item).",
+                        "description": "Events/timeline items. Item fields (TOP-LEVEL): event_type (optional); subject_id (or subject_ref, optional); start_time (optional text, ambiguous allowed e.g. \"around 2026\"); end_time (optional); sort_key (optional normalized key for sorting, e.g. \"2026-00-00\"); precision (optional: year/month/day); ref (required so evidence can target this item).",
                         "items": { "type": "object" }
                     },
                     "evidence": {
                         "type": "array",
-                        "description": "Provenance: which source passage supports a target item. Item fields: target_type (required: entity/claim/relation/event/condition) + target_id (or target_ref), source_unit_id (or source_unit_ref, required in cross-document calls so evidence's document_id can be derived; otherwise optional and omitted only for inferred items), start_offset/end_offset (optional character offsets into the unit text), matched_text (required verbatim excerpt copied from the source unit; never paraphrase or invent), evidence_type (optional).",
+                        "description": "Provenance: which source passage supports a target item. Item fields: target_type (required: entity/claim/relation/event/condition) + target_id (or target_ref); source_unit_id (or source_unit_ref; required for unit coverage and in cross-document calls); matched_text (required when source_unit_id is set: an exact verbatim excerpt from the unit BODY, never paraphrase or invent); start_offset/end_offset (optional character offsets; missing or drifted offsets are re-anchored from matched_text automatically); evidence_type (optional). Metadata lines ([pdf-review], [format-facts], [header], [footer], [image], ...) are NOT document content and must not be quoted.",
                         "items": { "type": "object" }
                     },
                     "canonical_entities": {
@@ -986,8 +998,13 @@ pub(crate) fn execute_kb_insert(ctx: &KbContext, args: &Value) -> Result<Value> 
         "evidence",
     ];
     for kind in KINDS {
-        let Some(items) = args.get(kind).and_then(|v| v.as_array()) else {
-            continue;
+        let items = match args.get(kind) {
+            None | Some(Value::Null) => continue,
+            Some(Value::Array(items)) => items,
+            Some(_) => bail!(
+                "[KB_MISSING_FIELDS] '{}' must be an array of objects (do not send a JSON-encoded string).",
+                kind
+            ),
         };
         let mut out = Vec::with_capacity(items.len());
         for item in items {
@@ -1153,7 +1170,7 @@ fn insert_item(
             };
             if subject_id.is_none() && subject_value.is_none() {
                 return Err(anyhow!(
-                    "[KB_MISSING_FIELDS] claim.subject is required: subject_id, subject_ref, or subject_value."
+                    "[KB_MISSING_FIELDS] claim.subject_id / subject_ref / subject_value is required (top-level fields, not nested under \"subject\")."
                 ));
             }
             let object_id = resolve_id_ref(item, "object_id", "object_ref", refs)?;
@@ -1162,6 +1179,14 @@ fn insert_item(
             } else {
                 None
             };
+            if object_id.is_none()
+                && object_value.is_none()
+                && item.get("object").is_some_and(|v| !v.is_null())
+            {
+                return Err(anyhow!(
+                    "[KB_MISSING_FIELDS] claim.object must be expressed as object_id, object_ref, or object_value (top-level); a bare \"object\" field is not stored."
+                ));
+            }
             let modality = item
                 .get("modality")
                 .and_then(|v| v.as_str())
@@ -1412,8 +1437,6 @@ fn insert_item(
                     anyhow!("[KB_MISSING_FIELDS] evidence.target_id / target_ref is required.")
                 })?;
             let source_unit_id = resolve_id_ref(item, "source_unit_id", "source_unit_ref", refs)?;
-            let start_offset = item.get("start_offset").and_then(|v| v.as_i64());
-            let end_offset = item.get("end_offset").and_then(|v| v.as_i64());
             let matched_text = item.get("matched_text").and_then(|v| v.as_str());
             let evidence_type = item.get("evidence_type").and_then(|v| v.as_str());
             // Evidence belongs to a document. A cross-document call has no single
@@ -1437,12 +1460,79 @@ fn insert_item(
                     "[KB_MISSING_FIELDS] evidence in a cross-document call needs a source_unit_id to derive its document_id."
                 )
             })?;
+
+            // `matched_text` is the re-anchor key: derive or repair the
+            // character offsets here so an omitted or drifted offset never
+            // becomes an unusable row. If the excerpt differs only by
+            // whitespace/punctuation/markup, snap it to the actual body slice.
+            // Inferred evidence (no source unit) has no offsets.
+            let mut stored_matched: Option<String> = matched_text.map(str::to_string);
+            let (start_offset, end_offset) = match source_unit_id.as_deref() {
+                Some(suid) => {
+                    let (text, unit_pos, unit_doc): (String, i64, String) = tx
+                        .query_row(
+                            "SELECT text, position, document_id FROM document_units \
+                             WHERE id = ?1 AND obsolete = 0",
+                            [suid],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .map_err(|_| {
+                            if suid.parse::<i64>().is_ok() {
+                                anyhow!(
+                                    "[KB_REF_NOT_FOUND] evidence.source_unit_id '{}' is a position, not a unit id. Pass the `id` from `<unit id=...>` (a UUID).",
+                                    suid
+                                )
+                            } else {
+                                anyhow!(
+                                    "[KB_REF_NOT_FOUND] evidence.source_unit_id '{}' is not a current document unit.",
+                                    suid
+                                )
+                            }
+                        })?;
+                    let excerpt = matched_text
+                        .filter(|m| !m.trim().is_empty())
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "[KB_EVIDENCE_REQUIRED] evidence.matched_text is required when source_unit_id is set: copy an exact excerpt from the unit body."
+                            )
+                        })?;
+                    let provided = lenient_i64(item.get("start_offset"))
+                        .zip(lenient_i64(item.get("end_offset")))
+                        .filter(|(s, e)| slice_matches_chars(&text, *s, *e, excerpt));
+                    if let Some((s, e)) = provided {
+                        (Some(s), Some(e))
+                    } else if let Some((s, e)) = find_body_offsets(&text, excerpt) {
+                        (Some(s), Some(e))
+                    } else if let Some((s, e, slice)) = find_body_offsets_tolerant(&text, excerpt) {
+                        // Keep the actual body text as the verbatim excerpt.
+                        stored_matched = Some(slice);
+                        (Some(s), Some(e))
+                    } else if let Some((other_id, other_pos)) =
+                        find_unit_with_excerpt(tx, &unit_doc, suid, excerpt)?
+                    {
+                        bail!(
+                            "[KB_EVIDENCE_REQUIRED] matched_text is not found in source unit '{}' (position {}); it appears in unit '{}' (position {}). Use that unit's id, or quote text from the cited unit.",
+                            suid,
+                            unit_pos,
+                            other_id,
+                            other_pos
+                        );
+                    } else {
+                        bail!(
+                            "[KB_EVIDENCE_REQUIRED] matched_text is not found in source unit '{}' (position {}). Copy one sentence verbatim from that unit; do not paraphrase or combine units.",
+                            suid,
+                            unit_pos
+                        );
+                    }
+                }
+                None => (None, None),
+            };
             tx.execute(
                 "INSERT INTO evidence (id, document_id, source_unit_id, target_type, target_id, start_offset, end_offset, matched_text, evidence_type, analysis_run_id, obsolete) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)",
                 params![
                     id, ev_doc, source_unit_id, target_type, target_id, start_offset, end_offset,
-                    matched_text, evidence_type, run
+                    stored_matched.as_deref(), evidence_type, run
                 ],
             )
             .map_err(sql_insert_err)?;
@@ -1778,11 +1868,13 @@ fn data_dir(kb_dir: &str) -> PathBuf {
     Path::new(kb_dir).join("data")
 }
 
-/// Build a `data/...`-relative source path for a file under `kb_dir`.
+/// Build the `source` key for a file: its path relative to `<kb>/data/`
+/// (forward slashes). The `data/` directory itself is internal to the KB.
 fn relative_source(root: &Path, file: &Path) -> Result<String> {
-    let rel = file.strip_prefix(root).map_err(|_| {
+    let data = root.join("data");
+    let rel = file.strip_prefix(&data).map_err(|_| {
         anyhow!(
-            "[KB_FILE_ERROR] File is outside the KB root: '{}'",
+            "[KB_FILE_ERROR] File is outside the KB data directory: '{}'",
             file.display()
         )
     })?;
@@ -1892,7 +1984,7 @@ pub(crate) fn kb_list(ctx: &KbContext) -> Result<String> {
         );
         let meta_obj = parse_json_obj(&metadata).unwrap_or_default();
         let missing = meta_obj
-            .get("file_missing")
+            .get(doc_meta::FILE_MISSING)
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let src = source.unwrap_or_default();
@@ -1919,10 +2011,10 @@ pub(crate) fn kb_list(ctx: &KbContext) -> Result<String> {
     }
     if !pending.is_empty() {
         lines.push(format!(
-            "Hint: {} document(s) are pending analysis. Ask the AI to analyze them, then to set \
-             analysis_status to analyzed via kb_update (a write tool; it asks y/N). /kb add / \
-             /kb sync only extract paragraphs - they never run the LLM, so the status stays \
-             pending until the AI writes the transition.",
+            "Hint: {} document(s) are pending analysis. Run `/kb extract` (a write job; start \
+             with `--kb-auto-confirm rw`). `/kb add` / `/kb sync` only extract paragraphs - they \
+             never run the LLM, so the status stays pending until the extract job covers every \
+             paragraph unit.",
             pending.len()
         ));
     }
@@ -1935,19 +2027,23 @@ pub(crate) fn kb_delete(ctx: &KbContext, path_arg: &str, all_versions: bool) -> 
     let root = Path::new(&ctx.kb_dir);
     let data = data_dir(&ctx.kb_dir);
     let arg = PathBuf::from(path_arg);
-    // Normalize to a data/... source.
-    let source = if arg.starts_with(&data) {
+    // `path_arg` is the `source` key (the file's path inside `<kb>/data/`); an
+    // absolute path inside data/ is accepted as a convenience. No other form
+    // (bare name vs. `data/...`) is treated as equivalent.
+    let source = if arg.is_absolute() {
+        if !arg.starts_with(&data) {
+            bail!(
+                "[KB_FILE_ERROR] '{}' is outside the KB data directory. Use the `source` shown by /kb list.",
+                path_arg
+            );
+        }
         relative_source(root, &arg)?
     } else {
-        let name = arg
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| anyhow!("[KB_FILE_ERROR] Invalid path: '{}'", path_arg))?;
-        if path_arg.starts_with("data/") {
-            path_arg.to_string()
-        } else {
-            format!("data/{}", name)
+        let s = path_arg.trim_start_matches("./").replace('\\', "/");
+        if s.split('/').any(|c| c == "..") {
+            bail!("[KB_FILE_ERROR] Invalid source '{}'.", path_arg);
         }
+        s
     };
 
     let mut conn = lock_conn(ctx)?;
@@ -2048,7 +2144,7 @@ pub(crate) fn kb_delete(ctx: &KbContext, path_arg: &str, all_versions: bool) -> 
         .map_err(|e| anyhow!("[KB_EXEC_ERROR] Commit failed: {}", e))?;
 
     // Delete the data file (ignore missing file).
-    let file = data.join(&source["data/".len()..]);
+    let file = data.join(&source);
     if file.exists() {
         fs::remove_file(&file).map_err(|e| {
             anyhow!(
@@ -2103,6 +2199,7 @@ pub(crate) fn kb_sync(ctx: &KbContext) -> Result<String> {
     let mut added = 0usize;
     let mut updated = 0usize;
     let mut unchanged = 0usize;
+    let mut repaired = 0usize;
     let mut files: Vec<PathBuf> = Vec::new();
     collect_files(&data, &mut files)?;
     for f in files {
@@ -2119,6 +2216,16 @@ pub(crate) fn kb_sync(ctx: &KbContext) -> Result<String> {
         drop(conn);
 
         let meta = existing.as_ref().and_then(|(_, m)| parse_json_obj(m).ok());
+        // Set by `run_machine_extract`; absent means an earlier registration was
+        // interrupted before its units were written.
+        let machine_extracted = meta
+            .as_ref()
+            .map(|m| {
+                m.get(doc_meta::MACHINE_EXTRACT_OK)
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
         let size = fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
         let mtime = fs::metadata(&f)
             .and_then(|m| m.modified())
@@ -2126,9 +2233,9 @@ pub(crate) fn kb_sync(ctx: &KbContext) -> Result<String> {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let changed = meta.map(|m| {
-            m.get("size").and_then(|v| v.as_u64()).unwrap_or(0) != size
-                || m.get("mtime").and_then(|v| v.as_u64()).unwrap_or(0) != mtime
+        let changed = meta.as_ref().map(|m| {
+            m.get(doc_meta::SIZE).and_then(|v| v.as_u64()).unwrap_or(0) != size
+                || m.get(doc_meta::MTIME).and_then(|v| v.as_u64()).unwrap_or(0) != mtime
         });
         match (&existing, changed) {
             (None, _) => {
@@ -2137,16 +2244,27 @@ pub(crate) fn kb_sync(ctx: &KbContext) -> Result<String> {
                 }
             }
             (Some(_), Some(true)) => {
-                if register_file(ctx, &f, &rel)?.contains("updated") {
+                let msg = register_file(ctx, &f, &rel)?;
+                if msg.contains("registered") {
+                    added += 1;
+                } else if msg.contains("updated") {
                     updated += 1;
+                } else if msg.contains("repaired") {
+                    repaired += 1;
                 } else {
+                    // Hash unchanged (only the mtime moved): no new version.
                     unchanged += 1;
                     update_doc_metadata(ctx, &rel, size, mtime)?;
                 }
             }
-            (Some(_), _) => {
+            (Some((doc_id, _)), _) => {
+                // Unchanged content: still repair a unit-less document left by
+                // an interrupted registration.
                 unchanged += 1;
                 update_doc_metadata(ctx, &rel, size, mtime)?;
+                if !machine_extracted && maybe_repair_units(ctx, doc_id, &f)? {
+                    repaired += 1;
+                }
             }
         }
     }
@@ -2162,14 +2280,14 @@ pub(crate) fn kb_sync(ctx: &KbContext) -> Result<String> {
     };
     drop(conn);
     for src in sources {
-        let file = Path::new(&ctx.kb_dir).join(&src);
+        let file = data.join(&src);
         mark_missing(ctx, &src, !file.exists())?;
     }
 
     let report = orphan_report(ctx)?;
     Ok(format!(
-        "KB sync done: added {}, updated {}, unchanged {}.{}",
-        added, updated, unchanged, report
+        "KB sync done: added {}, updated {}, unchanged {}, repaired {}.{}",
+        added, updated, unchanged, repaired, report
     ))
 }
 
@@ -2192,11 +2310,11 @@ fn mark_missing(ctx: &KbContext, source: &str, missing: bool) -> Result<()> {
     for (id, metadata) in rows {
         let mut meta = parse_json_obj(&metadata)?;
         if missing {
-            meta.insert("file_missing".to_string(), Value::Bool(true));
-            meta.insert("missing_at".to_string(), Value::String(ts.clone()));
+            meta.insert(doc_meta::FILE_MISSING.to_string(), Value::Bool(true));
+            meta.insert(doc_meta::MISSING_AT.to_string(), Value::String(ts.clone()));
         } else {
-            meta.remove("file_missing");
-            meta.remove("missing_at");
+            meta.remove(doc_meta::FILE_MISSING);
+            meta.remove(doc_meta::MISSING_AT);
         }
         let new_meta = serde_json::to_string(&meta)?;
         tx.execute(
@@ -2222,6 +2340,14 @@ fn update_doc_metadata(ctx: &KbContext, rel: &str, size: u64, mtime: u64) -> Res
     Ok(())
 }
 
+/// Initial `documents.metadata` for a new version (keys from `doc_meta`).
+fn initial_doc_meta(size: u64, mtime: u64) -> String {
+    let mut meta = Map::new();
+    meta.insert(doc_meta::SIZE.to_string(), json!(size));
+    meta.insert(doc_meta::MTIME.to_string(), json!(mtime));
+    Value::Object(meta).to_string()
+}
+
 /// Merge size / mtime into the metadata of the current version of `rel`.
 fn update_current_meta(tx: &Transaction, rel: &str, size: u64, mtime: u64) -> Result<()> {
     if let Ok((id, metadata)) = tx.query_row(
@@ -2230,8 +2356,8 @@ fn update_current_meta(tx: &Transaction, rel: &str, size: u64, mtime: u64) -> Re
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
     ) {
         let mut meta = parse_json_obj(&metadata)?;
-        meta.insert("size".to_string(), json!(size));
-        meta.insert("mtime".to_string(), json!(mtime));
+        meta.insert(doc_meta::SIZE.to_string(), json!(size));
+        meta.insert(doc_meta::MTIME.to_string(), json!(mtime));
         let new_meta = serde_json::to_string(&meta)?;
         tx.execute(
             "UPDATE documents SET metadata = ?1 WHERE id = ?2",
@@ -2403,7 +2529,7 @@ fn register_file(ctx: &KbContext, file: &Path, rel: &str) -> Result<String> {
                         document_type,
                         new_version,
                         hash,
-                        json!({ "size": size, "mtime": mtime }).to_string()
+                        initial_doc_meta(size, mtime)
                     ],
                 )
                 .map_err(|e| anyhow!("[KB_EXEC_ERROR] Insert document failed: {}", e))?;
@@ -2427,7 +2553,7 @@ fn register_file(ctx: &KbContext, file: &Path, rel: &str) -> Result<String> {
                         document_type,
                         new_version,
                         hash,
-                        json!({ "size": size, "mtime": mtime }).to_string()
+                        initial_doc_meta(size, mtime)
                     ],
                 )
                 .map_err(|e| anyhow!("[KB_EXEC_ERROR] Insert document failed: {}", e))?;
@@ -2440,57 +2566,328 @@ fn register_file(ctx: &KbContext, file: &Path, rel: &str) -> Result<String> {
     };
 
     // Tx 2: machine extraction (rollback units on failure; document kept).
+    let mut conn = lock_conn(ctx)?;
+
+    // Content hash matches the current version. Units may still be missing if
+    // an earlier registration was interrupted (document row committed, units
+    // not); repair that instead of leaving an empty, permanently-pending document.
     if kind == "skipped" {
+        let metadata: String = conn
+            .query_row(
+                "SELECT metadata FROM documents WHERE id = ?1",
+                [&doc_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| anyhow!("[KB_EXEC_ERROR] {}", e))?;
+        let marked = metadata_flag(&metadata, doc_meta::MACHINE_EXTRACT_OK);
+        let units: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM document_units \
+                 WHERE document_id = ?1 AND obsolete = 0",
+                [&doc_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| anyhow!("[KB_EXEC_ERROR] {}", e))?;
+
+        if !marked && units == 0 {
+            let status = run_machine_extract(&mut conn, &doc_id, file, &document_type)?;
+            return Ok(format!(
+                "repaired: {} (id {}, v{}, status {}; machine extraction completed after an \
+                 interrupted registration)",
+                rel, doc_id, version, status
+            ));
+        }
+        if !marked {
+            // Registration predates the marker: units exist, so just record it.
+            stamp_machine_extract_ok(&conn, &doc_id)?;
+        }
         return Ok(format!(
             "skipped: {} (v{}, unchanged content)",
             rel, version
         ));
     }
-    let mut conn = lock_conn(ctx)?;
-    let status = {
-        let tx2 = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| anyhow!("[KB_EXEC_ERROR] {}", e))?;
-        match machine_extract(&tx2, &doc_id, file, &document_type) {
-            Ok(()) => {
-                tx2.commit()
-                    .map_err(|e| anyhow!("[KB_EXEC_ERROR] Commit failed: {}", e))?;
-                "pending".to_string()
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                drop(tx2); // rollback partial units
-                let tx3 = conn
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                    .map_err(|e| anyhow!("[KB_EXEC_ERROR] {}", e))?;
-                tx3.execute(
-                    "UPDATE documents SET analysis_status = 'failed' WHERE id = ?1",
-                    [&doc_id],
-                )
-                .map_err(|e| anyhow!("[KB_EXEC_ERROR] {}", e))?;
-                if let Ok((_, metadata)) = tx3.query_row(
-                    "SELECT id, metadata FROM documents WHERE id = ?1",
-                    [&doc_id],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                ) {
-                    let mut meta = parse_json_obj(&metadata)?;
-                    meta.insert("extraction_error".to_string(), Value::String(msg));
-                    tx3.execute(
-                        "UPDATE documents SET metadata = ?1 WHERE id = ?2",
-                        params![serde_json::to_string(&meta)?, doc_id],
-                    )
-                    .map_err(|e| anyhow!("[KB_EXEC_ERROR] {}", e))?;
-                }
-                tx3.commit()
-                    .map_err(|e| anyhow!("[KB_EXEC_ERROR] Commit failed: {}", e))?;
-                "failed".to_string()
-            }
-        }
-    };
+
+    let status = run_machine_extract(&mut conn, &doc_id, file, &document_type)?;
     Ok(format!(
         "{}: {} (id {}, v{}, status {})",
         kind, rel, doc_id, version, status
     ))
+}
+
+/// Whether `metadata` holds a boolean `key == true`.
+fn metadata_flag(metadata: &str, key: &str) -> bool {
+    parse_json_obj(metadata)
+        .ok()
+        .and_then(|m| m.get(key).and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// Record (metadata only) that machine extraction completed for `doc_id`.
+fn stamp_machine_extract_ok(conn: &Connection, doc_id: &str) -> Result<()> {
+    let metadata: String = conn
+        .query_row(
+            "SELECT metadata FROM documents WHERE id = ?1",
+            [doc_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| anyhow!("[KB_EXEC_ERROR] {}", e))?;
+    let mut meta = parse_json_obj(&metadata)?;
+    meta.insert(doc_meta::MACHINE_EXTRACT_OK.to_string(), Value::Bool(true));
+    conn.execute(
+        "UPDATE documents SET metadata = ?1 WHERE id = ?2",
+        params![serde_json::to_string(&meta)?, doc_id],
+    )
+    .map_err(|e| anyhow!("[KB_EXEC_ERROR] {}", e))?;
+    Ok(())
+}
+
+/// Run machine extraction (units) in its own transaction and record the outcome
+/// in `documents.metadata`. Success resets the document to `pending` (clearing
+/// `analyzed_at`) and sets `machine_extract_ok`; failure sets `failed` +
+/// `extraction_error`. An interruption after the document-row commit leaves a
+/// unit-less document that the sync path repairs.
+fn run_machine_extract(
+    conn: &mut Connection,
+    doc_id: &str,
+    file: &Path,
+    document_type: &str,
+) -> Result<String> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| anyhow!("[KB_EXEC_ERROR] {}", e))?;
+    match machine_extract(&tx, doc_id, file, document_type) {
+        Ok(()) => {
+            let metadata: String = tx
+                .query_row(
+                    "SELECT metadata FROM documents WHERE id = ?1",
+                    [doc_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| anyhow!("[KB_EXEC_ERROR] {}", e))?;
+            let mut meta = parse_json_obj(&metadata)?;
+            meta.insert(doc_meta::MACHINE_EXTRACT_OK.to_string(), Value::Bool(true));
+            meta.remove(doc_meta::EXTRACTION_ERROR);
+            tx.execute(
+                "UPDATE documents SET metadata = ?1, analysis_status = 'pending', \
+                 analyzed_at = NULL WHERE id = ?2",
+                params![serde_json::to_string(&meta)?, doc_id],
+            )
+            .map_err(|e| anyhow!("[KB_EXEC_ERROR] {}", e))?;
+            tx.commit()
+                .map_err(|e| anyhow!("[KB_EXEC_ERROR] Commit failed: {}", e))?;
+            Ok("pending".to_string())
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            drop(tx); // rollback partial units
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| anyhow!("[KB_EXEC_ERROR] {}", e))?;
+            tx.execute(
+                "UPDATE documents SET analysis_status = 'failed' WHERE id = ?1",
+                [doc_id],
+            )
+            .map_err(|e| anyhow!("[KB_EXEC_ERROR] {}", e))?;
+            if let Ok((_, metadata)) = tx.query_row(
+                "SELECT id, metadata FROM documents WHERE id = ?1",
+                [doc_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            ) {
+                let mut meta = parse_json_obj(&metadata)?;
+                meta.insert(doc_meta::EXTRACTION_ERROR.to_string(), Value::String(msg));
+                meta.remove(doc_meta::MACHINE_EXTRACT_OK);
+                tx.execute(
+                    "UPDATE documents SET metadata = ?1 WHERE id = ?2",
+                    params![serde_json::to_string(&meta)?, doc_id],
+                )
+                .map_err(|e| anyhow!("[KB_EXEC_ERROR] {}", e))?;
+            }
+            tx.commit()
+                .map_err(|e| anyhow!("[KB_EXEC_ERROR] Commit failed: {}", e))?;
+            Ok("failed".to_string())
+        }
+    }
+}
+
+/// Repair a document whose registration was interrupted before its units were
+/// written (used by `/kb sync` for unchanged content). Returns `true` when
+/// extraction was re-run successfully.
+fn maybe_repair_units(ctx: &KbContext, doc_id: &str, file: &Path) -> Result<bool> {
+    let mut conn = lock_conn(ctx)?;
+    let metadata: String = conn
+        .query_row(
+            "SELECT metadata FROM documents WHERE id = ?1",
+            [doc_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| anyhow!("[KB_EXEC_ERROR] {}", e))?;
+    if metadata_flag(&metadata, doc_meta::MACHINE_EXTRACT_OK) {
+        return Ok(false);
+    }
+    let units: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM document_units \
+             WHERE document_id = ?1 AND obsolete = 0",
+            [doc_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| anyhow!("[KB_EXEC_ERROR] {}", e))?;
+    if units > 0 {
+        stamp_machine_extract_ok(&conn, doc_id)?;
+        return Ok(false);
+    }
+    let document_type = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("txt")
+        .to_lowercase();
+    let status = run_machine_extract(&mut conn, doc_id, file, &document_type)?;
+    Ok(status == "pending")
+}
+
+// ---------------------------------------------------------------------------
+// PDF "review" text: machine metadata vs. document body
+// ---------------------------------------------------------------------------
+
+/// Page-chrome line prefixes `file_pdf` emits inside a page sheet. They are
+/// machine metadata, never body text.
+const PDF_META_PREFIXES: &[&str] = &[
+    "[header]",
+    "[page-number]",
+    "[footer]",
+    "[artifact]",
+    "[image]",
+    "[link]",
+    "[annotation]",
+];
+
+/// True when `line` is a page-chrome metadata line.
+fn is_pdf_metadata_line(line: &str) -> bool {
+    PDF_META_PREFIXES.iter().any(|p| line.starts_with(p))
+}
+
+/// Byte offset just after the first `--- page N ---` marker line of a
+/// `file_pdf` review text; `None` for anything else.
+fn page_body_start(text: &str) -> Option<usize> {
+    if !text.starts_with("[pdf-review]") {
+        return None;
+    }
+    let marker = text.find("--- page ")?;
+    Some(
+        text[marker..]
+            .find('\n')
+            .map_or(text.len(), |i| marker + i + 1),
+    )
+}
+
+/// The document body of a `file_pdf` review text: drops the preamble, the
+/// `--- page N ---` marker, and every machine-metadata line (`[header]`,
+/// `[footer]`, `[image]`, ...). Plain text is returned unchanged.
+pub(crate) fn pdf_review_body(text: &str) -> String {
+    let Some(start) = page_body_start(text) else {
+        return text.to_string();
+    };
+    let body: String = text[start..]
+        .split_inclusive('\n')
+        .filter(|line| !is_pdf_metadata_line(line.trim()))
+        .collect();
+    body.trim_start_matches('\n').to_string()
+}
+
+/// Parse an offset that may arrive as a JSON number or a numeric string.
+fn lenient_i64(value: Option<&Value>) -> Option<i64> {
+    match value? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// True when the character range `[start, end)` slices `text` to `excerpt`.
+fn slice_matches_chars(text: &str, start: i64, end: i64, excerpt: &str) -> bool {
+    if start < 0 || end <= start {
+        return false;
+    }
+    let len = text.chars().count() as i64;
+    if end > len {
+        return false;
+    }
+    let slice: String = text
+        .chars()
+        .skip(start as usize)
+        .take((end - start) as usize)
+        .collect();
+    slice == excerpt
+}
+
+/// First occurrence of `excerpt` in `text`, as character offsets.
+fn find_body_offsets(text: &str, excerpt: &str) -> Option<(i64, i64)> {
+    let byte = text.find(excerpt)?;
+    let start = text[..byte].chars().count() as i64;
+    Some((start, start + excerpt.chars().count() as i64))
+}
+
+/// Canonicalize to alphanumerics only, with a map to the original char index.
+/// This makes matching insensitive to whitespace, punctuation, and markup.
+fn canonical_map(text: &str) -> (Vec<char>, Vec<usize>) {
+    let mut canon = Vec::new();
+    let mut map = Vec::new();
+    for (i, c) in text.chars().enumerate() {
+        if c.is_alphanumeric() {
+            canon.push(c);
+            map.push(i);
+        }
+    }
+    (canon, map)
+}
+
+/// Find `excerpt` in `text` ignoring whitespace/punctuation/markup; return the
+/// original offsets and the actual slice (so `matched_text` stays verbatim).
+fn find_body_offsets_tolerant(text: &str, excerpt: &str) -> Option<(i64, i64, String)> {
+    let (haystack, map) = canonical_map(text);
+    let (needle, _) = canonical_map(excerpt);
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let pos = haystack
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())?;
+    let start = map[pos];
+    let end = map[pos + needle.len() - 1] + 1;
+    let slice: String = text.chars().skip(start).take(end - start).collect();
+    Some((start as i64, end as i64, slice))
+}
+
+/// On an evidence miss, find another unit in the same document that contains
+/// `excerpt`, so the error can name the unit the model probably meant. Scans at
+/// most 500 units (failure path only).
+fn find_unit_with_excerpt(
+    tx: &Transaction,
+    document_id: &str,
+    exclude_unit: &str,
+    excerpt: &str,
+) -> Result<Option<(String, i64)>> {
+    let mut stmt = tx.prepare(
+        "SELECT id, position, text FROM document_units \
+         WHERE document_id = ?1 AND obsolete = 0 AND id <> ?2 \
+         ORDER BY position ASC LIMIT 500",
+    )?;
+    let rows = stmt.query_map(params![document_id, exclude_unit], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, position, text) = row?;
+        if find_body_offsets(&text, excerpt).is_some()
+            || find_body_offsets_tolerant(&text, excerpt).is_some()
+        {
+            return Ok(Some((id, position)));
+        }
+    }
+    Ok(None)
 }
 
 /// Split text into trimmed, non-empty paragraphs (blank-line separated).
@@ -2503,8 +2900,8 @@ fn split_paragraphs(text: &str) -> Vec<String> {
 }
 
 /// Machine extraction of document_units (natural-key UPSERT, analysis_run_id
-/// stays NULL = machine extraction). PDF: page units + paragraph children;
-/// text: paragraph units.
+/// stays NULL = machine extraction). PDF and text both produce paragraph units;
+/// a PDF paragraph records its page number in metadata.
 fn machine_extract(tx: &Transaction, doc_id: &str, file: &Path, document_type: &str) -> Result<()> {
     let created = now_iso();
     let unit_meta = |page: Option<usize>| -> String {
@@ -2529,28 +2926,26 @@ fn machine_extract(tx: &Transaction, doc_id: &str, file: &Path, document_type: &
             let path_str = file.to_string_lossy().to_string();
             let total = crate::file_pdf::pdf_page_count(&path_str)
                 .map_err(|e| anyhow!("[KB_FILE_ERROR] {}", e))?;
+            // One content unit per paragraph. Positions are document-wide so a
+            // chunk range is unique; the page number lives in unit metadata.
+            let mut para_pos: i64 = 0;
             for p in 1..=total {
                 let result = crate::file_pdf::extract_text_from_pdf(&path_str, Some((p, p)))
                     .map_err(|e| anyhow!("[KB_FILE_ERROR] {}", e))?;
-                let page_id = upsert_unit(
-                    tx,
-                    doc_id,
-                    "page",
-                    p as i64,
-                    None,
-                    &result.text,
-                    &unit_meta(Some(p)),
-                )?;
-                for (i, para) in split_paragraphs(&result.text).into_iter().enumerate() {
+                // Unit text is the page body: the review preamble and page
+                // chrome are machine metadata, not document text.
+                let body = pdf_review_body(&result.text);
+                for para in split_paragraphs(&body) {
                     upsert_unit(
                         tx,
                         doc_id,
                         "paragraph",
-                        i as i64,
-                        Some(&page_id),
+                        para_pos,
+                        None,
                         &para,
                         &unit_meta(Some(p)),
                     )?;
+                    para_pos += 1;
                 }
             }
         }

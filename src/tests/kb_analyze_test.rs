@@ -45,6 +45,26 @@ fn add_unit(ctx: &KbContext, doc: &str, unit_type: &str, pos: i64, text: &str) {
     .unwrap();
 }
 
+/// Insert a unit with an explicit parent (PDF: a paragraph under a page).
+fn add_unit_with_parent(
+    ctx: &KbContext,
+    doc: &str,
+    parent: Option<&str>,
+    unit_type: &str,
+    pos: i64,
+    text: &str,
+) -> String {
+    let id = Uuid::new_v4().to_string();
+    let conn = lock_conn(ctx).unwrap();
+    conn.execute(
+        "INSERT INTO document_units (id, document_id, parent_id, unit_type, text, position) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id, doc, parent, unit_type, text, pos],
+    )
+    .unwrap();
+    id
+}
+
 fn ten(n: usize) -> String {
     "x".repeat(n)
 }
@@ -463,18 +483,24 @@ fn build_embeds_scope_units_and_handover() {
     register_chunks(&ctx, &chunks).unwrap();
     let system = crate::startup::system_message_kb_extract(&test_cli_config());
     let task = ExtractEnumerator::task_for(&chunks[0]);
-    let off = build_extract_spec(&ctx, "s", &system, HandoverMode::Off, &task, None).unwrap();
+    let off = build_extract_spec(&ctx, "s", &system, HandoverMode::Off, 30, &task, None).unwrap();
     assert!(off.instruction.contains("pos 0..=1"));
+    assert!(
+        off.instruction.contains(&format!("document_id: {doc}")),
+        "the scope must hand the model the document_id"
+    );
     assert!(off.instruction.contains("<unit id=\""));
     assert!(off.instruction.contains("alpha text"));
     assert!(off.instruction.contains("Handover: none"));
     assert!(off.label.starts_with("s_kb-"));
+    assert_eq!(off.max_turns, Some(30), "chunk sits at the global floor");
     // Auto with no predecessor falls back to first-chunk note.
     let auto = build_extract_spec(
         &ctx,
         "s",
         &system,
         HandoverMode::Auto { max_chars: 100 },
+        30,
         &task,
         None,
     )
@@ -599,13 +625,14 @@ fn extract_retry_names_uncovered_units() {
         Some("first"),
     );
     let system = crate::model::Message::default();
-    let first = build_extract_spec(&ctx, "s", &system, HandoverMode::Off, &task, None).unwrap();
+    let first = build_extract_spec(&ctx, "s", &system, HandoverMode::Off, 30, &task, None).unwrap();
     assert!(!first.instruction.contains("Missing evidence"));
     let retry = build_extract_spec(
         &ctx,
         "s",
         &system,
         HandoverMode::Off,
+        30,
         &task,
         Some("1 unit(s) without evidence"),
     )
@@ -617,4 +644,144 @@ fn extract_retry_names_uncovered_units() {
     );
     assert!(retry.instruction.contains("Missing evidence (1 unit(s))"));
     assert!(retry.instruction.contains("#1 second unit text here"));
+}
+
+/// Coverage needs an exact slice: an out-of-range offset does not count, a
+/// verbatim slice does.
+#[test]
+fn coverage_requires_exact_slice() {
+    let ctx = mem_ctx();
+    let doc = add_doc(&ctx, "t", "data/t.md", "pending");
+    let text = "Body sentence that is long enough for coverage.";
+    add_unit(&ctx, &doc, "page", 0, text);
+    let unit = unit_id(&ctx, &doc, 0);
+    let run = ctx.run_id.to_string();
+    add_evidence(&ctx, &doc, &unit, &run, Some(0), Some(999), Some(text));
+    assert_eq!(
+        uncovered_units(&ctx, &doc, "page", 0, 0).unwrap().len(),
+        1,
+        "an out-of-range slice must not cover the unit"
+    );
+
+    add_evidence(
+        &ctx,
+        &doc,
+        &unit,
+        &run,
+        Some(0),
+        Some(text.chars().count() as i64),
+        Some(text),
+    );
+    assert!(
+        uncovered_units(&ctx, &doc, "page", 0, 0)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Invalid evidence is obsolete after the first Fail, so the retry passes
+/// instead of failing again on the earlier attempt's leftovers.
+#[test]
+fn judge_cleans_invalid_evidence_so_retry_passes() {
+    let ctx = mem_ctx();
+    let doc = add_doc(&ctx, "t", "data/t.md", "pending");
+    add_unit(&ctx, &doc, "paragraph", 0, "first unit text here");
+    let unit = unit_id(&ctx, &doc, 0);
+    let run = ctx.run_id.to_string();
+    add_evidence(&ctx, &doc, &unit, &run, Some(0), Some(5), Some("first"));
+    add_evidence(&ctx, &doc, &unit, &run, Some(0), Some(999), Some("first"));
+
+    let task = task_for(&ctx, &doc);
+    assert!(matches!(judge(&ctx, &task), VerifyResult::Fail { .. }));
+
+    let active: i64 = lock_conn(&ctx)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM evidence WHERE obsolete = 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(active, 1, "the invalid row must be obsoleted");
+    assert!(matches!(judge(&ctx, &task), VerifyResult::Pass));
+}
+
+/// Extract sessions budget turns per chunk instead of inheriting the dialogue
+/// cap (a weak model may need one turn per unit).
+#[test]
+fn chunk_turn_budget_scales_with_units() {
+    assert_eq!(chunk_turn_budget(1, 30), 30, "global cap is the floor");
+    assert_eq!(chunk_turn_budget(20, 30), 55);
+    assert_eq!(chunk_turn_budget(40, 30), 95);
+    assert_eq!(chunk_turn_budget(40, 0), 0, "0 stays unlimited");
+}
+
+/// Extraction chunks only paragraph units; page containers are not extracted.
+#[test]
+fn enumeration_targets_paragraphs_only() {
+    let ctx = mem_ctx();
+    let doc = add_doc(&ctx, "t", "data/t.md", "pending");
+    let page = add_unit_with_parent(
+        &ctx,
+        &doc,
+        None,
+        "page",
+        1,
+        "page body text that is long enough",
+    );
+    add_unit_with_parent(
+        &ctx,
+        &doc,
+        Some(&page),
+        "paragraph",
+        0,
+        "paragraph body text that is long enough",
+    );
+    let chunks = enumerate_extract_chunks(&ctx, None, 65536).unwrap();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].unit_type, "paragraph");
+    assert_eq!(chunks[0].unit_count, 1);
+}
+
+/// A page container without evidence must not block finalization.
+#[test]
+fn finalize_ignores_page_containers() {
+    let ctx = mem_ctx();
+    let doc = add_doc(&ctx, "t", "data/t.md", "pending");
+    let page = add_unit_with_parent(
+        &ctx,
+        &doc,
+        None,
+        "page",
+        1,
+        &"page body without evidence ".repeat(3),
+    );
+    let para = add_unit_with_parent(
+        &ctx,
+        &doc,
+        Some(&page),
+        "paragraph",
+        0,
+        "covered body text here",
+    );
+    add_evidence(
+        &ctx,
+        &doc,
+        &para,
+        &ctx.run_id.to_string(),
+        Some(0),
+        Some(7),
+        Some("covered"),
+    );
+    let out = finalize_docs(&ctx, &[(doc.clone(), "t".to_string())]).unwrap();
+    assert_eq!(out.status, JobStatus::Completed);
+    let status: String = lock_conn(&ctx)
+        .unwrap()
+        .query_row(
+            "SELECT analysis_status FROM documents WHERE id = ?1",
+            [&doc],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "analyzed");
 }

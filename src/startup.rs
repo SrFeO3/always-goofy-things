@@ -339,7 +339,7 @@ impl Config {
 /// Sections that reference disabled tools are omitted, so the LLM only sees
 /// guidance for tools it can actually call.
 pub fn system_message(config: &Config) -> crate::model::Message {
-    build_system_message(base_system_sections(|n| config.is_tool_enabled(n)))
+    build_system_message(base_system_sections(|n| config.is_tool_enabled(n), true))
 }
 
 /// Base sections shared by all system messages.
@@ -350,7 +350,12 @@ pub fn system_message(config: &Config) -> crate::model::Message {
 /// - ## 2: umbrella for tool sections, present only when at least one tool
 ///   is enabled; ## 2-1 ... ## 2-5 are the fixed tool categories
 /// - ## 4: Todo Context (appended by the todo-mode builders)
-fn base_system_sections(is_enabled: impl Fn(&str) -> bool) -> Vec<String> {
+fn base_system_sections(
+    is_enabled: impl Fn(&str) -> bool,
+    include_kb_playbook: bool,
+) -> Vec<String> {
+    #[cfg(not(feature = "kb"))]
+    let _ = include_kb_playbook;
     let mut sections = vec![
         "## 1. Workspace Context\n\
          - Current Working Directory: Your root is ./ (the current directory).\n\
@@ -454,7 +459,7 @@ fn base_system_sections(is_enabled: impl Fn(&str) -> bool) -> Vec<String> {
     }
 
     #[cfg(feature = "kb")]
-    if is_enabled("kb_search") || is_enabled("kb_schema") {
+    if include_kb_playbook && (is_enabled("kb_search") || is_enabled("kb_schema")) {
         tool_sections.push(
             "## 2-5. Knowledge Base (kb_*)\n\
              - Answer from the KB: base every statement about a document's content on kb_search / kb_schema results, never on memory; cite the source unit(s) (matched_text / position) that back each answer. Use the v_*_current views so superseded (old) document versions do not leak into answers.\n\
@@ -506,22 +511,23 @@ fn build_system_message(sections: Vec<String>) -> crate::model::Message {
 }
 
 /// Build a system message for KB extract sessions.
-/// Narrows the tool sections to the five `kb_*` tools and overrides the
-/// dialogue playbook's self-declared `analyzed` (step 5): the application
-/// finalizes status after mechanical coverage.
+/// Narrows the tool sections to the five `kb_*` tools and omits the dialogue
+/// playbook (the extract job owns the workflow and finalizes `analysis_status`).
 #[cfg(feature = "kb")]
 pub fn system_message_kb_extract(config: &Config) -> crate::model::Message {
-    let mut sections = base_system_sections(|n| {
-        config.is_tool_enabled(n) && crate::kb_analyze::KB_EXTRACT_TOOL_NAMES.contains(&n)
-    });
+    let mut sections = base_system_sections(
+        |n| config.is_tool_enabled(n) && crate::kb_analyze::KB_EXTRACT_TOOL_NAMES.contains(&n),
+        false,
+    );
     sections.push(format!(
         "## 4. KB Context (Extract: knowledge registration)\n\
-         - Work ONLY the Scope in the user message; its units are your entire reading range (`kb_read` is for neighbours only).\n\
-         - Register entities / claims / relations / conditions / events with `kb_insert`, each with evidence in the same call (`ref` + `target_ref`).\n\
-         - Evidence is verbatim: `matched_text` is an exact substring of the source unit; `start` / `end` are character offsets with 0 <= start < end <= length. Never invent `matched_text`; no statement without a source unit. Cross-document relations are out of scope.\n\
-         - Correct mistakes by inserting a replacement and marking the old row obsolete via `kb_update` (never delete).\n\
-         - NEVER set `analysis_status` yourself; this overrides step (5) above. The application finalizes it after mechanical coverage.\n\
-         - Your final message is an Extraction Report (`Status` / `Units` / `Notes`) within {} characters.",
+         - Work only on the units in the user message (do not call `kb_read`); cross-document relations are out of scope.\n\
+         - Extract substantive knowledge: definitions, requirements, components/actors, decisions, inputs/outputs, and stated relationships (as `relations` items). Skip document structure and metadata: headings, table of contents, figure/table captions, patent/license notices, appendix/acronym lists.\n\
+         - Every claim must state a real fact; never create placeholder/marker claims (e.g. `document_has_page`).\n\
+         - Register with `kb_insert`, putting each claim / relation / event and its evidence in the same call. `ref` values are call-local: define every referenced item in that same call.\n\
+         - Evidence: `source_unit_id` is the unit's `id` attribute (a UUID, not `pos`); `matched_text` is one sentence copied from that unit (do not combine units); offsets are derived automatically.\n\
+         - NEVER set `analysis_status`; the application finalizes it. Correct mistakes by inserting a replacement and marking the old row obsolete via `kb_update` (never delete).\n\
+         - Final message: Extraction Report (`Status` / `Units` / `Notes`) within {} characters.",
         crate::kb_analyze::EXTRACT_REPORT_MAX_CHARS
     ));
     build_system_message(sections)
@@ -559,9 +565,10 @@ pub fn system_message_todo_task(
     config: &Config,
     allowed: Option<&[&str]>,
 ) -> crate::model::Message {
-    let mut sections = base_system_sections(|n| {
-        config.is_tool_enabled(n) && allowed.is_none_or(|l| l.contains(&n))
-    });
+    let mut sections = base_system_sections(
+        |n| config.is_tool_enabled(n) && allowed.is_none_or(|l| l.contains(&n)),
+        true,
+    );
     sections.push(format!(
         "## 4. Todo Context (Task)\n\
          - Execute ONLY the task in the user message; finish it completely before stopping.\n\
@@ -578,8 +585,10 @@ pub fn system_message_todo_task(
 /// Build a system message for the todo replan planner.
 /// Read-only: the planner proposes a revised plan in-report and never writes files.
 pub fn system_message_todo_planner(config: &Config) -> crate::model::Message {
-    let mut sections =
-        base_system_sections(|n| config.is_tool_enabled(n) && TODO_PLANNER_TOOLS.contains(&n));
+    let mut sections = base_system_sections(
+        |n| config.is_tool_enabled(n) && TODO_PLANNER_TOOLS.contains(&n),
+        true,
+    );
     sections.push(
         "## 4. Todo Context (Replan Planner)\n\
          - You plan only; a separate session executes tasks. Inspect the workspace read-only when needed.\n\

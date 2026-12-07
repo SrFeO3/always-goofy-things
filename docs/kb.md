@@ -139,41 +139,37 @@ You should see the `kb-feature : enabled (run_id: ...)` row in the configuration
 
 ### How analysis works
 
-`/kb add` and `/kb sync` only do **machine extraction** (files -> units, status `pending`); they
-never run the LLM. `/kb extract` does the rest as an app-driven job: it splits each pending
-document into byte- and unit-budget chunks, runs one fresh LLM session per chunk to register
-knowledge with evidence, and marks the document `analyzed` once every unit is covered
-(verified mechanically, not self-declared). Re-running skips finished chunks;
-re-registration is safe: entities, claims, relations, conditions, events, and links are
-deduplicated.
+Analysis has two stages:
+
+1. **`/kb add` / `/kb sync`** - machine extraction: files become **paragraph units** (status
+   `pending`). No LLM is called.
+2. **`/kb extract`** - knowledge extraction: an app-driven job runs one fresh LLM session per
+   chunk and registers claims / relations / events with **verbatim evidence**. A document is
+   marked `analyzed` only when every paragraph unit is covered (checked mechanically). Reruns
+   skip finished chunks, and inserts are deduplicated, so re-extraction is safe.
+
+**Units and coverage**: a paragraph is the only content unit. Each PDF page is split into
+paragraphs, and every paragraph records its page number; the `[pdf-review]` preamble and page
+chrome are stripped, so they can never be quoted. A document is `analyzed` when every
+paragraph has valid evidence (short heading-only units pass with a warning; a document with no
+paragraphs is `analyzed` immediately).
 
 ```text
-/kb extract --dry-run      # preview: chunks, sizes, rough token cost (runs nothing)
-/kb extract rfc9110.txt    # extract one document
-/kb extract                # extract all pending documents
+/kb extract --dry-run      # chunks, sizes, rough token cost (runs nothing)
+/kb extract rfc9110.txt    # one document
+/kb extract                # all pending documents
 /kb list                   # analyzed when covered
 ```
 
-Extraction costs time and tokens in proportion to chunk count - check `--dry-run` first.
-To lower per-call load, shrink `--chunk-bytes` (default 64 KiB) or `--chunk-units`
-(default 40, `0` = unlimited) (more chunks, more calls); to cap cost, lower
-`--max-retries`. `--redo` re-runs finished chunks (otherwise they are skipped); it does
-not delete earlier evidence (re-registration is deduplicated), so think of it as a
-second pass rather than a rollback. `--handover auto` carries the previous chunk's
-summary forward (default `off`: independent).
-A document larger than one LLM context still completes: chunks keep each session small,
-and the knowledge stays queryable across the whole document afterwards.
+**Cost**: check `--dry-run` first. `--chunk-bytes` (default 64 KiB) and `--chunk-units`
+(default 40, `0` = unlimited) trade smaller sessions for more calls; lower `--max-retries` to
+cap cost. `--redo` reruns finished chunks (evidence is kept), and `--handover auto` passes the
+previous chunk's summary forward.
 
-Done means every unit backs at least one **verbatim** evidence row (short heading-only
-units are accepted with a warning); anything else stays pending. Offsets must slice the
-unit text exactly to `matched_text`, and rows from older runs count only when they pass
-that same check. A document with no units is marked `analyzed` (nothing to extract).
-
-> **Evidence is mandatory**: every claim / relation / event must be backed by an `evidence` row whose
-> `matched_text` is a verbatim excerpt from the source unit. The extract job rejects invented
-> excerpts and re-reads gaps until each unit is backed; a retry prompt lists the units that are
-> still missing evidence. A cross-document relation's evidence needs
-> `source_unit_id` (its `document_id` is derived from that unit).
+> **Evidence is mandatory.** Every claim / relation / event needs an evidence row with
+> `source_unit_id` and a `matched_text` copied verbatim from the unit body. Offsets are derived
+> from `matched_text`, and the row counts only if its offsets slice the unit exactly. Invented
+> excerpts are rejected; a retry lists the units still missing evidence.
 
 ### Pattern 1 - One document
 
@@ -194,8 +190,9 @@ curl -L -o rfc9110.txt https://www.rfc-editor.org/rfc/rfc9110.txt
 /kb add rfc9110.txt
 ```
 
-The file is copied into `my-doc-library/data/`, registered as version 1 with `analysis_status =
-pending`, and split into paragraph units. Check:
+The file is copied into the KB's `data/` folder and registered as version 1 with
+`analysis_status = pending`, split into paragraph units. `/kb list` shows its `source` (the
+path inside `data/`, e.g. `rfc9110.txt`); use that value verbatim in commands. Check:
 
 ```text
 /kb list
@@ -313,10 +310,12 @@ near-duplicates.
 |---|---|
 | `/kb` or `kb_*` are missing | Build with `--features kb` (the KB then lives in the app data dir by default; `--kb-dir <dir>` / `KB_DIR` to choose a location) |
 | `/kb list` still shows `pending` | Expected: run `/kb extract` (How analysis works). Questions don't change the status |
+| Extract stops with `(MaxTurns); rerun to resume` | Rerun: finished chunks are skipped. Each chunk gets a turn budget scaled to its unit count; if it recurs, lower `--chunk-units` |
 | Writes keep pausing | Press `y` in interactive mode, or approve the KB calls with `--kb-auto-confirm ro` (reads) or `rw` (reads + writes); the global `--unsafe-reflex` does not apply to KB tools |
 | You changed a document | Replace the file and run `/kb sync` (same content -> skipped; changes -> a new version, old ones kept as history) |
 | Remove a document | `/kb delete rfc9110.txt` (current version) or `/kb delete rfc9110.txt --all-versions` |
 | Make a backup | `/kb backup` (writes `my-doc-library/db/backup/library-<timestamp>.sqlite` via `VACUUM INTO`) |
+| Reset the KB | Stop the app, then delete `<kb>/db/library.sqlite` (plus any `-wal` / `-shm`) to rebuild the knowledge DB; delete `<kb>` to also drop the copied sources. Older schemas are not migrated. |
 | Place files yourself | Put them in `my-doc-library/data/` and run `/kb sync` (or `/kb add <filename>`) |
 
 ---
@@ -429,7 +428,7 @@ The KB tools return structured error tags the AI can use to self-correct:
 |---|---|---|
 | `kb_search` | read-only SQL | `query` (SELECT/WITH/EXPLAIN only) |
 | `kb_schema` | schema discovery | `table` (optional) |
-| `kb_read` | read document units | `document_id` (or `source` to auto-resolve the current version), `unit_type` / `start_position` / `end_position` / `limit` / `offset` |
+| `kb_read` | read paragraph units | `document_id` (or `source` to auto-resolve the current version), `unit_type` / `start_position` / `end_position` / `limit` / `offset`; PDF paragraphs report their page number |
 | `kb_insert` | insert knowledge | `document_id`, `entities` / `claims` / `relations` / `conditions` / `events` / `canonical_entities` / `entity_links` / `evidence` |
 | `kb_update` | update / obsolete / annotate | `target_type`, `target_id`, `attributes` / `annotations` / `obsolete` / `reason` |
 

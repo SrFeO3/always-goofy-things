@@ -196,8 +196,9 @@ pub(crate) fn apply_pragmas(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Schema version 1 DDL (tables / FTS / triggers / views / indexes).
-const DDL_V1: &str = r#"
+/// Current KB schema. This is the only schema version: there is no upgrade
+/// path from older databases (delete the KB folder to start over).
+const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS analysis_runs (
   id          TEXT PRIMARY KEY,
   label       TEXT,
@@ -420,12 +421,8 @@ FROM claims c
 LEFT JOIN evidence e  ON e.target_type = 'claim' AND e.target_id = c.id AND e.obsolete = 0
 LEFT JOIN document_units u ON u.id = e.source_unit_id AND u.obsolete = 0
 WHERE c.obsolete = 0;
-"#;
 
-/// Schema v2: current-version views. Each exposes only non-obsolete rows whose
-/// `document_id` belongs to a current document (`superseded_by IS NULL`);
-/// cross-document rows (`document_id IS NULL`) are always included.
-const DDL_V2: &str = r#"
+-- Current-version views (superseded versions are hidden).
 CREATE VIEW IF NOT EXISTS v_document_units_current AS
 SELECT * FROM document_units
 WHERE obsolete = 0
@@ -460,13 +457,8 @@ CREATE VIEW IF NOT EXISTS v_evidence_current AS
 SELECT * FROM evidence
 WHERE obsolete = 0
   AND document_id IN (SELECT id FROM documents WHERE superseded_by IS NULL);
-"#;
 
-/// Schema v3: make `v_claims_with_evidence` current-version only. v2 added the
-/// `v_*_current` views but left this provenance view filtering only `obsolete`,
-/// so superseded document versions could still leak into it. Recreate it with
-/// the same current-document filter as `v_claims_current`.
-const DDL_V3: &str = r#"
+-- Provenance view, current versions only.
 DROP VIEW IF EXISTS v_claims_with_evidence;
 CREATE VIEW v_claims_with_evidence AS
 SELECT c.id            AS claim_id,
@@ -493,22 +485,13 @@ LEFT JOIN evidence e  ON e.target_type = 'claim' AND e.target_id = c.id AND e.ob
 LEFT JOIN document_units u ON u.id = e.source_unit_id AND u.obsolete = 0
 WHERE c.obsolete = 0
   AND c.document_id IN (SELECT id FROM documents WHERE superseded_by IS NULL);
-"#;
 
-/// Schema v4: composite indexes for the hot dedup lookups. These columns were
-/// previously indexed only individually, so each re-analysis dedup probe could
-/// scan within a document. `CREATE INDEX IF NOT EXISTS` keeps this idempotent
-/// for existing databases.
-const DDL_V4: &str = r#"
+-- Composite indexes for the hot dedup lookups.
 CREATE INDEX IF NOT EXISTS idx_entities_doc_norm_type ON entities(document_id, name_norm, entity_type);
 CREATE INDEX IF NOT EXISTS idx_claims_doc_fingerprint ON claims(document_id, fingerprint);
 CREATE INDEX IF NOT EXISTS idx_canonical_entities_name_type ON canonical_entities(name, entity_type);
-"#;
 
-/// Schema v5: extract-job progress (`analysis_chunks`). The rerun key is the
-/// stable range `(document_id, unit_type, pos_from, pos_to)`; `run_id` is a
-/// record-only column so restarts keep skipping `done` chunks (R1).
-const DDL_V5: &str = r#"
+-- Extract job progress (one row per chunk).
 CREATE TABLE IF NOT EXISTS analysis_chunks (
   id              TEXT PRIMARY KEY,
   run_id          TEXT NOT NULL REFERENCES analysis_runs(id),
@@ -531,43 +514,12 @@ CREATE TABLE IF NOT EXISTS analysis_chunks (
 CREATE INDEX IF NOT EXISTS idx_chunks_doc ON analysis_chunks(document_id, status);
 "#;
 
-/// Run pending schema migrations (idempotent; starts at user_version = 0).
+/// Ensure the current KB schema exists. Every DDL statement is idempotent
+/// (`IF NOT EXISTS` / `DROP VIEW` + `CREATE VIEW`), so this runs at startup.
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .context("[KB_CONFIG_ERROR] Failed to read PRAGMA user_version")?;
-    if version < 1 {
-        conn.execute_batch(DDL_V1)
-            .context("[KB_CONFIG_ERROR] Failed to apply KB schema v1")?;
-        // Note: triggers reference document_units; units_fts must not be
-        // rebuilt here (empty DB). Data inserted later flows through the
-        // AFTER INSERT trigger automatically.
-        conn.execute_batch("PRAGMA user_version = 1;")
-            .context("[KB_CONFIG_ERROR] Failed to set PRAGMA user_version = 1")?;
-    }
-    if version < 2 {
-        conn.execute_batch(DDL_V2)
-            .context("[KB_CONFIG_ERROR] Failed to apply KB schema v2")?;
-        conn.execute_batch("PRAGMA user_version = 2;")
-            .context("[KB_CONFIG_ERROR] Failed to set PRAGMA user_version = 2")?;
-    }
-    if version < 3 {
-        conn.execute_batch(DDL_V3)
-            .context("[KB_CONFIG_ERROR] Failed to apply KB schema v3")?;
-        conn.execute_batch("PRAGMA user_version = 3;")
-            .context("[KB_CONFIG_ERROR] Failed to set PRAGMA user_version = 3")?;
-    }
-    if version < 4 {
-        conn.execute_batch(DDL_V4)
-            .context("[KB_CONFIG_ERROR] Failed to apply KB schema v4")?;
-        conn.execute_batch("PRAGMA user_version = 4;")
-            .context("[KB_CONFIG_ERROR] Failed to set PRAGMA user_version = 4")?;
-    }
-    if version < 5 {
-        conn.execute_batch(DDL_V5)
-            .context("[KB_CONFIG_ERROR] Failed to apply KB schema v5")?;
-        conn.execute_batch("PRAGMA user_version = 5;")
-            .context("[KB_CONFIG_ERROR] Failed to set PRAGMA user_version = 5")?;
-    }
+    conn.execute_batch(SCHEMA_SQL)
+        .context("[KB_CONFIG_ERROR] Failed to apply the KB schema")?;
+    conn.execute_batch("PRAGMA user_version = 1;")
+        .context("[KB_CONFIG_ERROR] Failed to set PRAGMA user_version = 1")?;
     Ok(())
 }

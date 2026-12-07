@@ -26,6 +26,10 @@ pub(crate) const DEFAULT_CHUNK_UNITS: usize = 40;
 /// Rough chars-per-token divisor for the dry-run cost hint. Labeled rough.
 const BYTES_PER_TOKEN: usize = 4;
 
+/// Extraction targets paragraph units: the document-wide content atoms.
+/// A PDF paragraph records its page number in metadata.
+const EXTRACT_UNIT_TYPE: &str = "paragraph";
+
 /// Chunk row states.
 pub(crate) const CHUNK_PENDING: &str = "pending";
 pub(crate) const CHUNK_DONE: &str = "done";
@@ -114,29 +118,19 @@ pub(crate) fn enumerate_extract_chunks_with(
     let mut chunks = Vec::new();
     for (doc_id, title, doc_source) in &docs {
         let label = doc_source.clone().unwrap_or_else(|| title.clone());
-        let mut types_stmt = conn.prepare(
-            "SELECT DISTINCT unit_type FROM document_units \
-             WHERE document_id = ?1 AND obsolete = 0 ORDER BY unit_type",
-        )?;
-        let types = types_stmt
-            .query_map([doc_id], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(types_stmt);
-        for unit_type in &types {
-            chunks.extend(pack_units(
-                &conn,
-                doc_id,
-                &label,
-                unit_type,
-                chunk_bytes,
-                chunk_units,
-            )?);
-        }
+        chunks.extend(pack_units(
+            &conn,
+            doc_id,
+            &label,
+            EXTRACT_UNIT_TYPE,
+            chunk_bytes,
+            chunk_units,
+        )?);
     }
     Ok(chunks)
 }
 
-/// Documents with no non-obsolete units can never produce a chunk. Mark them
+/// Documents with no paragraph units can never produce a chunk. Mark them
 /// analyzed (coverage is vacuously complete) so they do not stay pending
 /// forever. Returns how many were finalized.
 fn finalize_empty_documents(kb: &KbContext, source: Option<&str>) -> Result<usize> {
@@ -146,8 +140,9 @@ fn finalize_empty_documents(kb: &KbContext, source: Option<&str>) -> Result<usiz
          WHERE d.superseded_by IS NULL AND d.analysis_status IN ('pending', 'analyzing') \
            AND (?2 IS NULL OR d.id = ?2 OR d.source = ?2) \
            AND NOT EXISTS (SELECT 1 FROM document_units u \
-                           WHERE u.document_id = d.id AND u.obsolete = 0)",
-        params![now_iso(), source],
+                           WHERE u.document_id = d.id AND u.obsolete = 0 \
+                             AND u.unit_type = ?3)",
+        params![now_iso(), source, EXTRACT_UNIT_TYPE],
     )?;
     Ok(n)
 }
@@ -388,8 +383,8 @@ fn decode_key(key: &str) -> Result<(String, String, i64, i64)> {
 }
 
 /// SQL predicate: unit `u` has at least one non-obsolete evidence row whose
-/// offsets land inside the unit and whose excerpt is the literal slice there.
-/// Evidence from any run counts, but only when it is genuinely verbatim.
+/// excerpt is the exact character slice at its offsets. Evidence from any run
+/// counts, but only when it is genuinely verbatim.
 const VALID_EVIDENCE: &str = "EXISTS (SELECT 1 FROM evidence e \
      WHERE e.source_unit_id = u.id AND e.document_id = u.document_id AND e.obsolete = 0 \
        AND e.start_offset IS NOT NULL AND e.end_offset IS NOT NULL \
@@ -428,8 +423,9 @@ fn uncovered_units(
     Ok(rows)
 }
 
-/// Offsets invented by the LLM fail the chunk: every evidence row of this
-/// run must land inside its unit with a verbatim excerpt.
+/// Evidence rows from this run that cannot be used: missing/bad offsets or a
+/// non-verbatim slice. The caller obsoletes them so a bad attempt cannot
+/// poison the next one.
 fn run_evidence_problems(
     kb: &KbContext,
     run_id: &str,
@@ -487,7 +483,6 @@ fn run_evidence_problems(
     Ok(problems)
 }
 
-/// Next pending chunk as a `run_job` task.
 /// Quote a literal for the coverage SQL string (ids/types are app-built,
 /// but quoting stays total).
 fn esc(s: &str) -> String {
@@ -583,10 +578,30 @@ impl Verifier for ExtractVerifier<'_> {
     }
 }
 
-/// Coverage probe over the task's own check strings, then offset
-/// integrity (this run) and the heading short-text rule.
+/// Remove unusable evidence from this run and fail once with a clear reason.
+///
+/// Invalid rows (bad/missing offsets or non-verbatim excerpts) are marked
+/// obsolete first, so the retry that follows starts clean instead of failing on
+/// something an earlier attempt left behind.
 fn judge_task(kb: &KbContext, task: &Task) -> Result<VerifyResult> {
     let (doc, unit_type, from, to) = decode_key(&task.id)?;
+
+    let problems = run_evidence_problems(kb, &kb.run_id.to_string(), &doc, &unit_type, from, to)?;
+    if !problems.is_empty() {
+        let conn = lock_conn(kb)?;
+        for id in &problems {
+            conn.execute("UPDATE evidence SET obsolete = 1 WHERE id = ?1", [id])
+                .map_err(|e| anyhow!("[KB_EXEC_ERROR] {}", e))?;
+        }
+        return Ok(VerifyResult::Fail {
+            reason: format!(
+                "{} evidence row(s) with bad offsets/excerpts (e.g. {})",
+                problems.len(),
+                problems[0]
+            ),
+        });
+    }
+
     {
         let probe = |q: &str| -> Result<bool> {
             let conn = lock_conn(kb)?;
@@ -620,19 +635,6 @@ fn judge_task(kb: &KbContext, task: &Task) -> Result<VerifyResult> {
             });
         }
     }
-    {
-        let problems =
-            run_evidence_problems(kb, &kb.run_id.to_string(), &doc, &unit_type, from, to)?;
-        if !problems.is_empty() {
-            return Ok(VerifyResult::Fail {
-                reason: format!(
-                    "{} evidence row(s) with bad offsets/excerpts (e.g. {})",
-                    problems.len(),
-                    problems[0]
-                ),
-            });
-        }
-    }
     Ok(VerifyResult::Pass)
 }
 
@@ -643,13 +645,16 @@ fn finalize_docs(kb: &KbContext, docs: &[(String, String)]) -> Result<JobOutcome
         let mut analyzed = Vec::new();
         let mut incomplete = Vec::new();
         for (doc_id, label) in docs {
-            let uncovered: i64 = conn.query_row(
+            let sql = format!(
                 "SELECT COUNT(*) FROM document_units u \
-                 WHERE u.document_id = ?1 AND u.obsolete = 0 \
+                 WHERE u.document_id = ?1 AND u.obsolete = 0 AND u.unit_type = ?3 \
                    AND length(trim(u.text)) >= ?2 \
-                   AND NOT EXISTS (SELECT 1 FROM evidence e \
-                                    WHERE e.source_unit_id = u.id AND e.obsolete = 0)",
-                params![doc_id, HEADING_SHORT_CHARS as i64],
+                   AND NOT {}",
+                VALID_EVIDENCE
+            );
+            let uncovered: i64 = conn.query_row(
+                &sql,
+                params![doc_id, HEADING_SHORT_CHARS as i64, EXTRACT_UNIT_TYPE],
                 |row| row.get(0),
             )?;
             if uncovered == 0 {
@@ -772,6 +777,7 @@ fn build_extract_spec(
     session_label: &str,
     system: &Message,
     handover: HandoverMode,
+    global_turns: u32,
     task: &Task,
     previous_failure: Option<&str>,
 ) -> Result<SessionSpec> {
@@ -821,6 +827,10 @@ fn build_extract_spec(
                     list
                 ));
             }
+            s.push_str(
+                "Add or correct evidence for your EXISTING claims using real body sentences; do not \
+                 create placeholder claims (e.g. document_has_page) or quote metadata lines.\n",
+            );
             s
         }
     };
@@ -834,10 +844,9 @@ fn build_extract_spec(
         }
     };
     let mut instruction = format!(
-        "Scope: extract {} [{}] pos {}..={} ({} units, {} bytes). Read every unit below.\n\
-         Rules: register knowledge with kb_insert + evidence in the same call (ref/target_ref); \
-         matched_text verbatim; offsets are char offsets into unit.text; fix mistakes via kb_update \
-         obsolete (never delete); NEVER set analysis_status (the app finalizes it).\n\
+        "Scope: extract {} [{}] pos {}..={} ({} units, {} bytes). document_id: {} (pass this exact \
+         value to `kb_insert`). Read every unit below, then register knowledge with `kb_insert` \
+         (evidence with each claim / relation / event).\n\
          Deliverable: at least one evidence row per unit; close with an Extraction Report.\n{}\n{}Units:\n",
         label,
         unit_type,
@@ -845,6 +854,7 @@ fn build_extract_spec(
         to,
         units.len(),
         bytes,
+        doc_id,
         handover_line,
         retry_line
     );
@@ -866,8 +876,19 @@ fn build_extract_spec(
         instruction,
         allow_tools: ToolPolicy::AllowList(KB_EXTRACT_TOOL_NAMES),
         report_rule: EXTRACT_REPORT_RULE,
-        max_turns: None,
+        // A weak model may spend a turn per unit plus reads/inserts, so the
+        // dialogue turn cap is too small for a whole chunk.
+        max_turns: Some(chunk_turn_budget(units.len(), global_turns)),
     })
+}
+
+/// Reasoning turns for a chunk: at least the global cap, scaled with unit count.
+/// `0` (global unlimited) stays unlimited.
+fn chunk_turn_budget(unit_count: usize, global: u32) -> u32 {
+    if global == 0 {
+        return 0;
+    }
+    global.max(unit_count as u32 * 2 + 15)
 }
 
 /// Run extract over pending chunks via `run_job` and return its summary.
@@ -916,6 +937,7 @@ pub(crate) async fn run_extract(
     let job_options = JobOptions {
         max_retries: options.max_retries,
     };
+    let global_turns = ctx.config.max_reasoning_turns;
     let outcome = run_job(
         ctx,
         &mut enumerator,
@@ -928,6 +950,7 @@ pub(crate) async fn run_extract(
                 &session_label,
                 &system,
                 handover,
+                global_turns,
                 task,
                 previous_failure,
             )
