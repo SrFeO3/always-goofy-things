@@ -46,3 +46,6 @@ Todo mode runs a single status-driven loop over a live plan (`todo.json` seed ->
 
 ## v0.9.10 (2026-12 early) - leaner tools, clearer turns
 Small efficiency work for lean & explicit operation: bash allow-list additions, filename filters for `list_directory`, and per-turn additions (turn count, cut-off warning, input growth).
+
+## v0.9.11 (2026-12 early) - paragraph-only KB units
+KB stores paragraphs only (document-wide positions, page in metadata); evidence is re-anchored from `matched_text`, and extraction gets `document_id` plus a per-chunk turn budget.
