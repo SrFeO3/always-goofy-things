@@ -26,7 +26,7 @@ pub(crate) enum CallStatus {
 /// One LLM API call: the atomic unit of resource accounting.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub(crate) struct LlmCallRecord {
-    pub(crate) timestamp: chrono::DateTime<chrono::Utc>,
+    pub(crate) timestamp: jiff::Timestamp,
     pub(crate) model: String,
     pub(crate) provider: LlmProvider,
     /// Caller-supplied call context label, e.g. `"main"` / `"todo:task:3"`.

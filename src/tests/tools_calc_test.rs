@@ -329,7 +329,7 @@ fn overflow_and_range_edges() {
     let v = batch(&[
         "9223372036854775807 + 1",             // i64 checked_add overflow
         "9223372036854775807 * 2",             // i64 checked_mul overflow
-        "epoch_s_to_utc(9223372036854775807)", // chrono out of range
+        "epoch_s_to_utc(9223372036854775807)", // timestamp out of range
         "1.5 / 0",                             // float division by zero
         "0.0 / 0.0",                           // NaN path -> division by zero
     ]);

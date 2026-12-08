@@ -913,7 +913,7 @@ fn handle_history(arg: Option<&str>, messages: &Vec<Message>) {
 
     // Skip the first message if it's the system prompt
     if !messages.is_empty() && messages[0].role == "system" {
-        let ts = messages[0].timestamp.format("%m/%d %H:%M:%S");
+        let ts = messages[0].timestamp.strftime("%m/%d %H:%M:%S").to_string();
         println!("\x1b[36m[System]\x1b[0m {} system prompt", ts);
         i = 1;
     }
@@ -922,7 +922,7 @@ fn handle_history(arg: Option<&str>, messages: &Vec<Message>) {
         // Collect user message
         if i < messages.len() && messages[i].role == "user" {
             turn += 1;
-            let ts = messages[i].timestamp.format("%m/%d %H:%M:%S");
+            let ts = messages[i].timestamp.strftime("%m/%d %H:%M:%S").to_string();
             let content = &messages[i].content;
             let preview = truncate_and_flatten(content, 60);
             println!(
@@ -937,7 +937,7 @@ fn handle_history(arg: Option<&str>, messages: &Vec<Message>) {
                 let msg = &messages[i];
                 if msg.role == "assistant" {
                     llm_call_num += 1;
-                    let ts = msg.timestamp.format("%m/%d %H:%M:%S");
+                    let ts = msg.timestamp.strftime("%m/%d %H:%M:%S").to_string();
                     let model = msg.model.as_deref().unwrap_or("?");
                     println!(
                         "   {}LLM call{}({}-{}) {}: {}[{}]{}",

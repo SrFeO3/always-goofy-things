@@ -205,9 +205,11 @@ pub(crate) fn kb_context_from_config(config: &startup::Config) -> Result<Option<
 
 /// Mark any `running` run older than 24h as `failed` (crash recovery).
 fn mark_stale_runs(conn: &Connection) -> Result<()> {
-    let cutoff = (chrono::Utc::now() - chrono::Duration::hours(STALE_RUN_HOURS))
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string();
+    let cutoff =
+        jiff::Timestamp::from_second(jiff::Timestamp::now().as_second() - STALE_RUN_HOURS * 3600)
+            .map_err(|e| anyhow!("[KB_INTERNAL_ERROR] Invalid stale-run cutoff: {}", e))?
+            .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
     conn.execute(
         "UPDATE analysis_runs SET status = 'failed', finished_at = ?1, summary = ?2 \
          WHERE status = 'running' AND started_at < ?1",
@@ -237,8 +239,8 @@ fn raw_max_bytes(configured: usize) -> usize {
 }
 
 pub(crate) fn now_iso() -> String {
-    chrono::Utc::now()
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+    jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string()
 }
 
@@ -2378,7 +2380,7 @@ pub(crate) fn kb_backup(ctx: &KbContext, path_arg: Option<&str>) -> Result<Strin
                 .map_err(|e| anyhow!("[KB_FILE_ERROR] Failed to create backup dir: {}", e))?;
             backup_dir.join(format!(
                 "library-{}.sqlite",
-                chrono::Utc::now().format("%Y%m%d-%H%M%S")
+                jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S")
             ))
         }
     };

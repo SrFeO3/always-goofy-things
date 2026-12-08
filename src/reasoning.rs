@@ -342,7 +342,7 @@ pub(crate) async fn run_reasoning_loop<'a>(
             };
             // Count the failed call (HTTP / connection error).
             let rec = LlmCallRecord {
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
                 model: settings.llm_model.clone(),
                 provider,
                 call_label: call_label.to_string(),
@@ -420,7 +420,7 @@ pub(crate) async fn run_reasoning_loop<'a>(
         // Snapshot the previous input size before recording overwrites it.
         let prev_prompt_tokens = metrics.last_prompt_tokens;
         let record = LlmCallRecord {
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             model: settings.llm_model.clone(),
             provider,
             call_label: call_label.to_string(),

@@ -15,7 +15,7 @@ fn rec(
 ) -> (LlmCallRecord, usize) {
     (
         LlmCallRecord {
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             model: model.to_string(),
             provider: LlmProvider::OpenAi,
             call_label: call_label.to_string(),
@@ -29,6 +29,16 @@ fn rec(
         },
         tool_calls,
     )
+}
+
+#[test]
+fn test_deserializes_legacy_chrono_rfc3339_timestamp() {
+    // chrono 0.4 wrote `DateTime<Utc>` as an RFC 3339 string with `Z`.
+    let (r, _) = rec("gpt-4o", "main", Usage::default(), CallStatus::Ok, 1, 0);
+    let mut v = serde_json::to_value(&r).unwrap();
+    v["timestamp"] = serde_json::json!("2024-01-01T00:00:00.123456789Z");
+    let got: LlmCallRecord = serde_json::from_value(v).unwrap();
+    assert_eq!(got.timestamp.to_string(), "2024-01-01T00:00:00.123456789Z");
 }
 
 #[test]
@@ -193,7 +203,7 @@ fn usage(prompt: u32, cached: u32, cache_write: u32, completion: u32, reasoning:
 /// Record one call (Ok) and return the display line plus the resulting totals.
 fn line_after(usage: Usage, model: &str) -> String {
     let rec = LlmCallRecord {
-        timestamp: chrono::Utc::now(),
+        timestamp: jiff::Timestamp::now(),
         model: model.to_string(),
         provider: LlmProvider::OpenAi,
         call_label: "main".to_string(),
@@ -329,7 +339,7 @@ fn test_last_prompt_tokens_ignores_zero_usage_records() {
 fn test_token_line_numbers_compat_with_legacy() {
     // No cache-write / audio: exact equality between every pair.
     let rec = LlmCallRecord {
-        timestamp: chrono::Utc::now(),
+        timestamp: jiff::Timestamp::now(),
         model: "gpt-4o".to_string(),
         provider: LlmProvider::OpenAi,
         call_label: "main".to_string(),
@@ -362,7 +372,7 @@ fn test_token_line_numbers_compat_with_legacy() {
     // With cache-write present, the new model becomes a strict superset:
     // legacy In (prompt - cached) == new In normal + CacheW.
     let rec2 = LlmCallRecord {
-        timestamp: chrono::Utc::now(),
+        timestamp: jiff::Timestamp::now(),
         model: "gpt-4o".to_string(),
         provider: LlmProvider::OpenAi,
         call_label: "main".to_string(),

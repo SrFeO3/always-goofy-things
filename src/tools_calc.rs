@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
+use jiff::{Timestamp, tz::Offset};
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use serde::Serialize;
 use serde_json::{Map, Number, Value, json};
@@ -576,12 +576,12 @@ fn call_function(name: &str, args: &[Val]) -> Result<FnResult, CalcError> {
         }
         "utc_to_epoch" => {
             arity(name, args, 1, 1)?;
-            let s = expect_str(name, "iso", &args[0])?;
-            let (secs, nanos) = parse_datetime_utc(s)?;
+            let ts = parse_datetime_utc(expect_str(name, "iso", &args[0])?)?;
+            let nanos = ts.subsec_nanosecond();
             let value = if nanos == 0 {
-                Val::Int(secs)
+                Val::Int(ts.as_second())
             } else {
-                Val::Float(secs as f64 + nanos as f64 / 1e9)
+                Val::Float(ts.as_second() as f64 + nanos as f64 / 1e9)
             };
             Ok(FnResult {
                 value,
@@ -592,9 +592,7 @@ fn call_function(name: &str, args: &[Val]) -> Result<FnResult, CalcError> {
             arity(name, args, 2, 2)?;
             let from = parse_datetime_utc(expect_str(name, "from", &args[0])?)?;
             let to = parse_datetime_utc(expect_str(name, "to", &args[1])?)?;
-            let from_ns = (from.0 as i128) * 1_000_000_000 + from.1 as i128;
-            let to_ns = (to.0 as i128) * 1_000_000_000 + to.1 as i128;
-            let diff_ns = to_ns - from_ns;
+            let diff_ns = to.as_nanosecond() - from.as_nanosecond();
             let value = if diff_ns % 1_000_000_000 == 0 {
                 Val::Int((diff_ns / 1_000_000_000) as i64)
             } else {
@@ -609,19 +607,26 @@ fn call_function(name: &str, args: &[Val]) -> Result<FnResult, CalcError> {
             arity(name, args, 2, 2)?;
             let dt_str = expect_str(name, "datetime", &args[0])?;
             let zone = expect_str(name, "zone", &args[1])?;
-            let (secs, nanos) = parse_datetime_utc(dt_str)?;
+            let ts = parse_datetime_utc(dt_str)?;
             let offset = parse_zone(zone)?;
-            let dt = DateTime::<Utc>::from_timestamp(secs, nanos)
-                .ok_or_else(|| CalcError::out_of_range("datetime out of supported range"))?;
-            let local = dt.with_timezone(&offset);
-            let (text, unit) = if offset.local_minus_utc() == 0 {
+            let local = offset.to_datetime(ts);
+            let (text, unit) = if offset.seconds() == 0 {
                 (
-                    local.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                    local.strftime("%Y-%m-%d %H:%M:%S UTC").to_string(),
                     "UTC".to_string(),
                 )
             } else {
+                let secs = offset.seconds();
+                let sign = if secs < 0 { '-' } else { '+' };
+                let mins = secs.abs() / 60;
                 (
-                    local.format("%Y-%m-%d %H:%M:%S%:z").to_string(),
+                    format!(
+                        "{}{}{:02}:{:02}",
+                        local.strftime("%Y-%m-%d %H:%M:%S"),
+                        sign,
+                        mins / 60,
+                        mins % 60
+                    ),
                     zone.to_string(),
                 )
             };
@@ -889,17 +894,17 @@ fn param_names(name: &str) -> Option<&'static [&'static str]> {
 }
 
 fn epoch_to_utc(secs: i64, nanos: u32) -> Result<Val, CalcError> {
-    let dt = DateTime::<Utc>::from_timestamp(secs, nanos)
-        .ok_or_else(|| CalcError::out_of_range("epoch out of supported range"))?;
+    let dt = Timestamp::new(secs, nanos as i32)
+        .map_err(|_| CalcError::out_of_range("epoch out of supported range"))?;
     // Spec: timestamps are always rendered as `YYYY-MM-DD HH:MM:SS UTC`.
-    Ok(Val::Str(dt.format("%Y-%m-%d %H:%M:%S UTC").to_string()))
+    Ok(Val::Str(dt.strftime("%Y-%m-%d %H:%M:%S UTC").to_string()))
 }
 
-/// Parse a calendar/clock string to (whole seconds, sub-second nanos) in UTC.
+/// Parse a calendar/clock string to a UTC timestamp.
 /// Accepted forms: RFC 3339 with offset or `Z`, naive `YYYY-MM-DD[ |T]HH:MM:SS`
 /// (assumed UTC, optional fractional seconds), a trailing "UTC" suffix, and
 /// date-only `YYYY-MM-DD` (midnight UTC).
-fn parse_datetime_utc(s: &str) -> Result<(i64, u32), CalcError> {
+fn parse_datetime_utc(s: &str) -> Result<Timestamp, CalcError> {
     let bad = || {
         CalcError::invalid_arg(format!(
             "invalid datetime '{}': expected ISO 8601 / RFC 3339 such as '2016-08-24 16:49:24 UTC'",
@@ -909,7 +914,7 @@ fn parse_datetime_utc(s: &str) -> Result<(i64, u32), CalcError> {
     let raw = s.trim();
     let src = raw.strip_suffix("UTC").map(str::trim).unwrap_or(raw);
     let parts: Vec<&str> = src.split_whitespace().collect();
-    let candidate = match parts.len() {
+    let mut candidate = match parts.len() {
         1 => src.to_string(),
         2 => format!("{}T{}", parts[0], parts[1]),
         3 => format!("{}T{}{}", parts[0], parts[1], parts[2]),
@@ -918,37 +923,28 @@ fn parse_datetime_utc(s: &str) -> Result<(i64, u32), CalcError> {
     let has_offset = candidate.ends_with(['Z', 'z'])
         || candidate.rfind('+').is_some_and(|p| p > 10)
         || candidate.rfind('-').is_some_and(|p| p > 10);
-    let with_zone = if has_offset {
-        candidate.clone()
-    } else {
-        format!("{}Z", candidate)
-    };
-    let parsed: DateTime<Utc> = chrono::DateTime::parse_from_rfc3339(&with_zone)
-        .ok()
-        .map(|d| d.with_timezone(&Utc))
-        .or_else(|| {
-            // RFC 3339 requires a time part; accept date-only as midnight UTC.
-            if !has_offset && !candidate.contains('T') && parts.len() <= 2 {
-                NaiveDate::parse_from_str(&candidate, "%Y-%m-%d")
-                    .ok()
-                    .and_then(|d| d.and_hms_opt(0, 0, 0))
-                    .map(|t| t.and_utc())
-            } else {
-                None
-            }
-        })
-        .ok_or_else(bad)?;
-    Ok((parsed.timestamp(), parsed.timestamp_subsec_nanos()))
+    if !has_offset {
+        // RFC 3339 requires a time part; date-only means midnight UTC.
+        if !candidate.contains('T') {
+            candidate.push_str("T00:00:00");
+        }
+        candidate.push('Z');
+    } else if candidate.ends_with('z') {
+        // Accept a lowercase `z` designator as `Z`.
+        candidate.pop();
+        candidate.push('Z');
+    }
+    candidate.parse::<Timestamp>().map_err(|_| bad())
 }
 
 /// Fixed-offset zones only: UTC / Z and `+HH[:MM]`-style offsets. Named zones
 /// (e.g. Asia/Tokyo) are intentionally out of scope (no tz database in the
 /// sandbox keeps the binary lean and the conversion independent of IANA
 /// releases).
-fn parse_zone(z: &str) -> Result<FixedOffset, CalcError> {
+fn parse_zone(z: &str) -> Result<Offset, CalcError> {
     let z = z.trim();
     if z.eq_ignore_ascii_case("utc") || z == "Z" || z == "z" {
-        return FixedOffset::east_opt(0).ok_or_else(|| CalcError::out_of_range("invalid offset"));
+        return Ok(Offset::UTC);
     }
     let (sign, rest) = if let Some(r) = z.strip_prefix('+') {
         (1, r)
@@ -987,8 +983,8 @@ fn parse_zone(z: &str) -> Result<FixedOffset, CalcError> {
             z
         )));
     }
-    FixedOffset::east_opt(sign * (h * 3600 + m * 60))
-        .ok_or_else(|| CalcError::out_of_range("invalid offset"))
+    Offset::from_seconds(sign * (h * 3600 + m * 60))
+        .map_err(|_| CalcError::out_of_range("invalid offset"))
 }
 
 /// Base64 with practical leniency: ASCII whitespace is ignored and padded /
@@ -1376,7 +1372,7 @@ impl CalcRecord {
             result: Some(val_to_json(result)),
             error: None,
             source: "calc".to_string(),
-            recorded_at: chrono::Utc::now().to_rfc3339(),
+            recorded_at: jiff::Timestamp::now().to_string(),
         }
     }
 
@@ -1388,7 +1384,7 @@ impl CalcRecord {
             result: None,
             error: Some(json!({ "code": code, "message": message })),
             source: "calc".to_string(),
-            recorded_at: chrono::Utc::now().to_rfc3339(),
+            recorded_at: jiff::Timestamp::now().to_string(),
         }
     }
 }

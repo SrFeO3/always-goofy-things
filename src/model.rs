@@ -25,7 +25,7 @@ pub(crate) struct Message {
     #[serde(skip)]
     pub tool_name: Option<String>,
     #[serde(skip)]
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: jiff::Timestamp,
     #[serde(skip)]
     pub model: Option<String>,
     #[serde(skip)]
@@ -53,7 +53,7 @@ impl Default for Message {
             tool_calls: None,
             tool_call_id: None,
             tool_name: None,
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             model: None,
             tool_call_decision: None,
             attached_files: Vec::new(),

@@ -3,11 +3,6 @@
 [graph]
 all-features = true
 
-[advisories]
-# RUSTSEC-2026-0543: chrono is unmaintained (INFO, not a CVE).
-# Cannot be cleared until pdf_oxide drops or replaces chrono.
-ignore = ["RUSTSEC-2026-0543"]
-
 [licenses]
 allow = [
     "Apache-2.0",

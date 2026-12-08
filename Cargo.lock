@@ -193,11 +193,11 @@ version = "0.9.11"
 dependencies = [
  "anyhow",
  "base64",
- "chrono",
  "clap",
  "directories",
  "eframe",
  "futures-util",
+ "jiff",
  "monty",
  "monty-fs",
  "monty-types",
@@ -966,7 +966,6 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
- "serde",
  "wasm-bindgen",
  "windows-link 0.2.1",
 ]

@@ -236,7 +236,7 @@ fn test_stats_round_trip() {
     let label = "stats_test";
 
     let rec = LlmCallRecord {
-        timestamp: chrono::Utc::now(),
+        timestamp: jiff::Timestamp::now(),
         model: "gpt-4o".to_string(),
         provider: LlmProvider::OpenAi,
         call_label: "main".to_string(),
@@ -267,7 +267,7 @@ fn test_stats_round_trip() {
     assert_eq!(l.response_bytes, 9800);
     assert_eq!(l.retry_count, 1);
     assert_eq!(l.status, CallStatus::Ok);
-    assert_eq!(l.timestamp.timestamp(), rec.timestamp.timestamp());
+    assert_eq!(l.timestamp, rec.timestamp);
 }
 
 #[test]
@@ -287,7 +287,7 @@ fn test_stats_do_not_mix_into_conversation() {
     save_call_record(
         label,
         &LlmCallRecord {
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             model: "gpt-4o".to_string(),
             provider: LlmProvider::OpenAi,
             call_label: "main".to_string(),
