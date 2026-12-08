@@ -565,6 +565,7 @@ pub(crate) async fn run_reasoning_loop<'a>(
                     config.db_unsafe_reflex,
                     config.kb_auto_confirm,
                     config.mini_python_auto_confirm,
+                    config.git_auto_confirm,
                     |name| crate::session::tool_enabled(config, tool_policy, name),
                 )
                 .await;

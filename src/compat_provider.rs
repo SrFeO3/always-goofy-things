@@ -851,6 +851,60 @@ fn render_tool_text(result: &Value, tool_name: &str) -> Option<String> {
             }
             Some(text.trim_end().to_string())
         }
+        "repo_status" => {
+            let branch = result
+                .get("branch")
+                .and_then(|v| v.as_str())
+                .unwrap_or("(detached)");
+            let mut text = format!("branch: {}\n", branch);
+            for key in ["staged", "unstaged", "conflicted", "untracked"] {
+                if let Some(items) = result.get(key).and_then(|v| v.as_array()) {
+                    for item in items {
+                        let path = item.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+                        let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+                        text.push_str(&format!("{}\t{}\t{}\n", key, status, path));
+                    }
+                }
+            }
+            Some(text.trim_end().to_string())
+        }
+        "repo_diff" | "repo_show" => {
+            if let Some(patch) = result.get("patch").and_then(|v| v.as_str())
+                && !patch.is_empty()
+            {
+                return Some(patch.to_string());
+            }
+            let files = result
+                .get("files")
+                .and_then(|v| v.as_array())
+                .map_or(0, |files| files.len());
+            Some(format!("{} file(s)", files))
+        }
+        "repo_log" => {
+            let commits = result.get("commits").and_then(|v| v.as_array())?;
+            let mut text = String::new();
+            for commit in commits {
+                let short = commit.get("short").and_then(|v| v.as_str()).unwrap_or("?");
+                let subject = commit.get("subject").and_then(|v| v.as_str()).unwrap_or("");
+                text.push_str(&format!("{} {}\n", short, subject));
+            }
+            Some(text.trim_end().to_string())
+        }
+        "repo_list_branches" => {
+            let branches = result.get("branches").and_then(|v| v.as_array())?;
+            let mut text = String::new();
+            for branch in branches {
+                let name = branch.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                let current = branch
+                    .get("current")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                text.push_str(if current { "* " } else { "  " });
+                text.push_str(name);
+                text.push('\n');
+            }
+            Some(text.trim_end().to_string())
+        }
         _ => None,
     }
 }

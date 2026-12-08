@@ -70,6 +70,42 @@ impl MiniPythonAutoConfirm {
     }
 }
 
+/// Auto-approval level for the read-only `repo_*` tools. `rw` is accepted by
+/// the parser but rejected at startup until write tools exist.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, clap::ValueEnum)]
+pub(crate) enum GitAutoConfirm {
+    /// Always ask `y/N` (interactive).
+    Ask,
+    /// Auto-approve the read-only git tools (default).
+    #[default]
+    Ro,
+    /// Auto-approve reads and writes (rejected at startup until writes exist).
+    Rw,
+}
+
+impl std::fmt::Display for GitAutoConfirm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            GitAutoConfirm::Ask => "ask",
+            GitAutoConfirm::Ro => "ro",
+            GitAutoConfirm::Rw => "rw",
+        })
+    }
+}
+
+impl GitAutoConfirm {
+    /// Whether a read-only git tool is auto-approved.
+    pub(crate) fn auto_approve_read(self) -> bool {
+        matches!(self, GitAutoConfirm::Ro | GitAutoConfirm::Rw)
+    }
+
+    /// Whether a write git tool is auto-approved (not used until writes exist).
+    #[allow(dead_code)]
+    pub(crate) fn auto_approve_write(self) -> bool {
+        matches!(self, GitAutoConfirm::Rw)
+    }
+}
+
 /// The official name and description of this application
 pub const APP_NAME: &str = "Always-Goofy-Things";
 pub const APP_BIN_NAME: &str = "always-goofy-things";
@@ -310,6 +346,16 @@ pub struct Config {
     #[arg(long, env = "MINI_PYTHON_AUTO_CONFIRM", value_enum, default_value_t = MiniPythonAutoConfirm::Ask)]
     pub mini_python_auto_confirm: MiniPythonAutoConfirm,
 
+    /// Auto-approve the read-only git tools: `ro` (default) or `ask`.
+    /// `rw` is reserved for write tools and is rejected at startup.
+    #[arg(long, env = "GIT_AUTO_CONFIRM", value_enum, default_value_t = GitAutoConfirm::Ro)]
+    pub git_auto_confirm: GitAutoConfirm,
+
+    /// Runtime flag set at startup: the workspace root is inside a supported
+    /// git worktree. Not a CLI option.
+    #[arg(skip)]
+    pub git_available: bool,
+
     /// Maximum response size in bytes of a kb_search result before
     /// truncation (default: 65536 = 64KB).
     #[arg(long, env = "KB_MAX_BYTES", default_value_t = 65536)]
@@ -325,7 +371,9 @@ impl Config {
     /// Whether a tool (by its canonical name) is enabled.
     /// `--only-tools` unset means all tools are enabled (previous behavior).
     pub fn is_tool_enabled(&self, name: &str) -> bool {
-        self.only_tools.is_empty() || self.only_tools.iter().any(|t| t.as_str() == name)
+        let selected =
+            self.only_tools.is_empty() || self.only_tools.iter().any(|t| t.as_str() == name);
+        selected && (self.git_available || !crate::tools_git::is_git_tool(name))
     }
 
     /// Whether an extra provider behavior ("dialect") is enabled.
@@ -475,6 +523,36 @@ fn base_system_sections(
         );
     }
 
+    let mut git_names: Vec<&str> = Vec::new();
+    let mut git_lines: Vec<&str> = Vec::new();
+    if is_enabled("repo_status") {
+        git_names.push("repo_status");
+        git_lines.push("- repo_status: Branch/upstream/ahead-behind and staged/unstaged/conflicted/untracked paths. Call this first to see what changed.");
+    }
+    if is_enabled("repo_diff") {
+        git_names.push("repo_diff");
+        git_lines.push("- repo_diff: Unstaged diff by default; staged=true for index vs HEAD; rev=A for A vs worktree; rev=A..B for A to B. mode=patch|stat|name.");
+    }
+    if is_enabled("repo_log") {
+        git_names.push("repo_log");
+        git_lines.push("- repo_log: Newest-first commits. rev=A or A..B; path limits to a path; grep searches full messages; all searches all local branches.");
+    }
+    if is_enabled("repo_show") {
+        git_names.push("repo_show");
+        git_lines.push("- repo_show: One commit's metadata and diff; path limits the diff. Merge commits show metadata only.");
+    }
+    if is_enabled("repo_list_branches") {
+        git_names.push("repo_list_branches");
+        git_lines.push("- repo_list_branches: Local branches and the current branch.");
+    }
+    if !git_names.is_empty() {
+        tool_sections.push(format!(
+            "## 2-6. Version Control ({})\n- Use these read-only tools instead of shell git. Paths are workspace-relative.\n{}",
+            git_names.join(", "),
+            git_lines.join("\n")
+        ));
+    }
+
     if !tool_sections.is_empty() {
         sections.push(format!(
             "## 2. Tools (your interface to the workspace and the outside world)\n{}",
@@ -540,6 +618,11 @@ pub(crate) const TODO_PLANNER_TOOLS: &[&str] = &[
     "grep_search",
     "fetch_web",
     "calc",
+    "repo_status",
+    "repo_diff",
+    "repo_log",
+    "repo_show",
+    "repo_list_branches",
 ];
 
 /// Tools for todo executors: workspace reads/writes, shell, calc, python.
@@ -556,6 +639,11 @@ pub(crate) const TODO_EXEC_TOOLS: &[&str] = &[
     "execute_bash",
     "calc",
     "mini_python_interpreter",
+    "repo_status",
+    "repo_diff",
+    "repo_log",
+    "repo_show",
+    "repo_list_branches",
 ];
 
 /// Build a system message for todo task sessions (new `todo.json` jobs).
@@ -603,10 +691,21 @@ pub fn system_message_todo_planner(config: &Config) -> crate::model::Message {
 
 /// Print the startup banner and configuration summary.
 /// Returns the canonical working directory.
-pub fn print_startup_info(config: &Config, provider: &LlmProvider) -> Result<std::path::PathBuf> {
+pub fn print_startup_info(
+    config: &mut Config,
+    provider: &LlmProvider,
+) -> Result<std::path::PathBuf> {
     let current_dir = std::fs::canonicalize(&config.working_dir)
         .map_err(|e| anyhow!("Invalid working directory '{}': {}", config.working_dir, e))?;
     env::set_current_dir(&current_dir)?;
+
+    if matches!(config.git_auto_confirm, GitAutoConfirm::Rw) {
+        anyhow::bail!(
+            "[GIT_CONFIG_ERROR] --git-auto-confirm rw is reserved for write tools (not implemented yet); use ask or ro."
+        );
+    }
+    let git_info = crate::tools_git::probe(&current_dir);
+    config.git_available = git_info.is_some();
 
     // Register the workspace root and tool execution limits for path
     // validation and child-process hardening.
@@ -654,6 +753,16 @@ pub fn print_startup_info(config: &Config, provider: &LlmProvider) -> Result<std
         "  mini-python-auto-confirm: {}",
         config.mini_python_auto_confirm
     );
+    println!("  git-auto-confirm   : {}", config.git_auto_confirm);
+    match &git_info {
+        Some(info) => {
+            println!("  git-worktree       : {}", info.worktree.display());
+            if !info.prefix.as_os_str().is_empty() {
+                println!("  git-prefix         : {}", info.prefix.display());
+            }
+        }
+        None => println!("  git-worktree       : (none)"),
+    }
     println!("  session-label      : {}", config.session_label);
 
     // --- Tool enablement ---
@@ -677,6 +786,16 @@ pub fn print_startup_info(config: &Config, provider: &LlmProvider) -> Result<std
         {
             println!(
                 "{C_YELLOW}[Warning] data_search/data_schema require --db-type; they stay disabled without it.{RESET}"
+            );
+        }
+        if config
+            .only_tools
+            .iter()
+            .any(|t| crate::tools_git::is_git_tool(t.as_str()))
+            && !config.git_available
+        {
+            println!(
+                "{C_YELLOW}[Warning] repo_* tools require a git worktree; they stay disabled here.{RESET}"
             );
         }
         #[cfg(not(feature = "kb"))]

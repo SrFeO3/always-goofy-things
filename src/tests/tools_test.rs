@@ -1,7 +1,7 @@
 use super::*;
 use std::fs;
 
-use crate::startup::{KbAutoConfirm, MiniPythonAutoConfirm};
+use crate::startup::{GitAutoConfirm, KbAutoConfirm, MiniPythonAutoConfirm};
 
 fn execute_str_replace(args: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
     super::execute_str_replace(args)
@@ -1205,16 +1205,12 @@ async fn test_execute_bash_security() {
 #[test]
 fn test_is_denied_command() {
     for denied in [
-        "git diff --ext-diff",
-        "git diff --textconv",
-        "git diff --ext --no-index a b",
-        "git diff --ext-dif --no-index a b",
-        "git diff --textc --no-index a b",
-        "git diff --textcon --no-index a b",
         "rg --pre rm foo",
         "rg --pre=rm foo",
         "sort --compress-program=bash",
         "sort --compress-prog=bash",
+        "sort --co=bash",
+        "cargo clippy --fix",
     ] {
         assert!(super::is_denied_command(denied), "should deny: {denied}");
     }
@@ -1222,12 +1218,9 @@ fn test_is_denied_command() {
     // Legitimate flags that merely share a prefix must not be rejected.
     for allowed in [
         "grep --text src/tools.rs",
-        "git diff --text --no-index a b",
-        "git diff --no-index a b",
         "rg --pretty",
         "sort -n",
-        "git diff --no-ext-diff",
-        "git diff --no-textconv",
+        "cargo clippy --fixable",
     ] {
         assert!(
             !super::is_denied_command(allowed),
@@ -1348,12 +1341,11 @@ async fn test_execute_bash_rejects_shell_syntax() {
         "PATH=. ls",
         "find . -delete",
         "rg --pre rm foo",
-        "git diff --ext-diff",
-        "git diff --textconv",
-        "git diff --ext --no-index a b",
-        "git diff --textc --no-index a b",
+        "rg --pre-glob=*.rs rm foo",
+        "echo x | sort --co=bash",
         "echo x | sort --compress-program=bash",
         "echo x | sort --compress-prog=bash",
+        "cargo clippy --fix",
         "lsof -i",
     ] {
         let res = execute_bash(&json!({ "command": command })).await;
@@ -1798,6 +1790,7 @@ async fn test_confirm_execute_tool_rejects_disabled_without_prompt() {
         false,
         KbAutoConfirm::Ask,         // KB gate off (non-KB tool)
         MiniPythonAutoConfirm::Ask, // mini gate off (non-mini tool)
+        crate::startup::GitAutoConfirm::Ro,
         |_| false,
     )
     .await;
@@ -1812,6 +1805,23 @@ async fn test_confirm_execute_tool_rejects_disabled_without_prompt() {
 }
 
 #[tokio::test]
+async fn test_confirm_execute_tool_git_ro_auto_approves_reads() {
+    let decision = confirm_execute_tool(
+        "repo_status",
+        &json!({}),
+        false,
+        false,
+        KbAutoConfirm::Ask,
+        MiniPythonAutoConfirm::Ask,
+        GitAutoConfirm::Ro,
+        |_| true,
+    )
+    .await;
+    assert!(decision.proceed);
+    assert_eq!(decision.kind, ToolRunDecisionKind::AutoConfirm);
+}
+
+#[tokio::test]
 async fn test_confirm_execute_tool_calc_follows_reflex_gate() {
     // Under --unsafe-reflex calc auto-confirms (side-effect-free policy).
     let decision = confirm_execute_tool(
@@ -1821,6 +1831,7 @@ async fn test_confirm_execute_tool_calc_follows_reflex_gate() {
         false,
         KbAutoConfirm::Ask, // KB gate off
         MiniPythonAutoConfirm::Ask,
+        crate::startup::GitAutoConfirm::Ro,
         |_| true,
     )
     .await;
@@ -1839,6 +1850,7 @@ async fn test_confirm_execute_tool_list_directory_tolerates_trailing_slash() {
         false,
         KbAutoConfirm::Ask, // KB gate off (list_directory is not a KB tool)
         MiniPythonAutoConfirm::Ask, // mini gate off
+        crate::startup::GitAutoConfirm::Ro,
         |_| true,
     )
     .await;
@@ -1862,6 +1874,7 @@ async fn kb_approval_gate_is_independent_of_global_reflex() {
         false,
         KbAutoConfirm::Ro,
         MiniPythonAutoConfirm::Ask,
+        crate::startup::GitAutoConfirm::Ro,
         |_| true,
     )
     .await;
@@ -1876,6 +1889,7 @@ async fn kb_approval_gate_is_independent_of_global_reflex() {
         false,
         KbAutoConfirm::Rw,
         MiniPythonAutoConfirm::Ask,
+        crate::startup::GitAutoConfirm::Ro,
         |_| true,
     )
     .await;

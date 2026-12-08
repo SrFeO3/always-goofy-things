@@ -795,6 +795,77 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
                 println!("\x1b[90mResult:\x1b[0m {}", result);
             }
         },
+        "repo_status" => {
+            let branch = obj
+                .get("branch")
+                .and_then(|v| v.as_str())
+                .unwrap_or("(detached)");
+            let counts = ["staged", "unstaged", "conflicted", "untracked"]
+                .iter()
+                .map(|key| {
+                    let count = obj
+                        .get(*key)
+                        .and_then(|v| v.as_array())
+                        .map_or(0, |items| items.len());
+                    format!("{key} {count}")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("[{}] {}", branch, counts);
+            if let Some(upstream) = obj.get("upstream").and_then(|v| v.as_str()) {
+                let ahead = obj.get("ahead").and_then(|v| v.as_u64()).unwrap_or(0);
+                let behind = obj.get("behind").and_then(|v| v.as_u64()).unwrap_or(0);
+                println!(
+                    "{}upstream:{} {} (+{} -{})",
+                    C_GRAY, RESET, upstream, ahead, behind
+                );
+            }
+        }
+        "repo_diff" | "repo_show" => {
+            if let Some(patch) = obj.get("patch").and_then(|v| v.as_str())
+                && !patch.is_empty()
+            {
+                for line in patch.lines().take(60) {
+                    println!("{}", line);
+                }
+            }
+            let files = obj
+                .get("files")
+                .and_then(|v| v.as_array())
+                .map_or(0, |files| files.len());
+            let truncated = obj
+                .get("truncated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            println!(
+                "[{} file{}{}]",
+                files,
+                if files == 1 { "" } else { "s" },
+                if truncated { ", truncated" } else { "" }
+            );
+        }
+        "repo_log" => {
+            let count = obj
+                .get("commits")
+                .and_then(|v| v.as_array())
+                .map_or(0, |commits| commits.len());
+            println!("[{} commit{}]", count, if count == 1 { "" } else { "s" });
+        }
+        "repo_list_branches" => {
+            let branches = obj
+                .get("branches")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for branch in branches {
+                let name = branch.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                let current = branch
+                    .get("current")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                println!("{}{}", if current { "* " } else { "  " }, name);
+            }
+        }
         _ => {
             println!("\x1b[90mResult:\x1b[0m {}", result);
         }
@@ -1073,6 +1144,42 @@ pub fn pretty_print_command(name: &str, args: &Value) {
             };
             show_code_preview("Python", code);
         }
+        "repo_status" => println!("-- Git status"),
+        "repo_diff" => {
+            let mut line = "-- Git diff".to_string();
+            if let Some(rev) = args.get("rev").and_then(|v| v.as_str()) {
+                line.push_str(&format!(" {rev}"));
+            }
+            if args
+                .get("staged")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                line.push_str(" --staged");
+            }
+            if let Some(mode) = args.get("mode").and_then(|v| v.as_str()) {
+                line.push_str(&format!(" ({mode})"));
+            }
+            println!("{}", line);
+        }
+        "repo_log" => {
+            let mut line = "-- Git log".to_string();
+            if let Some(rev) = args.get("rev").and_then(|v| v.as_str()) {
+                line.push_str(&format!(" {rev}"));
+            }
+            if args.get("all").and_then(|v| v.as_bool()).unwrap_or(false) {
+                line.push_str(" --all");
+            }
+            if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+                line.push_str(&format!(" -- {path}"));
+            }
+            println!("{}", line);
+        }
+        "repo_show" => {
+            let rev = args.get("rev").and_then(|v| v.as_str()).unwrap_or("?");
+            println!("-- Git show: {}{}{}", C_YELLOW, rev, RESET);
+        }
+        "repo_list_branches" => println!("-- Git branches"),
         _ => {}
     }
 }

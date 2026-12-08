@@ -35,8 +35,49 @@ fn cfg(only_tools: Vec<ToolName>) -> Config {
         kb_auto_confirm: KbAutoConfirm::Ask,
         kb_max_bytes: 65536,
         mini_python_auto_confirm: MiniPythonAutoConfirm::Ask,
+        git_auto_confirm: crate::startup::GitAutoConfirm::Ro,
+        git_available: false,
         only_tools,
         command: None,
+    }
+}
+
+#[test]
+fn git_tools_require_available_repo() {
+    let mut config = cfg(vec![]);
+    assert!(!config.is_tool_enabled("repo_status"));
+    let msg = system_message(&config);
+    assert!(!msg.content.contains("## 2-6."));
+
+    config.git_available = true;
+    assert!(config.is_tool_enabled("repo_status"));
+    let msg = system_message(&config);
+    assert!(msg.content.contains("## 2-6. Version Control"));
+
+    let defs = crate::tools::get_tool_definitions(None, None, MiniPythonAutoConfirm::Ask, |name| {
+        config.is_tool_enabled(name)
+    });
+    let names: Vec<&str> = defs
+        .iter()
+        .filter_map(|def| def.get("function")?.get("name")?.as_str())
+        .collect();
+    for name in crate::tools_git::GIT_TOOL_NAMES {
+        assert!(names.contains(name), "{name} must be advertised");
+    }
+}
+
+#[test]
+fn git_tools_are_hidden_without_a_repo() {
+    let config = cfg(vec![]);
+    let defs = crate::tools::get_tool_definitions(None, None, MiniPythonAutoConfirm::Ask, |name| {
+        config.is_tool_enabled(name)
+    });
+    let names: Vec<&str> = defs
+        .iter()
+        .filter_map(|def| def.get("function")?.get("name")?.as_str())
+        .collect();
+    for name in crate::tools_git::GIT_TOOL_NAMES {
+        assert!(!names.contains(name), "{name} must stay hidden");
     }
 }
 

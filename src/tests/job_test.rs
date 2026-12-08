@@ -200,6 +200,8 @@ fn test_config() -> Config {
         kb_auto_confirm: KbAutoConfirm::Ask,
         kb_max_bytes: 1024,
         mini_python_auto_confirm: MiniPythonAutoConfirm::Ask,
+        git_auto_confirm: crate::startup::GitAutoConfirm::Ro,
+        git_available: false,
         command: None,
     }
 }

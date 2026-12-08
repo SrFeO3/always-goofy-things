@@ -134,11 +134,6 @@ pub const ALLOW_COMMAND_LIST: &[&str] = &[
     "^sha256sum",
     "^wc",
     "^nl",
-    "^git status",
-    "^git diff",
-    "^git log",
-    "^git show",
-    "^git branch$",
 ];
 
 const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10MB
@@ -154,14 +149,9 @@ const DENY_SHELL_METACHAR_LIST: &[char] = &[
     ';', '&', '<', '>', '$', '`', '(', ')', '{', '}', '~', '\'', '"', '\\', '\n', '\r',
 ];
 
-/// Flags that make an allowed program run another command, with the minimum
-/// prefix length to reject. `git diff --no-index` and getopt_long accept
-/// abbreviations; the bound keeps valid exact flags such as `--text`.
-/// Best-effort, not a sandbox: plain `git diff`/`git status` still run
-/// workspace helpers by default, so git should move to a dedicated tool.
+/// Programs that accept abbreviated long flags (`rg --pre`, `sort --compress-program`,
+/// `cargo clippy --fix`) need a minimum prefix length to reject.
 const DENY_COMMAND_ARG_PREFIX_LIST: &[(&str, usize)] = &[
-    ("--ext-diff", 5),
-    ("--textconv", 7),
     ("--pre", 4),
     ("--pre-glob", 4),
     ("--compress-program", 4),
@@ -298,6 +288,11 @@ pub enum ToolName {
     KbInsert,
     KbUpdate,
     MiniPythonInterpreter,
+    RepoStatus,
+    RepoDiff,
+    RepoLog,
+    RepoShow,
+    RepoListBranches,
 }
 
 impl ToolName {
@@ -320,6 +315,11 @@ impl ToolName {
             ToolName::KbInsert => "kb_insert",
             ToolName::KbUpdate => "kb_update",
             ToolName::MiniPythonInterpreter => "mini_python_interpreter",
+            ToolName::RepoStatus => "repo_status",
+            ToolName::RepoDiff => "repo_diff",
+            ToolName::RepoLog => "repo_log",
+            ToolName::RepoShow => "repo_show",
+            ToolName::RepoListBranches => "repo_list_branches",
         }
     }
 }
@@ -461,7 +461,7 @@ pub fn get_tool_definitions(
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "command": { "type": "string", "description": "The shell command to execute. Only whitelisted commands are allowed; other shell operators are rejected and `|` may only feed safe filters (e.g. tail, wc, sort). Examples: 'ls -la', 'git status', 'cargo build'." }
+                        "command": { "type": "string", "description": "The shell command to execute. Only whitelisted commands are allowed; other shell operators are rejected and `|` may only feed safe filters (e.g. tail, wc, sort). Examples: 'ls -la', 'cargo build'." }
                     },
                     "required": ["command"]
                 }
@@ -499,6 +499,83 @@ pub fn get_tool_definitions(
                         }
                     },
                     "required": ["expressions"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "repo_status",
+                "description": "Report git branch, upstream, ahead/behind, and changed paths (staged, unstaged, conflicted, untracked). Paths default to the workspace subtree. Read-only.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "paths": { "type": "array", "items": { "type": "string" }, "maxItems": 64, "description": "Optional workspace-relative paths to limit the status." }
+                    },
+                    "required": []
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "repo_diff",
+                "description": "Show git differences. Unstaged by default; staged=true compares index vs HEAD; rev=A compares A vs worktree; rev=A..B compares A to B. mode=patch|stat|name. Read-only.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "paths": { "type": "array", "items": { "type": "string" }, "maxItems": 64, "description": "Optional workspace-relative paths to limit the diff." },
+                        "staged": { "type": "boolean", "default": false, "description": "Compare the index to HEAD instead of the worktree to the index. Cannot be combined with rev." },
+                        "rev": { "type": "string", "description": "A single revision A (A vs worktree) or a range A..B. Cannot be combined with staged." },
+                        "mode": { "type": "string", "enum": ["patch", "stat", "name"], "default": "patch", "description": "patch = unified diff, stat = line counts, name = changed paths only." }
+                    },
+                    "required": []
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "repo_log",
+                "description": "List git commits newest first as {sha, short, author, date, subject}. rev=A or A..B; path limits to commits touching a path; grep matches the full message; all searches all local branches. Read-only.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "rev": { "type": "string", "description": "A single revision A or a range A..B. Cannot be combined with all." },
+                        "path": { "type": "string", "description": "Limit to commits that change this workspace-relative path." },
+                        "grep": { "type": "string", "description": "Case-sensitive substring match over the full commit message (1-128 bytes)." },
+                        "all": { "type": "boolean", "default": false, "description": "Search all local branches. Cannot be combined with rev." },
+                        "limit": { "type": "integer", "default": 20, "description": "Maximum commits to return (1-100)." }
+                    },
+                    "required": []
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "repo_show",
+                "description": "Show one git commit's metadata and diff. path limits the diff to that workspace-relative path. Merge commits show metadata only. Read-only.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "rev": { "type": "string", "description": "A single revision (no range)." },
+                        "path": { "type": "string", "description": "Limit the diff to this workspace-relative path." },
+                        "mode": { "type": "string", "enum": ["full", "stat"], "default": "full", "description": "full = files + patch, stat = files with line counts only." }
+                    },
+                    "required": ["rev"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "repo_list_branches",
+                "description": "List local git branches and mark the current one. Read-only.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": []
                 }
             }
         }),
@@ -575,8 +652,11 @@ where
         ));
     }
 
-    // Path security check for tools that take 'path'.
-    if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+    // Path security check for tools that take 'path'. Git tools validate
+    // their own paths (and map failures to [GIT_PATH_OUTSIDE]).
+    if !crate::tools_git::is_git_tool(name)
+        && let Some(path) = args.get("path").and_then(|v| v.as_str())
+    {
         validate_path(path)?;
     }
 
@@ -654,6 +734,14 @@ where
             "[KB_CONFIG_ERROR] This binary was built without the 'kb' feature. Rebuild with --features kb to use kb_* tools."
         )),
         "calc" => Ok(tools_calc::execute_calc(args, context.calc_ledger)),
+        "repo_status" | "repo_diff" | "repo_log" | "repo_show" | "repo_list_branches" => {
+            crate::tools_git::execute(
+                name,
+                args,
+                &workspace_root_or_cwd(),
+                context.max_result_bytes,
+            )
+        }
         "mini_python_interpreter" => {
             // Mount mode comes from the per-call approval decision, never the
             // request; a missing decision is an internal bug.
@@ -747,6 +835,7 @@ fn validate_path(path: &str) -> Result<()> {
 /// This function encapsulates the approval logic for tool execution.
 /// Returns `ToolRunDecision` - whether to proceed and how it was decided.
 /// I/O errors are handled internally and returned as `SystemError`.
+#[allow(clippy::too_many_arguments)]
 pub async fn confirm_execute_tool(
     name: &str,
     args: &serde_json::Value,
@@ -754,6 +843,7 @@ pub async fn confirm_execute_tool(
     db_unsafe_reflex: bool,
     kb_auto_confirm: crate::startup::KbAutoConfirm,
     mini_python_auto_confirm: crate::startup::MiniPythonAutoConfirm,
+    git_auto_confirm: crate::startup::GitAutoConfirm,
     is_enabled: impl Fn(&str) -> bool,
 ) -> ToolRunDecision {
     // Disabled tools are rejected before any prompt or auto-confirm:
@@ -813,11 +903,28 @@ pub async fn confirm_execute_tool(
         };
     }
 
+    // Git tools use only --git-auto-confirm. Reads are approved by ro/rw;
+    // ask falls through to the interactive y/N prompt below.
+    let is_git_tool = crate::tools_git::is_git_tool(name);
+    if is_git_tool && git_auto_confirm.auto_approve_read() {
+        return ToolRunDecision::new(
+            true,
+            ToolRunDecisionKind::AutoConfirm,
+            Some(format!(
+                "git read-only: approved by --git-auto-confirm ({})",
+                git_auto_confirm
+            )),
+        );
+    }
+
     #[cfg(feature = "kb")]
-    let effective_unsafe =
-        (unsafe_reflex || (is_data_tool && db_unsafe_reflex)) && !is_kb_tool && !is_mini_python;
+    let effective_unsafe = (unsafe_reflex || (is_data_tool && db_unsafe_reflex))
+        && !is_kb_tool
+        && !is_mini_python
+        && !is_git_tool;
     #[cfg(not(feature = "kb"))]
-    let effective_unsafe = (unsafe_reflex || (is_data_tool && db_unsafe_reflex)) && !is_mini_python;
+    let effective_unsafe =
+        (unsafe_reflex || (is_data_tool && db_unsafe_reflex)) && !is_mini_python && !is_git_tool;
 
     if effective_unsafe
         && let (proceed, reason) = auto_confirm(name, args)

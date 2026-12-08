@@ -61,6 +61,7 @@ mod tools;
 mod tools_calc;
 mod tools_data;
 mod tools_fuzzy;
+mod tools_git;
 mod tools_process;
 mod tools_pymini;
 
@@ -82,7 +83,7 @@ const THIRD_PARTY_LICENSES: &str =
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let config = startup::Config::parse();
+    let mut config = startup::Config::parse();
 
     // `license` subcommand: show the third-party notices and exit.
     if let Some(startup::Command::License) = config.command {
@@ -103,7 +104,7 @@ async fn main() -> Result<()> {
     }
 
     // Set working directory and print banner (all modes)
-    let _current_dir = startup::print_startup_info(&config, &provider)?;
+    let _current_dir = startup::print_startup_info(&mut config, &provider)?;
 
     // KB feature: resolve the directory once (--kb-dir / KB_DIR, or the
     // app-data default, after chdir) so the whole app sees one value -
@@ -205,12 +206,7 @@ async fn main() -> Result<()> {
                 .await
                 {
                     Ok(summary) => {
-                        handle_turn_output(
-                            &summary,
-                            &config,
-                            session.turn,
-                            &session.label,
-                        )?;
+                        handle_turn_output(&summary, &config, session.turn, &session.label)?;
                         println!("{}", summary);
                         continue;
                     }
@@ -368,12 +364,7 @@ async fn main() -> Result<()> {
         };
 
         if done {
-            handle_turn_output(
-                &final_answer,
-                &config,
-                session.turn,
-                &session.label,
-            )?;
+            handle_turn_output(&final_answer, &config, session.turn, &session.label)?;
             session.turn += 1;
         }
     }

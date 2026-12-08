@@ -607,6 +607,7 @@ async fn mini_python_uses_its_own_gate_only() {
         false,
         crate::startup::KbAutoConfirm::Ask,
         MiniPythonAutoConfirm::Ro,
+        crate::startup::GitAutoConfirm::Ro,
         |_| true,
     )
     .await;
@@ -622,6 +623,7 @@ async fn mini_python_uses_its_own_gate_only() {
         false,
         crate::startup::KbAutoConfirm::Ask,
         MiniPythonAutoConfirm::Rw,
+        crate::startup::GitAutoConfirm::Ro,
         |_| true,
     )
     .await;
@@ -636,6 +638,7 @@ async fn mini_python_uses_its_own_gate_only() {
         false,
         crate::startup::KbAutoConfirm::Ask,
         MiniPythonAutoConfirm::Ask,
+        crate::startup::GitAutoConfirm::Ro,
         |_| true,
     )
     .await;
