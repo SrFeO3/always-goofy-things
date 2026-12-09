@@ -421,12 +421,11 @@ fn base_system_sections(
         tool_sections.push(format!(
             "## 2-1. Command Execution (execute_bash)\n\
              - Allowed command patterns: [{}]\n\
-             - A pipeline (`|`) may only feed: [{}]\n\
+             - Pipelines (`|`) are not allowed.\n\
              - Shell syntax is rejected: ;, &, <, >, $, backticks, quotes, backslash, parentheses, braces, ~\n\
              - Globbing is disabled; pass explicit paths instead.\n\
              - Interactive commands (e.g., nano, vim, top, ssh) are strictly forbidden. Always check the whitelist.",
-            crate::tools::ALLOW_COMMAND_LIST.join(", "),
-            crate::tools::ALLOW_PIPE_COMMAND_LIST.join(", ")
+            crate::tools::ALLOW_COMMAND_LIST.join(", ")
         ));
     }
 
@@ -481,7 +480,7 @@ fn base_system_sections(
     if is_enabled("text_inspect") {
         retrieval_names.push("text_inspect");
         retrieval_lines.push(
-            "- text_inspect: Read-only head/tail lines (with line numbers), wc-style line/word/byte/char counts, or md5/sha256 of a file or inline input.",
+            "- text_inspect: Read-only head/tail/sort/uniq lines (with line numbers), wc-style line/word/byte/char counts, or md5/sha256 of a file or inline input.",
         );
     }
     if is_enabled("fetch_web") {

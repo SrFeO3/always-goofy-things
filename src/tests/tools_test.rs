@@ -1144,17 +1144,12 @@ async fn test_execute_bash_security() {
 
 #[test]
 fn test_is_denied_command() {
-    for denied in [
-        "sort --compress-program=bash",
-        "sort --compress-prog=bash",
-        "sort --co=bash",
-        "cargo clippy --fix",
-    ] {
+    for denied in ["cargo clippy --fix", "cargo clippy --fix=all"] {
         assert!(super::is_denied_command(denied), "should deny: {denied}");
     }
 
     // Legitimate flags that merely share a prefix must not be rejected.
-    for allowed in ["sort -n", "cargo clippy --fixable"] {
+    for allowed in ["cargo clippy", "cargo clippy --fixable"] {
         assert!(
             !super::is_denied_command(allowed),
             "should allow: {allowed}"
@@ -1221,8 +1216,7 @@ async fn removed_commands_are_rejected_by_execute_bash() {
 
 /// Run the program-specific option guard the same way `execute_bash` does.
 fn program_args_guard(command: &str) -> anyhow::Result<()> {
-    let stages: Vec<&str> = command.trim().split('|').map(str::trim).collect();
-    super::check_program_args(&stages)
+    super::check_program_args(command.trim())
 }
 
 #[test]
@@ -1235,10 +1229,6 @@ fn options_outside_the_program_allow_list_are_rejected() {
         "file --files-from tmp/list",
         "file --fi tmp/list",
         "file -m magic",
-        // sort: file list, output file, temp dir.
-        "sort --files0-from=tmp/list",
-        "sort -o out.txt",
-        "sort -T tmp",
         // diff: paginator and exclude-list reader.
         "diff -l a b",
         "diff --paginate a b",
@@ -1246,9 +1236,6 @@ fn options_outside_the_program_allow_list_are_rejected() {
         // Default-deny for unknown options on the remaining programs.
         "stat -z src/tools.rs",
         "which --read-alias foo",
-        "uniq -x",
-        "cut -o",
-        "tr -z",
         "touch -x src/tools.rs",
     ] {
         assert!(program_args_guard(denied).is_err(), "must reject: {denied}");
@@ -1263,14 +1250,6 @@ fn options_outside_the_program_allow_list_are_rejected() {
         "file --mime-type src/tools.rs",
         "diff -u a b",
         "diff -U3 a b",
-        "sort -n",
-        "sort -k2,2",
-        "sort -t,",
-        "sort -u -r",
-        "sort --",
-        "uniq -c",
-        "cut -d, -f1-3",
-        "tr -d x",
         "stat -c %s src/tools.rs",
         "which -a rustc",
         "touch -a src/tools.rs",
@@ -1281,11 +1260,7 @@ fn options_outside_the_program_allow_list_are_rejected() {
 
 #[tokio::test]
 async fn file_list_options_are_rejected_by_execute_bash() {
-    for cmd in [
-        "file -f tmp/list",
-        "sort --files0-from=tmp/list",
-        "diff -l a b",
-    ] {
+    for cmd in ["file -f tmp/list", "diff -l a b"] {
         let err = execute_bash(&json!({ "command": cmd })).await.unwrap_err();
         assert!(
             err.to_string().contains("BASH_NOT_WHITELISTED"),
@@ -1331,13 +1306,13 @@ fn jq_is_not_whitelisted() {
     for cmd in ["jq . src/x.json", "jq -r . src/x.json"] {
         assert!(!super::is_allowed_command(cmd), "must not allow: {cmd}");
     }
-    assert!(!super::is_allowed_pipe_command("jq ."));
 }
 
 #[test]
 fn replaced_commands_are_not_whitelisted() {
     // ls/cat/echo/head/tail/wc/nl/md5sum/sha256sum are replaced by
-    // list_directory, read_file, and text_inspect; bash no longer runs them.
+    // list_directory, read_file, text_inspect, and mini_python; bash no
+    // longer runs them.
     for cmd in [
         "ls -la",
         "cat src/tools.rs",
@@ -1350,12 +1325,6 @@ fn replaced_commands_are_not_whitelisted() {
         "sha256sum src/tools.rs",
     ] {
         assert!(!super::is_allowed_command(cmd), "must not allow: {cmd}");
-    }
-    for stage in ["cat", "wc", "nl", "head", "tail"] {
-        assert!(
-            !super::is_allowed_pipe_command(stage),
-            "must not allow pipe stage: {stage}"
-        );
     }
 }
 
@@ -1377,9 +1346,6 @@ async fn test_execute_bash_rejects_shell_syntax() {
         "rg --pre rm foo",
         "rg --pre-glob=*.rs rm foo",
         "echo x | grep x",
-        "echo x | sort --co=bash",
-        "echo x | sort --compress-program=bash",
-        "echo x | sort --compress-prog=bash",
         "cargo clippy --fix",
         "lsof -i",
     ] {
@@ -1397,12 +1363,19 @@ async fn test_execute_bash_rejects_shell_syntax() {
         .to_string();
     assert!(err.contains("BASH_INTERACTIVE"), "{err}");
 
-    // Safe pipelines still run.
-    let res = execute_bash(&json!({ "command": "file src/tools.rs | sort" }))
-        .await
-        .unwrap();
-    assert_eq!(res["exit_code"], 0);
-    assert!(!res["stdout"].as_str().unwrap().is_empty());
+    // Pipelines are rejected entirely: any later stage fails the gate.
+    for cmd in [
+        "file src/tools.rs | sort",
+        "cargo build | uniq",
+        "which cargo | cut -d: -f1",
+        "file src/tools.rs | tr a b",
+    ] {
+        let err = execute_bash(&json!({ "command": cmd })).await.unwrap_err();
+        assert!(
+            err.to_string().contains("BASH_NOT_WHITELISTED"),
+            "{cmd} must be rejected: {err}"
+        );
+    }
 
     // Globbing is disabled: `*` is passed literally, so a crafted filename
     // cannot be expanded into an option.

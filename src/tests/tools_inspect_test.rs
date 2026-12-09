@@ -251,6 +251,133 @@ fn hash_known_vectors() {
 }
 
 #[test]
+fn sort_orders_by_bytes_with_source_lines() {
+    // Byte order: "1" < "10" < "2".
+    let res = run_args(json!({ "mode": "sort", "input": "2\n10\n1\n" }), 0);
+    let texts: Vec<&str> = res["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["1", "10", "2"]);
+    assert_eq!(res["lines"][0]["line"], json!(3));
+    assert_eq!(res["lines"][1]["line"], json!(2));
+    assert_eq!(res["lines"][2]["line"], json!(1));
+    assert_eq!(number(&res, "total_lines"), 3);
+    assert_eq!(res["reverse"], false);
+    assert_eq!(res["unique"], false);
+}
+
+#[test]
+fn sort_reverse_and_unique_keep_smallest_source_line() {
+    // b@1 a@2 b@3 a@4 -> descending stable b,b,a,a -> dedupe first: b@1, a@2.
+    let res = run_args(
+        json!({ "mode": "sort", "input": "b\na\nb\na\n", "reverse": true, "unique": true }),
+        0,
+    );
+    let texts: Vec<&str> = res["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["b", "a"]);
+    assert_eq!(res["lines"][0]["line"], json!(1));
+    assert_eq!(res["lines"][1]["line"], json!(2));
+    assert_eq!(number(&res, "total_lines"), 2);
+}
+
+#[test]
+fn uniq_preserves_first_occurrence_order() {
+    let res = run_args(json!({ "mode": "uniq", "input": "b\na\nb\nc\na\n" }), 0);
+    let texts: Vec<&str> = res["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["b", "a", "c"]);
+    let lines: Vec<u64> = res["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, [1, 2, 4]);
+    assert_eq!(number(&res, "total_lines"), 3);
+}
+
+#[test]
+fn sort_paginates_and_handles_offset_eof() {
+    let input = (0..5).map(|i| i.to_string()).collect::<Vec<_>>().join("\n");
+    let res = run_args(
+        json!({ "mode": "sort", "input": input, "limit": 2, "offset": 3 }),
+        0,
+    );
+    assert_eq!(number(&res, "total_lines"), 5);
+    assert_eq!(number(&res, "returned"), 2);
+    assert_eq!(res["lines"][0]["text"], "3");
+    assert_eq!(res["lines"][1]["text"], "4");
+    assert_eq!(res["truncated"], false);
+
+    let input = (0..5).map(|i| i.to_string()).collect::<Vec<_>>().join("\n");
+    let res = run_args(json!({ "mode": "sort", "input": input, "offset": 99 }), 0);
+    assert_eq!(res["lines"], json!([]));
+    assert_eq!(number(&res, "returned"), 0);
+    assert_eq!(res["truncated"], false);
+    assert!(res.get("next_offset").is_none());
+}
+
+#[test]
+fn sort_byte_cap_keeps_head_and_continues() {
+    let input = (0..100)
+        .map(|i| format!("line{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let res = run_args(
+        json!({ "mode": "sort", "input": input, "limit": 100 }),
+        1000,
+    );
+    let returned = number(&res, "returned");
+    assert!(returned > 0 && returned < 100, "got {returned}");
+    assert_eq!(res["truncated"], true);
+    assert_eq!(res["truncated_reasons"], json!(["byte_limit"]));
+    assert_eq!(number(&res, "next_offset"), returned);
+    assert!(number(&res, "output_bytes_omitted") > 0);
+}
+
+#[test]
+fn rejects_mode_inapplicable_flags() {
+    assert!(
+        parse_err(json!({ "mode": "head", "input": "x", "reverse": true }))
+            .contains("INVALID_ARGUMENTS")
+    );
+    assert!(
+        parse_err(json!({ "mode": "uniq", "input": "x", "unique": true }))
+            .contains("INVALID_ARGUMENTS")
+    );
+    assert!(
+        parse_err(json!({ "mode": "sort", "input": "x", "algorithm": "md5" }))
+            .contains("INVALID_ARGUMENTS")
+    );
+}
+
+#[test]
+fn false_booleans_are_treated_as_unspecified() {
+    // Defaults serialized as false must not trip the mode check.
+    for mode in ["head", "tail", "uniq", "sort"] {
+        assert!(
+            Request::parse(
+                &json!({ "mode": mode, "input": "x", "reverse": false, "unique": false })
+            )
+            .is_ok(),
+            "{mode} must accept false booleans"
+        );
+    }
+}
+
+#[test]
 fn rejects_bad_arguments() {
     // Missing/unknown mode.
     assert!(parse_err(json!({ "input": "x" })).contains("INVALID_ARGUMENTS"));

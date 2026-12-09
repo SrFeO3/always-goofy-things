@@ -17,7 +17,7 @@
 //! - `str_replace_editor`: Replace specific text blocks in a file for code modification.
 //! - `grep_search`: Search for text patterns across files in the workspace.
 //! - `json_query`: Query workspace JSON / NDJSON with jq syntax.
-//! - `text_inspect`: Inspect text head/tail lines, counts, or hashes without bash.
+//! - `text_inspect`: Inspect text head/tail/sort/uniq lines, counts, or hashes without bash.
 //! - `list_directory`: List the contents of a directory to explore the project structure.
 //! - `execute_bash`: Run a whitelisted set of terminal commands for development tasks.
 //! - `fetch_web`: Fetch and extract text content from a specified URL.
@@ -128,19 +128,15 @@ pub const ALLOW_COMMAND_LIST: &[&str] = &[
 
 const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10MB
 
-/// Commands allowed as later stages of a `|` pipeline.
-pub const ALLOW_PIPE_COMMAND_LIST: &[&str] = &["sort", "uniq", "cut", "tr"];
-
-/// Rejected shell metacharacters. Quotes and backslashes too, so a `|` split
-/// is unambiguous and matches bash.
+/// Rejected shell metacharacters (including `|`, so pipelines are disallowed).
 const DENY_SHELL_METACHAR_LIST: &[char] = &[
-    ';', '&', '<', '>', '$', '`', '(', ')', '{', '}', '~', '\'', '"', '\\', '\n', '\r',
+    ';', '&', '|', '<', '>', '$', '`', '(', ')', '{', '}', '~', '\'', '"', '\\', '\n', '\r',
 ];
 
 /// Dangerous long arguments, matched to a minimum token length so getopt_long
-/// abbreviations are also caught (`--co` -> `--compress-program`). `--fix` is
-/// exact and makes `cargo clippy` rewrite sources, so it stays lint-only.
-const DENY_COMMAND_ARG_PREFIX_LIST: &[(&str, usize)] = &[("--compress-program", 4), ("--fix", 5)];
+/// abbreviations are also caught. `--fix` makes `cargo clippy` rewrite sources,
+/// so it stays lint-only.
+const DENY_COMMAND_ARG_PREFIX_LIST: &[(&str, usize)] = &[("--fix", 5)];
 
 /// Programs that must never run (interactive / session-taking).
 const INTERACTIVE_COMMAND_LIST: &[&str] = &[
@@ -151,7 +147,7 @@ static ALLOW_COMMAND_LIST_RE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     ALLOW_COMMAND_LIST
         .iter()
         .map(|&pattern| {
-            // Require a word boundary so `^ls` does not also match `lsof`.
+            // Require a word boundary so `^diff` does not also match `diffstat`.
             let regex = match pattern.strip_suffix('$') {
                 Some(stem) => format!("{stem}\\s*$"),
                 None => format!("{pattern}(\\s|$)"),
@@ -174,13 +170,6 @@ fn has_shell_metachar(command: &str) -> bool {
 
 fn is_allowed_command(command: &str) -> bool {
     ALLOW_COMMAND_LIST_RE.iter().any(|re| re.is_match(command))
-}
-
-fn is_allowed_pipe_command(stage: &str) -> bool {
-    stage
-        .split_whitespace()
-        .next()
-        .is_some_and(|program| ALLOW_PIPE_COMMAND_LIST.contains(&program))
 }
 
 fn is_denied_command(command: &str) -> bool {
@@ -215,12 +204,10 @@ fn is_interactive_command(command: &str) -> bool {
         .is_some_and(|program| INTERACTIVE_COMMAND_LIST.contains(&program))
 }
 
-/// Per-program option allow lists (default-deny) for all commands except
-/// `cargo`/`rustdoc`/`rustc`, which run code so options cannot contain them.
-/// Unknown options are refused because one may read a list file, spawn a
-/// program, or write a file, and the same flag differs by program (`-u`:
-/// `sort -u` vs `uniq -u`). Short = allowed chars, long = exact name
-/// (`--help`/`--version` always); `--` ends options; `-` is stdin.
+/// Per-program default-deny option allow lists (`cargo`/`rustdoc`/`rustc` run
+/// code, so options cannot contain them). Unknown options are refused because
+/// one may read a list file, spawn a program, or write a file. `--help` and
+/// `--version` are always allowed, `--` ends options, and `-` is stdin.
 const ALLOW_PROGRAM_OPTIONS: &[(&str, &str, &str)] = &[
     // program, allowed short flags, allowed long options (space-separated)
     ("touch", "acdfhmrt", ""),
@@ -237,64 +224,40 @@ const ALLOW_PROGRAM_OPTIONS: &[(&str, &str, &str)] = &[
         "cLft",
         "format printf file-system dereference terse",
     ),
-    // No `-o` (write), `-T` (temp dir), `--files0-from`, `--random-source`.
-    (
-        "sort",
-        "bcCdfghikMmnRrsStuVz0123456789,:",
-        "ignore-leading-blanks dictionary-order ignore-case \
-         general-numeric-sort ignore-nonprinting month-sort \
-         human-numeric-sort numeric-sort random-sort reverse sort \
-         version-sort batch-size check debug key merge stable buffer-size \
-         field-separator parallel unique zero-terminated",
-    ),
-    (
-        "uniq",
-        "cdDfisuwz0123456789",
-        "count repeated all-repeated group ignore-case skip-fields \
-         skip-chars unique check-chars zero-terminated",
-    ),
-    ("cut", "bcdfsz0123456789,:-", "complement output-delimiter"),
-    (
-        "tr",
-        "cCdst",
-        "complement delete squeeze-repeats truncate-set1",
-    ),
 ];
 
-fn check_program_args(stages: &[&str]) -> Result<()> {
-    for stage in stages {
-        let mut tokens = stage.split_whitespace();
-        let Some(program) = tokens.next() else {
-            continue;
-        };
-        let Some((shorts, longs)) = ALLOW_PROGRAM_OPTIONS
-            .iter()
-            .find(|(name, _, _)| *name == program)
-            .map(|&(_, shorts, longs)| (shorts, longs))
-        else {
-            continue;
-        };
-        for token in tokens {
-            // `--` ends option parsing; the rest are operands (path-checked).
-            if token == "--" {
-                break;
+fn check_program_args(command: &str) -> Result<()> {
+    let mut tokens = command.split_whitespace();
+    let Some(program) = tokens.next() else {
+        return Ok(());
+    };
+    let Some((shorts, longs)) = ALLOW_PROGRAM_OPTIONS
+        .iter()
+        .find(|(name, _, _)| *name == program)
+        .map(|&(_, shorts, longs)| (shorts, longs))
+    else {
+        return Ok(());
+    };
+    for token in tokens {
+        // `--` ends option parsing; the rest are operands (path-checked).
+        if token == "--" {
+            break;
+        }
+        let allowed = match token.strip_prefix("--") {
+            Some(name) => {
+                let name = name.split('=').next().unwrap_or("");
+                matches!(name, "help" | "version")
+                    || longs.split_whitespace().any(|long| long == name)
             }
-            let allowed = match token.strip_prefix("--") {
-                Some(name) => {
-                    let name = name.split('=').next().unwrap_or("");
-                    matches!(name, "help" | "version")
-                        || longs.split_whitespace().any(|long| long == name)
-                }
-                // A lone `-` is stdin; an empty cluster allows it.
-                None => token
-                    .strip_prefix('-')
-                    .is_none_or(|cluster| cluster.chars().all(|c| shorts.contains(c))),
-            };
-            if !allowed {
-                return Err(anyhow!(
-                    "[BASH_NOT_WHITELISTED] {program} option not allowed."
-                ));
-            }
+            // A lone `-` is stdin; an empty cluster allows it.
+            None => token
+                .strip_prefix('-')
+                .is_none_or(|cluster| cluster.chars().all(|c| shorts.contains(c))),
+        };
+        if !allowed {
+            return Err(anyhow!(
+                "[BASH_NOT_WHITELISTED] {program} option not allowed."
+            ));
         }
     }
     Ok(())
@@ -536,16 +499,18 @@ pub fn get_tool_definitions(
             "type": "function",
             "function": {
                 "name": "text_inspect",
-                "description": "Inspect text without bash: head/tail lines (with 1-based line numbers), line/word/byte/char counts, or md5/sha256. Use path or inline input. Read-only.",
+                "description": "Inspect text without bash: head/tail lines, sort/uniq lines, line/word/byte/char counts, or md5/sha256. Use path or inline input. Read-only. For sort/uniq the array order is the result order and each item's `line` is its original input line number.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "mode": { "type": "string", "enum": ["head", "tail", "count", "hash"], "description": "head/tail = lines; count = wc-style counts; hash = digest." },
+                        "mode": { "type": "string", "enum": ["head", "tail", "count", "hash", "sort", "uniq"], "description": "head/tail/sort/uniq = lines; count = wc-style counts; hash = digest." },
                         "path": { "type": "string", "description": "Workspace-relative file. Cannot be combined with input." },
                         "input": { "type": "string", "description": "Inline text to inspect (max 10 MiB). Cannot be combined with path." },
-                        "limit": { "type": "integer", "default": 20, "description": "head/tail only: maximum lines to return (1-1000)." },
-                        "offset": { "type": "integer", "default": 0, "description": "head only: lines to skip for pagination (0-10000)." },
-                        "algorithm": { "type": "string", "enum": ["sha256", "md5"], "default": "sha256", "description": "hash only: digest algorithm." }
+                        "limit": { "type": "integer", "default": 20, "description": "head/tail/sort/uniq only: maximum lines to return (1-1000)." },
+                        "offset": { "type": "integer", "default": 0, "description": "head/sort/uniq only: lines to skip for pagination (0-10000)." },
+                        "algorithm": { "type": "string", "enum": ["sha256", "md5"], "default": "sha256", "description": "hash only: digest algorithm." },
+                        "reverse": { "type": "boolean", "default": false, "description": "sort only: descending order." },
+                        "unique": { "type": "boolean", "default": false, "description": "sort only: remove duplicate lines after sorting (like sort -u)." }
                     },
                     "required": ["mode"]
                 }
@@ -559,7 +524,7 @@ pub fn get_tool_definitions(
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "command": { "type": "string", "description": "The shell command to execute. Only whitelisted commands are allowed; other shell operators are rejected and `|` may only feed safe filters (e.g. sort, cut). Examples: 'diff -u a b', 'cargo build'." }
+                        "command": { "type": "string", "description": "The shell command to execute. Only whitelisted commands are allowed; shell operators including `|` are rejected. Examples: 'diff -u a b', 'cargo build'." }
                     },
                     "required": ["command"]
                 }
@@ -2095,26 +2060,16 @@ async fn execute_bash(args: &serde_json::Value) -> Result<serde_json::Value> {
         .ok_or_else(|| anyhow!("[MISSING_PARAMETER] command is required"))?;
     let cmd_trim = command.trim();
 
-    // Split on `|`; quotes/backslashes are rejected below, so this is exact.
-    let stages: Vec<&str> = cmd_trim.split('|').map(str::trim).collect();
-    let first = stages.first().copied().unwrap_or("");
-    let pipes_allowed = stages
-        .iter()
-        .skip(1)
-        .all(|stage| is_allowed_pipe_command(stage));
-    let denied = stages.iter().any(|stage| is_denied_command(stage));
-
-    if is_interactive_command(first) {
+    if is_interactive_command(cmd_trim) {
         return Err(anyhow!(
             "[BASH_INTERACTIVE] Interactive commands are not allowed."
         ));
     }
 
     let allowed = !has_shell_metachar(cmd_trim)
-        && !has_env_assignment(first)
-        && is_allowed_command(first)
-        && !denied
-        && pipes_allowed;
+        && !has_env_assignment(cmd_trim)
+        && is_allowed_command(cmd_trim)
+        && !is_denied_command(cmd_trim);
 
     if !allowed {
         return Err(anyhow!("[BASH_NOT_WHITELISTED] Command not in whitelist."));
@@ -2127,7 +2082,7 @@ async fn execute_bash(args: &serde_json::Value) -> Result<serde_json::Value> {
         ));
     }
 
-    check_program_args(&stages)?;
+    check_program_args(cmd_trim)?;
 
     // `-f` disables globbing so a filename cannot become an option.
     let output =

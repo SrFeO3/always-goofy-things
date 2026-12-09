@@ -165,42 +165,12 @@ pub fn is_shallow_matched_command(cmd: &str) -> bool {
         input = stripped;
     }
 
-    // Strips allowed suffixes from the end of a command string
-    const READ_CMD_SUFFIXES: &[&str] = &[
-        " | cat -A",
-        " | wc -l",
-        " | wc -c",
-        " | sort",
-        " | sort -n",
-        " | uniq",
-    ];
-    loop {
-        input = input.trim_end();
-        let next_query = READ_CMD_SUFFIXES
-            .iter()
-            .find_map(|suffix| input.strip_suffix(suffix));
-        if let Some(stripped) = next_query {
-            input = stripped;
-        } else {
-            break;
-        }
-    }
-
-    is_basic_read_command(input) || is_head_tail_command(input)
+    is_basic_read_command(input)
 }
 
-/// A single-path read command (e.g., "cat path").
+/// A single-path read command (e.g., "file path", "stat path").
 fn is_basic_read_command(input: &str) -> bool {
-    const READ_CMD: &[&str] = &[
-        "cat ",
-        "nl ",
-        "file ",
-        "stat ",
-        "md5sum ",
-        "sha256sum ",
-        "wc -l ",
-        "wc -c ",
-    ];
+    const READ_CMD: &[&str] = &["file ", "stat "];
 
     for cmd in READ_CMD {
         if let Some(remaining) = input.strip_prefix(cmd) {
@@ -210,52 +180,6 @@ fn is_basic_read_command(input: &str) -> bool {
             }
             return is_safe_subpath(path);
         }
-    }
-
-    false
-}
-
-/// A single-path head/tail command (e.g., "head -n 10 path | tail -n 3", "head -10").
-fn is_head_tail_command(input: &str) -> bool {
-    // head+tail or head only
-    if let Some(after_head) = input
-        .strip_prefix("head -n ")
-        .or_else(|| input.strip_prefix("head -"))
-    {
-        let Some((num_str, remaining)) = after_head.split_once(' ') else {
-            return false;
-        };
-        if num_str.parse::<usize>().is_err() {
-            return false;
-        }
-
-        if let Some((target_and_path, tail_num_str)) = remaining
-            .rsplit_once(" | tail -n ")
-            .or_else(|| remaining.rsplit_once(" | tail -"))
-        {
-            // head + tail
-            if tail_num_str.parse::<usize>().is_err() {
-                return false;
-            }
-            return is_safe_subpath(target_and_path.trim());
-        } else {
-            // head only
-            return is_safe_subpath(remaining.trim());
-        }
-    }
-
-    // tail only
-    if let Some(after_tail) = input
-        .strip_prefix("tail -n ")
-        .or_else(|| input.strip_prefix("tail -"))
-    {
-        let Some((num_str, remaining)) = after_tail.split_once(' ') else {
-            return false;
-        };
-        if num_str.parse::<usize>().is_err() {
-            return false;
-        }
-        return is_safe_subpath(remaining.trim());
     }
 
     false
