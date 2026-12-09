@@ -17,7 +17,7 @@
 //! - `str_replace_editor`: Replace specific text blocks in a file for code modification.
 //! - `grep_search`: Search for text patterns across files in the workspace.
 //! - `list_directory`: List the contents of a directory to explore the project structure.
-//! - `execute_bash`: Run terminal commands to perform development tasks.
+//! - `execute_bash`: Run a whitelisted set of terminal commands for development tasks.
 //! - `fetch_web`: Fetch and extract text content from a specified URL.
 
 use std::fs;
@@ -149,13 +149,14 @@ const DENY_SHELL_METACHAR_LIST: &[char] = &[
     ';', '&', '<', '>', '$', '`', '(', ')', '{', '}', '~', '\'', '"', '\\', '\n', '\r',
 ];
 
-/// Programs that accept abbreviated long flags (`rg --pre`, `sort --compress-program`,
-/// `cargo clippy --fix`) need a minimum prefix length to reject.
+/// Dangerous long arguments, matched to a minimum token length so getopt_long
+/// abbreviations are also caught (`--pr` -> `--pre`, `--co` ->
+/// `--compress-program`). `--fix` is exact and makes `cargo clippy` rewrite
+/// sources, so it stays lint-only.
 const DENY_COMMAND_ARG_PREFIX_LIST: &[(&str, usize)] = &[
     ("--pre", 4),
     ("--pre-glob", 4),
     ("--compress-program", 4),
-    // `cargo clippy --fix` rewrites source files; lint-only invocation only.
     ("--fix", 5),
 ];
 
@@ -247,6 +248,124 @@ fn check_jq_env_guard(stages: &[&str]) -> Result<()> {
             {
                 return Err(anyhow!(
                     "[BASH_NOT_WHITELISTED] jq -n/env would read process environment; use 'jq -r <filter> <path>' instead."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Per-program option allow lists (default-deny) for all commands except
+/// `cargo`/`rustdoc`/`rustc`, which run code so options cannot contain them.
+/// Unknown options are refused because one may read a list file, spawn a
+/// program, or write a file, and the same flag differs by program (`-c`:
+/// `wc -c` vs `md5sum -c`). Short = allowed chars, long = exact name
+/// (`--help`/`--version` always); `--` ends options; `-` is stdin.
+const ALLOW_PROGRAM_OPTIONS: &[(&str, &str, &str)] = &[
+    // program, allowed short flags, allowed long options (space-separated)
+    ("ls", "1AaCdFhilnrRSt", ""),
+    ("cat", "AbEnsTuv", ""),
+    ("echo", "neE", ""),
+    // No `-f` (pattern file). Long options are left out; grep is going away.
+    ("grep", "ABCEFGHILPRabcdehilmnoqrsvwxz", ""),
+    // No `-f` (pattern file); `--pre`/`--pre-glob` are not allow-listed.
+    ("rg", "ABCFILSTUabcdeghilmnopqrstuvwxz0123456789", ""),
+    ("touch", "acdfhmrt", ""),
+    ("which", "a", "all"),
+    ("head", "ncqvz0123456789", ""),
+    ("tail", "ncqvz0123456789", ""),
+    (
+        "file",
+        "biLh",
+        "brief mime mime-type mime-encoding dereference no-dereference",
+    ),
+    // No `-l`/`--paginate` (runs `pr`), `-X`/`--exclude-from`, `-S`.
+    ("diff", "abBcCeEiILNqrstTuUwxyZ0123456789", ""),
+    // No `-f`/`--from-file`, `-L`, `--rawfile`, `--slurpfile`, `--argfile`.
+    (
+        "jq",
+        "aCcehjMnrRsS",
+        "compact-output null-input exit-status slurp raw-output raw-input \
+         join-output ascii-output sort-keys color-output monochrome-output \
+         tab indent arg argjson args jsonargs stream seq unbuffered",
+    ),
+    (
+        "stat",
+        "cLft",
+        "format printf file-system dereference terse",
+    ),
+    (
+        "wc",
+        "clmwL",
+        "bytes chars lines words max-line-length total",
+    ),
+    ("nl", "abdfhilnprstvwz0123456789,:", ""),
+    // No `-o` (write), `-T` (temp dir), `--files0-from`, `--random-source`.
+    (
+        "sort",
+        "bcCdfghikMmnRrsStuVz0123456789,:",
+        "ignore-leading-blanks dictionary-order ignore-case \
+         general-numeric-sort ignore-nonprinting month-sort \
+         human-numeric-sort numeric-sort random-sort reverse sort \
+         version-sort batch-size check debug key merge stable buffer-size \
+         field-separator parallel unique zero-terminated",
+    ),
+    (
+        "uniq",
+        "cdDfisuwz0123456789",
+        "count repeated all-repeated group ignore-case skip-fields \
+         skip-chars unique check-chars zero-terminated",
+    ),
+    ("cut", "bcdfsz0123456789,:-", "complement output-delimiter"),
+    (
+        "tr",
+        "cCdst",
+        "complement delete squeeze-repeats truncate-set1",
+    ),
+    (
+        "md5sum",
+        "btz",
+        "binary text zero tag ignore-missing quiet status strict warn",
+    ),
+    (
+        "sha256sum",
+        "btz",
+        "binary text zero tag ignore-missing quiet status strict warn",
+    ),
+];
+
+fn check_program_args(stages: &[&str]) -> Result<()> {
+    for stage in stages {
+        let mut tokens = stage.split_whitespace();
+        let Some(program) = tokens.next() else {
+            continue;
+        };
+        let Some((shorts, longs)) = ALLOW_PROGRAM_OPTIONS
+            .iter()
+            .find(|(name, _, _)| *name == program)
+            .map(|&(_, shorts, longs)| (shorts, longs))
+        else {
+            continue;
+        };
+        for token in tokens {
+            // `--` ends option parsing; the rest are operands (path-checked).
+            if token == "--" {
+                break;
+            }
+            let allowed = match token.strip_prefix("--") {
+                Some(name) => {
+                    let name = name.split('=').next().unwrap_or("");
+                    matches!(name, "help" | "version")
+                        || longs.split_whitespace().any(|long| long == name)
+                }
+                // A lone `-` is stdin; an empty cluster allows it.
+                None => token
+                    .strip_prefix('-')
+                    .is_none_or(|cluster| cluster.chars().all(|c| shorts.contains(c))),
+            };
+            if !allowed {
+                return Err(anyhow!(
+                    "[BASH_NOT_WHITELISTED] {program} option not allowed."
                 ));
             }
         }
@@ -2148,6 +2267,7 @@ async fn execute_bash(args: &serde_json::Value) -> Result<serde_json::Value> {
     }
 
     check_jq_env_guard(&stages)?;
+    check_program_args(&stages)?;
 
     // `-f` disables globbing so a filename cannot become an option.
     let output =

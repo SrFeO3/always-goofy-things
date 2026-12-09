@@ -1285,6 +1285,133 @@ async fn removed_commands_are_rejected_by_execute_bash() {
     }
 }
 
+/// Run the program-specific option guard the same way `execute_bash` does.
+fn program_args_guard(command: &str) -> anyhow::Result<()> {
+    let stages: Vec<&str> = command.trim().split('|').map(str::trim).collect();
+    super::check_program_args(&stages)
+}
+
+#[test]
+fn options_outside_the_program_allow_list_are_rejected() {
+    // Options are default-deny: an option that reads a list file, spawns a
+    // program, or writes a file must not slip through, including abbreviations
+    // and bundled short flags.
+    for denied in [
+        "wc --files0-from=tmp/list",
+        "wc --files0-from tmp/list",
+        "wc --f=tmp/list",
+        "wc --files0 tmp/list",
+        "wc -x tmp/list",
+        "wc --byte tmp/list",
+        "echo x | wc --files0-from=-",
+        "file -f tmp/list",
+        "file --files-from tmp/list",
+        "file --fi tmp/list",
+        "file -m magic",
+        "md5sum -c sums.txt",
+        "md5sum -bc sums.txt",
+        "md5sum --check sums.txt",
+        "md5sum --c sums.txt",
+        "sha256sum -c sums.txt",
+        "sha256sum --check sums.txt",
+        // sort: file list, output file, temp dir.
+        "sort --files0-from=tmp/list",
+        "echo x | sort --files0-from=tmp/list",
+        "echo x | sort -o out.txt",
+        "echo x | sort -T tmp",
+        // jq: filter/raw/slurp file readers.
+        "jq -f tmp/filter . src/x.json",
+        "jq --from-file tmp/filter . src/x.json",
+        "jq --rawfile x tmp/list .",
+        "jq --slurpfile x tmp/list .",
+        // diff: paginator and exclude-list reader.
+        "diff -l a b",
+        "diff --paginate a b",
+        "diff -X tmp/list a b",
+        // grep/rg pattern-file readers.
+        "grep -f tmp/patterns .",
+        "rg -f tmp/patterns .",
+        "rg --files",
+        "ls --color=always",
+    ] {
+        assert!(program_args_guard(denied).is_err(), "must reject: {denied}");
+    }
+
+    // Allowed flags, plain paths, and `--` (end of options) still pass.
+    for allowed in [
+        "wc -l src/tools.rs",
+        "wc -lc src/tools.rs",
+        "wc -m src/tools.rs",
+        "wc -L src/tools.rs",
+        "wc -",
+        "wc --",
+        "wc -- src/tools.rs",
+        "wc --bytes src/tools.rs",
+        "wc --total=always src/tools.rs",
+        "echo x | wc -l",
+        "file src/tools.rs",
+        "file -b src/tools.rs",
+        "file -L src/tools.rs",
+        "file --mime src/tools.rs",
+        "file --mime-type src/tools.rs",
+        "md5sum src/tools.rs",
+        "md5sum -b src/tools.rs",
+        "md5sum --binary src/tools.rs",
+        "md5sum --tag src/tools.rs",
+        "sha256sum src/tools.rs",
+        "sha256sum --status src/tools.rs",
+        "ls -la",
+        "ls -lhR src",
+        "cat -n src/tools.rs",
+        "cat -A src/tools.rs",
+        "echo -n hi",
+        "head -n 5 src/tools.rs",
+        "head -5 src/tools.rs",
+        "tail -n 3 src/tools.rs",
+        "grep -rn E src",
+        "grep -c E src/tools.rs",
+        "rg -n E src",
+        "diff -u a b",
+        "diff -U3 a b",
+        "sort -n",
+        "sort -k2,2",
+        "sort -t,",
+        "sort -u -r",
+        "uniq -c",
+        "cut -d, -f1-3",
+        "tr -d x",
+        "nl -ba src/tools.rs",
+        "nl -w3 -s: src/tools.rs",
+        "stat -c %s src/tools.rs",
+        "which -a rustc",
+        "jq -r . src/x.json",
+        "jq -c -S . src/x.json",
+        "touch -a src/tools.rs",
+    ] {
+        assert!(program_args_guard(allowed).is_ok(), "must allow: {allowed}");
+    }
+}
+
+#[tokio::test]
+async fn file_list_options_are_rejected_by_execute_bash() {
+    for cmd in [
+        "wc --files0-from=tmp/list",
+        "file -f tmp/list",
+        "md5sum -c tmp/list",
+        "sha256sum --check tmp/list",
+        "echo x | sort --files0-from=tmp/list",
+        "jq --rawfile x tmp/list .",
+        "diff -l a b",
+        "rg --files",
+    ] {
+        let err = execute_bash(&json!({ "command": cmd })).await.unwrap_err();
+        assert!(
+            err.to_string().contains("BASH_NOT_WHITELISTED"),
+            "{cmd} must be rejected by the gate: {err}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn clippy_fix_is_rejected_by_execute_bash() {
     let err = execute_bash(&json!({ "command": "cargo clippy --fix" }))
