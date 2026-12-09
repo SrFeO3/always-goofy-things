@@ -190,6 +190,22 @@ fn test_write_file() {
 }
 
 #[test]
+fn write_file_creates_missing_parent_dirs() {
+    let base = get_temp_path("write_nested");
+    fs::create_dir_all(&base).unwrap();
+    let path = base.join("new").join("deep").join("file.txt");
+    let path_str = path.to_str().unwrap();
+    assert!(!path.parent().unwrap().exists());
+
+    let val = execute_write_file(&json!({ "path": path_str, "content": "hi" })).unwrap();
+    assert_eq!(val["bytes_written"], 2);
+    assert!(path.parent().unwrap().exists());
+    assert_eq!(fs::read_to_string(path_str).unwrap(), "hi");
+
+    fs::remove_dir_all(base).ok();
+}
+
+#[test]
 fn test_str_replace_exact_and_fuzzy() {
     let path = get_temp_path("replace");
     fs::write(&path, "fn main() {\n    println!( \"hello\" );\n}").unwrap();

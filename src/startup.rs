@@ -446,7 +446,7 @@ fn base_system_sections(
     if is_enabled("write_file") {
         file_names.push("write_file");
         file_lines.push(
-            "- write_file: Create a new file or fully replace an existing one; for new files and full rewrites only.",
+            "- write_file: Create a new file or fully replace an existing one; for new files and full rewrites only. Missing parent directories are created automatically.",
         );
     }
     if !file_names.is_empty() {

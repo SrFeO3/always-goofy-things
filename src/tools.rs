@@ -423,7 +423,7 @@ pub fn get_tool_definitions(
             "type": "function",
             "function": {
                 "name": "write_file",
-                "description": "Create a new file or completely replace an existing file. The content must represent the entire final file. Do not provide partial edits.",
+                "description": "Create a new file or completely replace an existing file. The content must represent the entire final file; missing parent directories are created automatically. Do not provide partial edits.",
                 "parameters": {
                     "type": "object",
                     "properties": {
