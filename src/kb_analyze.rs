@@ -1008,6 +1008,7 @@ pub(crate) const ANALYZE_EXEC_TOOLS: &[&str] = &[
     "write_file",
     "grep_search",
     "json_query",
+    "text_inspect",
     "fetch_web",
     "calc",
 ];
@@ -1018,6 +1019,7 @@ const ANALYZE_PLANNER_TOOLS: &[&str] = &[
     "read_file",
     "grep_search",
     "json_query",
+    "text_inspect",
     "fetch_web",
     "calc",
     "kb_schema",

@@ -817,6 +817,53 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
                 if truncated { ", truncated" } else { "" }
             );
         }
+        "text_inspect" => {
+            match obj.get("mode").and_then(|v| v.as_str()).unwrap_or("?") {
+                "count" => {
+                    let get = |key: &str| obj.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+                    println!(
+                        "[{} lines, {} words, {} bytes, {} chars, max {}B]",
+                        get("line_count"),
+                        get("word_count"),
+                        get("byte_count"),
+                        get("char_count"),
+                        get("max_line_bytes")
+                    );
+                }
+                "hash" => {
+                    let algorithm = obj.get("algorithm").and_then(|v| v.as_str()).unwrap_or("?");
+                    let hex = obj.get("hex").and_then(|v| v.as_str()).unwrap_or("");
+                    let bytes = obj.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                    println!("[{} {} ({} bytes)]", algorithm, hex, bytes);
+                }
+                _ => {
+                    if let Some(lines) = obj.get("lines").and_then(|v| v.as_array()) {
+                        for entry in lines.iter().take(5) {
+                            let number = entry.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let text = entry.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                            println!("{:>6}  {}", number, text);
+                        }
+                        if lines.len() > 5 {
+                            println!(" - ... ({} more)", lines.len() - 5);
+                        }
+                    }
+                    let returned = obj.get("returned").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let truncated = obj
+                        .get("truncated")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    println!(
+                        "[{} line{}{}]",
+                        returned,
+                        if returned != 1 { "s" } else { "" },
+                        if truncated { ", truncated" } else { "" }
+                    );
+                }
+            }
+            if let Some(hint) = obj.get("hint").and_then(|v| v.as_str()) {
+                println!("({})", hint);
+            }
+        }
         "repo_status" => {
             let branch = obj
                 .get("branch")
@@ -1126,6 +1173,14 @@ pub fn pretty_print_command(name: &str, args: &Value) {
         "json_query" => {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("?");
             let mut line = format!("-- JSON: {}{}{}", C_YELLOW, query, RESET);
+            if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+                line.push_str(&format!(" (in {}{}{})", C_YELLOW, path, RESET));
+            }
+            println!("{}", line);
+        }
+        "text_inspect" => {
+            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("?");
+            let mut line = format!("-- Inspect: {}{}{}", C_YELLOW, mode, RESET);
             if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
                 line.push_str(&format!(" (in {}{}{})", C_YELLOW, path, RESET));
             }

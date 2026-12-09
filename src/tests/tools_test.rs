@@ -1126,11 +1126,11 @@ async fn test_grep_search_paginates_large_results() {
 #[tokio::test]
 async fn test_execute_bash_security() {
     // Test an allowed command from the whitelist (no quotes: they are rejected).
-    let res = execute_bash(&json!({ "command": "echo test execution" }))
+    let res = execute_bash(&json!({ "command": "cargo --version" }))
         .await
         .unwrap();
     assert_eq!(res["exit_code"], 0);
-    assert!(res["stdout"].as_str().unwrap().contains("test execution"));
+    assert!(res["stdout"].as_str().unwrap().contains("cargo"));
 
     // Test a command blocked by the security whitelist
     let res = execute_bash(&json!({ "command": "rm -rf /tmp/some_non_existent_file" })).await;
@@ -1231,79 +1231,46 @@ fn options_outside_the_program_allow_list_are_rejected() {
     // program, or writes a file must not slip through, including abbreviations
     // and bundled short flags.
     for denied in [
-        "wc --files0-from=tmp/list",
-        "wc --files0-from tmp/list",
-        "wc --f=tmp/list",
-        "wc --files0 tmp/list",
-        "wc -x tmp/list",
-        "wc --byte tmp/list",
-        "echo x | wc --files0-from=-",
         "file -f tmp/list",
         "file --files-from tmp/list",
         "file --fi tmp/list",
         "file -m magic",
-        "md5sum -c sums.txt",
-        "md5sum -bc sums.txt",
-        "md5sum --check sums.txt",
-        "md5sum --c sums.txt",
-        "sha256sum -c sums.txt",
-        "sha256sum --check sums.txt",
         // sort: file list, output file, temp dir.
         "sort --files0-from=tmp/list",
-        "echo x | sort --files0-from=tmp/list",
-        "echo x | sort -o out.txt",
-        "echo x | sort -T tmp",
+        "sort -o out.txt",
+        "sort -T tmp",
         // diff: paginator and exclude-list reader.
         "diff -l a b",
         "diff --paginate a b",
         "diff -X tmp/list a b",
-        "ls --color=always",
+        // Default-deny for unknown options on the remaining programs.
+        "stat -z src/tools.rs",
+        "which --read-alias foo",
+        "uniq -x",
+        "cut -o",
+        "tr -z",
+        "touch -x src/tools.rs",
     ] {
         assert!(program_args_guard(denied).is_err(), "must reject: {denied}");
     }
 
     // Allowed flags, plain paths, and `--` (end of options) still pass.
     for allowed in [
-        "wc -l src/tools.rs",
-        "wc -lc src/tools.rs",
-        "wc -m src/tools.rs",
-        "wc -L src/tools.rs",
-        "wc -",
-        "wc --",
-        "wc -- src/tools.rs",
-        "wc --bytes src/tools.rs",
-        "wc --total=always src/tools.rs",
-        "echo x | wc -l",
         "file src/tools.rs",
         "file -b src/tools.rs",
         "file -L src/tools.rs",
         "file --mime src/tools.rs",
         "file --mime-type src/tools.rs",
-        "md5sum src/tools.rs",
-        "md5sum -b src/tools.rs",
-        "md5sum --binary src/tools.rs",
-        "md5sum --tag src/tools.rs",
-        "sha256sum src/tools.rs",
-        "sha256sum --status src/tools.rs",
-        "ls -la",
-        "ls -lhR src",
-        "cat -n src/tools.rs",
-        "cat -A src/tools.rs",
-        "echo -n hi",
-        "head -n 5 src/tools.rs",
-        "head -5 src/tools.rs",
-        "tail -n 3 src/tools.rs",
         "diff -u a b",
         "diff -U3 a b",
         "sort -n",
         "sort -k2,2",
         "sort -t,",
         "sort -u -r",
+        "sort --",
         "uniq -c",
         "cut -d, -f1-3",
         "tr -d x",
-        "nl -ba src/tools.rs",
-        "nl -w3 -s: src/tools.rs",
         "stat -c %s src/tools.rs",
         "which -a rustc",
         "touch -a src/tools.rs",
@@ -1315,11 +1282,8 @@ fn options_outside_the_program_allow_list_are_rejected() {
 #[tokio::test]
 async fn file_list_options_are_rejected_by_execute_bash() {
     for cmd in [
-        "wc --files0-from=tmp/list",
         "file -f tmp/list",
-        "md5sum -c tmp/list",
-        "sha256sum --check tmp/list",
-        "echo x | sort --files0-from=tmp/list",
+        "sort --files0-from=tmp/list",
         "diff -l a b",
     ] {
         let err = execute_bash(&json!({ "command": cmd })).await.unwrap_err();
@@ -1370,6 +1334,31 @@ fn jq_is_not_whitelisted() {
     assert!(!super::is_allowed_pipe_command("jq ."));
 }
 
+#[test]
+fn replaced_commands_are_not_whitelisted() {
+    // ls/cat/echo/head/tail/wc/nl/md5sum/sha256sum are replaced by
+    // list_directory, read_file, and text_inspect; bash no longer runs them.
+    for cmd in [
+        "ls -la",
+        "cat src/tools.rs",
+        "echo hi",
+        "head -n 5 src/tools.rs",
+        "tail -n 5 src/tools.rs",
+        "wc -l src/tools.rs",
+        "nl src/tools.rs",
+        "md5sum src/tools.rs",
+        "sha256sum src/tools.rs",
+    ] {
+        assert!(!super::is_allowed_command(cmd), "must not allow: {cmd}");
+    }
+    for stage in ["cat", "wc", "nl", "head", "tail"] {
+        assert!(
+            !super::is_allowed_pipe_command(stage),
+            "must not allow pipe stage: {stage}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_execute_bash_rejects_shell_syntax() {
     for command in [
@@ -1409,16 +1398,24 @@ async fn test_execute_bash_rejects_shell_syntax() {
     assert!(err.contains("BASH_INTERACTIVE"), "{err}");
 
     // Safe pipelines still run.
-    let res = execute_bash(&json!({ "command": "echo hi | wc -l" }))
+    let res = execute_bash(&json!({ "command": "file src/tools.rs | sort" }))
         .await
         .unwrap();
     assert_eq!(res["exit_code"], 0);
-    assert_eq!(res["stdout"].as_str().unwrap().trim(), "1");
+    assert!(!res["stdout"].as_str().unwrap().is_empty());
 
     // Globbing is disabled: `*` is passed literally, so a crafted filename
     // cannot be expanded into an option.
-    let res = execute_bash(&json!({ "command": "echo *" })).await.unwrap();
-    assert_eq!(res["stdout"].as_str().unwrap().trim(), "*");
+    let res = execute_bash(&json!({ "command": "file *" })).await.unwrap();
+    let stdout = res["stdout"].as_str().unwrap();
+    assert!(
+        stdout.contains('*'),
+        "literal '*' must reach the program: {stdout}"
+    );
+    assert!(
+        !stdout.contains("Cargo.toml"),
+        "glob must not expand: {stdout}"
+    );
 }
 
 #[tokio::test]
@@ -1479,32 +1476,35 @@ async fn test_execute_bash_env_scrubbed() {
     );
 
     // Control: PATH is still passed through, so ordinary commands work.
-    let res = execute_bash(&json!({ "command": "echo ok" }))
+    let res = execute_bash(&json!({ "command": "cargo --version" }))
         .await
         .unwrap();
     assert_eq!(res["exit_code"], 0);
-    assert!(res["stdout"].as_str().unwrap().contains("ok"));
+    assert!(res["stdout"].as_str().unwrap().contains("cargo"));
     assert_eq!(res["signal"], serde_json::Value::Null);
 }
 
 #[tokio::test]
 async fn test_execute_bash_output_capped() {
-    // Generate a large output file in the workspace (tmp/), then cat it:
-    // the tool result must be bounded and keep the tail.
-    let path = get_temp_path("big_output");
-    let big = "x".repeat(200_000);
-    fs::write(&path, &big).unwrap();
+    // Two large, differing files: `diff -u` produces well over the display cap,
+    // so the tool result must be bounded and keep the tail.
+    let path_a = get_temp_path("big_output_a");
+    let path_b = get_temp_path("big_output_b");
+    fs::write(&path_a, format!("{}\n", "x".repeat(200_000))).unwrap();
+    fs::write(&path_b, format!("{}\n", "y".repeat(200_000))).unwrap();
 
-    let res = execute_bash(&json!({ "command": format!("cat {}", path.display()) }))
-        .await
-        .unwrap();
+    let res = execute_bash(&json!({
+        "command": format!("diff -u {} {}", path_a.display(), path_b.display())
+    }))
+    .await
+    .unwrap();
     let stdout = res["stdout"].as_str().unwrap();
     assert!(
         stdout.contains("[... Output truncated ...]"),
         "expected truncation marker, got {} bytes",
         stdout.len()
     );
-    assert!(stdout.ends_with("xxx"), "tail must be kept");
+    assert!(stdout.trim_end().ends_with("yyy"), "tail must be kept");
     assert!(
         stdout.len() <= 4096,
         "visible output must stay within the bash display cap ({} bytes)",
@@ -1519,7 +1519,8 @@ async fn test_execute_bash_output_capped() {
         "truncation must mention the bash display cap"
     );
 
-    fs::remove_file(path).ok();
+    fs::remove_file(path_a).ok();
+    fs::remove_file(path_b).ok();
 }
 
 #[tokio::test]
@@ -1529,15 +1530,19 @@ async fn test_execute_bash_output_capped_multibyte_tail() {
     // char (box-drawing '─', 3 bytes). The tail must keep whole chars only.
     // 100_000 ASCII bytes followed by 100_000 '─' (300_000 bytes); the cap
     // boundary lands inside the '─' run, i.e. mid-char.
-    let path = get_temp_path("big_output_multibyte");
+    let path_a = get_temp_path("big_output_multibyte_a");
+    let path_b = get_temp_path("big_output_multibyte_b");
     let mut content = String::new();
     content.push_str(&"x".repeat(100_000));
     content.push_str(&"─".repeat(100_000));
-    fs::write(&path, &content).unwrap();
+    fs::write(&path_a, "small\n").unwrap();
+    fs::write(&path_b, format!("{content}\n")).unwrap();
 
-    let res = execute_bash(&json!({ "command": format!("cat {}", path.display()) }))
-        .await
-        .unwrap();
+    let res = execute_bash(&json!({
+        "command": format!("diff -u {} {}", path_a.display(), path_b.display())
+    }))
+    .await
+    .unwrap();
     let stdout = res["stdout"].as_str().unwrap();
     assert!(
         stdout.contains("[... Output truncated ...]"),
@@ -1549,13 +1554,17 @@ async fn test_execute_bash_output_capped_multibyte_tail() {
         "visible output must stay within the bash display cap ({} bytes)",
         stdout.len()
     );
-    assert!(stdout.ends_with('─'), "tail must end at a char boundary");
+    assert!(
+        stdout.trim_end().ends_with('─'),
+        "tail must end at a char boundary"
+    );
     assert!(
         !stdout.contains('\u{FFFD}'),
         "truncation must not split a UTF-8 char"
     );
 
-    fs::remove_file(path).ok();
+    fs::remove_file(path_a).ok();
+    fs::remove_file(path_b).ok();
 }
 
 #[test]

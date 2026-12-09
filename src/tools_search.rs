@@ -16,11 +16,10 @@ use regex::bytes::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 
 use crate::tools::resolve_workspace_path;
+use crate::tools_text::{fit_items, render_line, split_lines};
 
 /// Query cap in bytes (shared with the auto-confirm predicate).
 const MAX_QUERY_BYTES: usize = crate::reflex_literal::MAX_GREP_PATTERN_BYTES;
-/// Maximum bytes of one displayed line and its context lines.
-const MAX_LINE_BYTES: usize = 2048;
 const MAX_GLOB_PATTERNS: usize = 32;
 const MAX_GLOB_BYTES: usize = 256;
 const MAX_GLOB_TOTAL_BYTES: usize = 4096;
@@ -36,7 +35,7 @@ const REGEX_NEST_LIMIT: usize = 50;
 /// Concurrent searches share this many blocking slots.
 const SEARCH_CONCURRENCY: usize = 2;
 
-static SEARCH_SEMAPHORE: LazyLock<tokio::sync::Semaphore> =
+pub(crate) static SEARCH_SEMAPHORE: LazyLock<tokio::sync::Semaphore> =
     LazyLock::new(|| tokio::sync::Semaphore::new(SEARCH_CONCURRENCY));
 
 fn invalid_query() -> anyhow::Error {
@@ -515,11 +514,12 @@ fn scan_matches(
     let mut omitted = 0usize;
     if max_output > 0 {
         let base = result_skeleton("matches", "total_matches", page.len(), state);
+        let base_len = serde_json::to_vec(&base).map(|v| v.len()).unwrap_or(0);
         let sizes: Vec<usize> = page
             .iter()
             .map(|m| serde_json::to_vec(m).map(|v| v.len()).unwrap_or(0))
             .collect();
-        let keep = fit_items(&base, &sizes, max_output);
+        let keep = fit_items(base_len, &sizes, max_output);
         if keep < page.len() {
             omitted = sizes[keep..].iter().sum();
             page.truncate(keep);
@@ -603,11 +603,12 @@ fn scan_files(
     let mut omitted = 0usize;
     if max_output > 0 {
         let base = result_skeleton("files", "total_files", files.len(), state);
+        let base_len = serde_json::to_vec(&base).map(|v| v.len()).unwrap_or(0);
         let sizes: Vec<usize> = files
             .iter()
             .map(|f| serde_json::to_vec(f).map(|v| v.len()).unwrap_or(0))
             .collect();
-        let keep = fit_items(&base, &sizes, max_output);
+        let keep = fit_items(base_len, &sizes, max_output);
         if keep < files.len() {
             omitted = sizes[keep..].iter().sum();
             files.truncate(keep);
@@ -673,22 +674,6 @@ fn result_skeleton(page_key: &str, total_key: &str, page_len: usize, state: &Sea
     );
     map.insert("hint".to_string(), json!("x".repeat(256)));
     Value::Object(map)
-}
-
-/// Largest prefix of `sizes` that fits under `max_output` after the skeleton.
-fn fit_items(base: &Value, sizes: &[usize], max_output: usize) -> usize {
-    let base_len = serde_json::to_vec(base).map(|v| v.len()).unwrap_or(0);
-    let mut budget = max_output.saturating_sub(base_len);
-    let mut keep = 0usize;
-    for (i, size) in sizes.iter().enumerate() {
-        let cost = *size + if i == 0 { 0 } else { 1 };
-        if cost > budget {
-            break;
-        }
-        budget -= cost;
-        keep += 1;
-    }
-    keep
 }
 
 fn build_reasons(more: bool, byte_limit: bool, state: &SearchState) -> Vec<&'static str> {
@@ -775,32 +760,6 @@ fn insert_common(
     );
 }
 
-/// Splits on `\n` only and strips one trailing `\r` per line. A trailing
-/// newline does not create an extra empty line.
-fn split_lines(mut bytes: &[u8]) -> Vec<&[u8]> {
-    let mut out = Vec::new();
-    while !bytes.is_empty() {
-        match bytes.iter().position(|&b| b == b'\n') {
-            Some(pos) => {
-                out.push(strip_cr(&bytes[..pos]));
-                bytes = &bytes[pos + 1..];
-            }
-            None => {
-                out.push(bytes);
-                break;
-            }
-        }
-    }
-    out
-}
-
-fn strip_cr(line: &[u8]) -> &[u8] {
-    match line.split_last() {
-        Some((&b'\r', rest)) => rest,
-        _ => line,
-    }
-}
-
 fn make_match(rel: &str, idx: usize, lines: &[&[u8]], context: usize) -> Value {
     let (text, text_truncated, text_lossy) = render_line(lines[idx]);
     let mut value = json!({
@@ -833,25 +792,6 @@ fn render_context(idx: usize, lines: &[&[u8]]) -> Value {
         "text_truncated": text_truncated,
         "text_lossy": text_lossy,
     })
-}
-
-/// Truncates to `MAX_LINE_BYTES` on a UTF-8 boundary and converts lossily.
-fn render_line(line: &[u8]) -> (String, bool, bool) {
-    let (slice, truncated) = if line.len() > MAX_LINE_BYTES {
-        let mut end = MAX_LINE_BYTES;
-        while end > 0 && (line[end] & 0b1100_0000) == 0b1000_0000 {
-            end -= 1;
-        }
-        (&line[..end], true)
-    } else {
-        (line, false)
-    };
-    let lossy = std::str::from_utf8(slice).is_err();
-    (
-        String::from_utf8_lossy(slice).into_owned(),
-        truncated,
-        lossy,
-    )
 }
 
 #[cfg(test)]

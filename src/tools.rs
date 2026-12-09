@@ -17,6 +17,7 @@
 //! - `str_replace_editor`: Replace specific text blocks in a file for code modification.
 //! - `grep_search`: Search for text patterns across files in the workspace.
 //! - `json_query`: Query workspace JSON / NDJSON with jq syntax.
+//! - `text_inspect`: Inspect text head/tail lines, counts, or hashes without bash.
 //! - `list_directory`: List the contents of a directory to explore the project structure.
 //! - `execute_bash`: Run a whitelisted set of terminal commands for development tasks.
 //! - `fetch_web`: Fetch and extract text content from a specified URL.
@@ -105,13 +106,8 @@ where
 }
 
 pub const ALLOW_COMMAND_LIST: &[&str] = &[
-    "^ls",
-    "^cat",
-    "^echo",
     "^touch",
     "^which",
-    "^head",
-    "^tail",
     "^file",
     "^diff",
     "^cargo build",
@@ -128,18 +124,12 @@ pub const ALLOW_COMMAND_LIST: &[&str] = &[
     "^rustdoc",
     "^rustc --version$",
     "^stat",
-    "^md5sum",
-    "^sha256sum",
-    "^wc",
-    "^nl",
 ];
 
 const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10MB
 
 /// Commands allowed as later stages of a `|` pipeline.
-pub const ALLOW_PIPE_COMMAND_LIST: &[&str] = &[
-    "cat", "wc", "sort", "uniq", "nl", "head", "tail", "cut", "tr",
-];
+pub const ALLOW_PIPE_COMMAND_LIST: &[&str] = &["sort", "uniq", "cut", "tr"];
 
 /// Rejected shell metacharacters. Quotes and backslashes too, so a `|` split
 /// is unambiguous and matches bash.
@@ -228,18 +218,13 @@ fn is_interactive_command(command: &str) -> bool {
 /// Per-program option allow lists (default-deny) for all commands except
 /// `cargo`/`rustdoc`/`rustc`, which run code so options cannot contain them.
 /// Unknown options are refused because one may read a list file, spawn a
-/// program, or write a file, and the same flag differs by program (`-c`:
-/// `wc -c` vs `md5sum -c`). Short = allowed chars, long = exact name
+/// program, or write a file, and the same flag differs by program (`-u`:
+/// `sort -u` vs `uniq -u`). Short = allowed chars, long = exact name
 /// (`--help`/`--version` always); `--` ends options; `-` is stdin.
 const ALLOW_PROGRAM_OPTIONS: &[(&str, &str, &str)] = &[
     // program, allowed short flags, allowed long options (space-separated)
-    ("ls", "1AaCdFhilnrRSt", ""),
-    ("cat", "AbEnsTuv", ""),
-    ("echo", "neE", ""),
     ("touch", "acdfhmrt", ""),
     ("which", "a", "all"),
-    ("head", "ncqvz0123456789", ""),
-    ("tail", "ncqvz0123456789", ""),
     (
         "file",
         "biLh",
@@ -252,12 +237,6 @@ const ALLOW_PROGRAM_OPTIONS: &[(&str, &str, &str)] = &[
         "cLft",
         "format printf file-system dereference terse",
     ),
-    (
-        "wc",
-        "clmwL",
-        "bytes chars lines words max-line-length total",
-    ),
-    ("nl", "abdfhilnprstvwz0123456789,:", ""),
     // No `-o` (write), `-T` (temp dir), `--files0-from`, `--random-source`.
     (
         "sort",
@@ -279,16 +258,6 @@ const ALLOW_PROGRAM_OPTIONS: &[(&str, &str, &str)] = &[
         "tr",
         "cCdst",
         "complement delete squeeze-repeats truncate-set1",
-    ),
-    (
-        "md5sum",
-        "btz",
-        "binary text zero tag ignore-missing quiet status strict warn",
-    ),
-    (
-        "sha256sum",
-        "btz",
-        "binary text zero tag ignore-missing quiet status strict warn",
     ),
 ];
 
@@ -355,6 +324,7 @@ pub enum ToolName {
     StrReplaceEditor,
     GrepSearch,
     JsonQuery,
+    TextInspect,
     ExecuteBash,
     FetchWeb,
     DataSearch,
@@ -383,6 +353,7 @@ impl ToolName {
             ToolName::StrReplaceEditor => "str_replace_editor",
             ToolName::GrepSearch => "grep_search",
             ToolName::JsonQuery => "json_query",
+            ToolName::TextInspect => "text_inspect",
             ToolName::ExecuteBash => "execute_bash",
             ToolName::FetchWeb => "fetch_web",
             ToolName::DataSearch => "data_search",
@@ -564,12 +535,31 @@ pub fn get_tool_definitions(
         serde_json::json!({
             "type": "function",
             "function": {
+                "name": "text_inspect",
+                "description": "Inspect text without bash: head/tail lines (with 1-based line numbers), line/word/byte/char counts, or md5/sha256. Use path or inline input. Read-only.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string", "enum": ["head", "tail", "count", "hash"], "description": "head/tail = lines; count = wc-style counts; hash = digest." },
+                        "path": { "type": "string", "description": "Workspace-relative file. Cannot be combined with input." },
+                        "input": { "type": "string", "description": "Inline text to inspect (max 10 MiB). Cannot be combined with path." },
+                        "limit": { "type": "integer", "default": 20, "description": "head/tail only: maximum lines to return (1-1000)." },
+                        "offset": { "type": "integer", "default": 0, "description": "head only: lines to skip for pagination (0-10000)." },
+                        "algorithm": { "type": "string", "enum": ["sha256", "md5"], "default": "sha256", "description": "hash only: digest algorithm." }
+                    },
+                    "required": ["mode"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
                 "name": "execute_bash",
                 "description": "Execute a shell command in a non-interactive bash environment. Use this tool to run tests, build projects, and execute development commands. Output is capped; use targeted commands or redirect large output to a file.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "command": { "type": "string", "description": "The shell command to execute. Only whitelisted commands are allowed; other shell operators are rejected and `|` may only feed safe filters (e.g. tail, wc, sort). Examples: 'ls -la', 'cargo build'." }
+                        "command": { "type": "string", "description": "The shell command to execute. Only whitelisted commands are allowed; other shell operators are rejected and `|` may only feed safe filters (e.g. sort, cut). Examples: 'diff -u a b', 'cargo build'." }
                     },
                     "required": ["command"]
                 }
@@ -774,6 +764,7 @@ where
         "str_replace_editor" => execute_str_replace(args),
         "grep_search" => crate::tools_search::execute_grep_search(args).await,
         "json_query" => crate::tools_json::execute_json_query(args).await,
+        "text_inspect" => crate::tools_inspect::execute_text_inspect(args).await,
         "list_directory" => execute_list_directory(args, context.max_result_bytes),
         "execute_bash" => execute_bash(args).await,
         "fetch_web" => execute_fetch_web(args).await,
@@ -979,6 +970,16 @@ pub async fn confirm_execute_tool(
             true,
             ToolRunDecisionKind::AutoConfirm,
             Some("json_query: read-only JSON query in a resource-limited child".to_string()),
+        );
+    }
+
+    // text_inspect is read-only, bounded, and runs in-process (no shell or
+    // child), so it is approved without a prompt.
+    if name == "text_inspect" {
+        return ToolRunDecision::new(
+            true,
+            ToolRunDecisionKind::AutoConfirm,
+            Some("text_inspect: read-only text inspection".to_string()),
         );
     }
 

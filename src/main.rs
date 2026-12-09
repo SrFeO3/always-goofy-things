@@ -62,10 +62,12 @@ mod tools_calc;
 mod tools_data;
 mod tools_fuzzy;
 mod tools_git;
+mod tools_inspect;
 mod tools_json;
 mod tools_process;
 mod tools_pymini;
 mod tools_search;
+mod tools_text;
 
 use attach::AttachedFile;
 use compat_provider::LlmProvider;

@@ -478,6 +478,12 @@ fn base_system_sections(
             "- json_query: Query a workspace JSON/NDJSON file (or inline input) with jq syntax (path or input, slurp, null_input, limit/offset). Ambient I/O such as env/input/debug is blocked; use mini_python for complex logic.",
         );
     }
+    if is_enabled("text_inspect") {
+        retrieval_names.push("text_inspect");
+        retrieval_lines.push(
+            "- text_inspect: Read-only head/tail lines (with line numbers), wc-style line/word/byte/char counts, or md5/sha256 of a file or inline input.",
+        );
+    }
     if is_enabled("fetch_web") {
         retrieval_names.push("fetch_web");
         retrieval_lines.push(
@@ -624,6 +630,7 @@ pub(crate) const TODO_PLANNER_TOOLS: &[&str] = &[
     "read_file",
     "grep_search",
     "json_query",
+    "text_inspect",
     "fetch_web",
     "calc",
     "repo_status",
@@ -644,6 +651,7 @@ pub(crate) const TODO_EXEC_TOOLS: &[&str] = &[
     "str_replace_editor",
     "grep_search",
     "json_query",
+    "text_inspect",
     "fetch_web",
     "execute_bash",
     "calc",

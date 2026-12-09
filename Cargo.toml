@@ -18,6 +18,7 @@ jaq-json = { version = "2.0", features = ["serde"] }
 jaq-std = "3.0"
 # UTC-only usage; default features pull a time-zone database.
 jiff = { version = "1.1", default-features = false, features = ["std", "serde"] }
+md-5 = "0.11"
 monty = "1.7"
 monty-fs = "1.7"
 monty-types = "1.7"
@@ -29,7 +30,7 @@ rusqlite = { version = "0.43", features = ["bundled"], optional = true }  # opti
 rustyline = "19"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha2 = { version = "0.11", optional = true }  # optional: kb feature (file_hash / fingerprint)
+sha2 = "0.11"
 siphasher = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signal", "process", "io-util", "net", "sync"] }
 unicode-normalization = { version = "0.1", optional = true }  # optional: kb feature (entities.name_norm NFKC)
@@ -41,7 +42,7 @@ system-fonts = { version = "0.1", optional = true }
 [features]
 default = []
 gui = ["dep:eframe", "dep:system-fonts"]
-kb = ["dep:rusqlite", "dep:sha2", "dep:unicode-normalization"]
+kb = ["dep:rusqlite", "dep:unicode-normalization"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
