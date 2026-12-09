@@ -16,6 +16,7 @@
 //! - `write_file`: Create a new file or overwrite an existing one with full content.
 //! - `str_replace_editor`: Replace specific text blocks in a file for code modification.
 //! - `grep_search`: Search for text patterns across files in the workspace.
+//! - `json_query`: Query workspace JSON / NDJSON with jq syntax.
 //! - `list_directory`: List the contents of a directory to explore the project structure.
 //! - `execute_bash`: Run a whitelisted set of terminal commands for development tasks.
 //! - `fetch_web`: Fetch and extract text content from a specified URL.
@@ -126,7 +127,6 @@ pub const ALLOW_COMMAND_LIST: &[&str] = &[
     "^cargo doc",
     "^rustdoc",
     "^rustc --version$",
-    "^jq",
     "^stat",
     "^md5sum",
     "^sha256sum",
@@ -138,7 +138,7 @@ const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10MB
 
 /// Commands allowed as later stages of a `|` pipeline.
 pub const ALLOW_PIPE_COMMAND_LIST: &[&str] = &[
-    "cat", "wc", "sort", "uniq", "nl", "head", "tail", "cut", "tr", "jq",
+    "cat", "wc", "sort", "uniq", "nl", "head", "tail", "cut", "tr",
 ];
 
 /// Rejected shell metacharacters. Quotes and backslashes too, so a `|` split
@@ -225,28 +225,6 @@ fn is_interactive_command(command: &str) -> bool {
         .is_some_and(|program| INTERACTIVE_COMMAND_LIST.contains(&program))
 }
 
-/// Reject the common `jq` environment-reading forms (`-n` / `env`).
-///
-/// All stages are checked because `jq` is also an allowed pipe filter.
-/// Secrets are scrubbed from the child env; this is defense in depth.
-fn check_jq_env_guard(stages: &[&str]) -> Result<()> {
-    for stage in stages {
-        let prog = stage.split_whitespace().next().unwrap_or("");
-        if prog == "jq" {
-            let toks: Vec<&str> = stage.split_whitespace().collect();
-            if toks
-                .iter()
-                .any(|t| *t == "-n" || *t == "--null-input" || *t == "env")
-            {
-                return Err(anyhow!(
-                    "[BASH_NOT_WHITELISTED] jq -n/env would read process environment; use 'jq -r <filter> <path>' instead."
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Per-program option allow lists (default-deny) for all commands except
 /// `cargo`/`rustdoc`/`rustc`, which run code so options cannot contain them.
 /// Unknown options are refused because one may read a list file, spawn a
@@ -269,14 +247,6 @@ const ALLOW_PROGRAM_OPTIONS: &[(&str, &str, &str)] = &[
     ),
     // No `-l`/`--paginate` (runs `pr`), `-X`/`--exclude-from`, `-S`.
     ("diff", "abBcCeEiILNqrstTuUwxyZ0123456789", ""),
-    // No `-f`/`--from-file`, `-L`, `--rawfile`, `--slurpfile`, `--argfile`.
-    (
-        "jq",
-        "aCcehjMnrRsS",
-        "compact-output null-input exit-status slurp raw-output raw-input \
-         join-output ascii-output sort-keys color-output monochrome-output \
-         tab indent arg argjson args jsonargs stream seq unbuffered",
-    ),
     (
         "stat",
         "cLft",
@@ -384,6 +354,7 @@ pub enum ToolName {
     WriteFile,
     StrReplaceEditor,
     GrepSearch,
+    JsonQuery,
     ExecuteBash,
     FetchWeb,
     DataSearch,
@@ -411,6 +382,7 @@ impl ToolName {
             ToolName::WriteFile => "write_file",
             ToolName::StrReplaceEditor => "str_replace_editor",
             ToolName::GrepSearch => "grep_search",
+            ToolName::JsonQuery => "json_query",
             ToolName::ExecuteBash => "execute_bash",
             ToolName::FetchWeb => "fetch_web",
             ToolName::DataSearch => "data_search",
@@ -564,6 +536,26 @@ pub fn get_tool_definitions(
                         "limit": { "type": "integer", "default": 200, "description": "Maximum matches (or files) to return (1-1000)." },
                         "offset": { "type": "integer", "default": 0, "description": "Matches (or files) to skip for pagination (0-10000)." },
                         "include_hidden": { "type": "boolean", "default": false, "description": "Include hidden files and directories. .git is always excluded." }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "json_query",
+                "description": "Query JSON/NDJSON with jq syntax. Use path or inline input; returns structured values. Ambient I/O (env/input/debug/now) is blocked. Use mini_python for complex logic.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "jq-compatible filter (max 4096 bytes)." },
+                        "path": { "type": "string", "description": "Workspace-relative JSON/NDJSON file. Cannot be combined with input." },
+                        "input": { "type": "string", "description": "Inline JSON; multiple values allowed (max 10 MiB). Cannot be combined with path." },
+                        "null_input": { "type": "boolean", "default": false, "description": "Run once with null input (like jq -n). Exclusive with path, input, and slurp." },
+                        "slurp": { "type": "boolean", "default": false, "description": "Read all input values into one array (like jq -s)." },
+                        "limit": { "type": "integer", "default": 200, "description": "Maximum output values to return (1-1000)." },
+                        "offset": { "type": "integer", "default": 0, "description": "Output values to skip for pagination (0-10000)." }
                     },
                     "required": ["query"]
                 }
@@ -781,6 +773,7 @@ where
         "write_file" => execute_write_file(args),
         "str_replace_editor" => execute_str_replace(args),
         "grep_search" => crate::tools_search::execute_grep_search(args).await,
+        "json_query" => crate::tools_json::execute_json_query(args).await,
         "list_directory" => execute_list_directory(args, context.max_result_bytes),
         "execute_bash" => execute_bash(args).await,
         "fetch_web" => execute_fetch_web(args).await,
@@ -978,6 +971,16 @@ pub async fn confirm_execute_tool(
     // data_search / data_schema are read-only queries, auto-confirmed under
     // --db-unsafe-reflex (or the global --unsafe-reflex) via auto_confirm.
     let is_data_tool = matches!(name, "data_search" | "data_schema");
+
+    // json_query is read-only and runs in a resource-limited child with no
+    // file or environment access, so it is approved without a prompt.
+    if name == "json_query" {
+        return ToolRunDecision::new(
+            true,
+            ToolRunDecisionKind::AutoConfirm,
+            Some("json_query: read-only JSON query in a resource-limited child".to_string()),
+        );
+    }
 
     // KB tools: approved only by --kb-auto-confirm (ro / rw); the global
     // --unsafe-reflex does not apply and they never reach auto_confirm.
@@ -2123,7 +2126,6 @@ async fn execute_bash(args: &serde_json::Value) -> Result<serde_json::Value> {
         ));
     }
 
-    check_jq_env_guard(&stages)?;
     check_program_args(&stages)?;
 
     // `-f` disables globbing so a filename cannot become an option.

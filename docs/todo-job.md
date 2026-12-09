@@ -138,7 +138,7 @@ revision, and `auto` applies it. An approved removal becomes `cancelled` with a
 reason; the task stays in the live plan and is reported at the end.
 
 Tools: executors get the workspace tools (`read_file`, `write_file`,
-`str_replace_editor`, `grep_search`, `execute_bash`, `calc`, ...) plus the
+`str_replace_editor`, `grep_search`, `json_query`, `execute_bash`, `calc`, ...) plus the
 read-only git tools (`repo_status`, `repo_diff`, `repo_log`, `repo_show`,
 `repo_list_branches`) when the workspace is a git worktree. If
 `--only-tools` leaves no write path (`write_file` / `str_replace_editor` /

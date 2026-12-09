@@ -8,7 +8,7 @@ To demonstrate the core mechanics of iterative LLM function-calling, this lightw
 > **Billing Alert**: AI reasoning loops or oversized contexts can rapidly spike API costs. Monitor closely.
 
 ## Features
-- **Tool-Augmented Iteration**: Automatically calls tools such as file I/O, search, bash execution, and web fetching.
+- **Tool-Augmented Iteration**: Automatically calls tools such as file I/O, search, JSON querying, bash execution, and web fetching.
 - **Todo Outer Loop**: Sequentially processes long todo lists, spawning a fresh LLM session per task (static plan or AI-driven replan).
 - **Open Standards & Safety**: Supports Ollama, OpenAI (Chat Completions / Responses), and Anthropic-compatible APIs with streaming reasoning; tool execution can choose between user confirmation and unsafe auto-approval.
 - **Local KB (`--features kb`)**: an optional local document library you can search and analyze with the AI. See [docs/kb.md](docs/kb.md).
@@ -57,9 +57,9 @@ Options can be set via environment variables or command-line flags (flags take p
 | `--max-reasoning-llm-errors <NUM>` | `MAX_REASONING_LLM_ERRORS` | Retry transient LLM connection/API errors with exponential backoff (1s→30s); stop after N consecutive failures (`0` = unlimited). | `5` |
 | `--max-reasoning-turns <NUM>` | `MAX_REASONING_TURNS` | Max LLM calls per user message (`0` = unlimited). | `30` |
 | `--max-replan-attempts <NUM>` | `MAX_REPLAN_ATTEMPTS` | Todo mode 2: stop after N consecutive replan rounds without reducing unchecked tasks (`0` = unlimited). | `3` |
-| `--max-tool-result-bytes <NUM>` | `MAX_TOOL_RESULT_BYTES` | Maximum bytes per tool result (`read_file` content and `grep_search` output; `execute_bash` per stream: stdout/stderr each; git patches/bodies; `0` = unlimited). Most excess output keeps the tail; git patches keep the head at a line boundary and git commit bodies keep the head. `read_file` text is capped at a line boundary and larger non-text reads are rejected. `mini_python_interpreter` applies it to stdout+stderr combined. | `131072` |
+| `--max-tool-result-bytes <NUM>` | `MAX_TOOL_RESULT_BYTES` | Maximum bytes per tool result (`read_file` content, `grep_search` output, `json_query` values; `execute_bash` per stream: stdout/stderr each; git patches/bodies; `0` = unlimited). Most excess output keeps the tail; git patches and `json_query` keep the head. `read_file` text is capped at a line boundary and larger non-text reads are rejected. `mini_python_interpreter` applies it to stdout+stderr combined. | `131072` |
 | `--max-bash-output-bytes <NUM>` | `MAX_BASH_OUTPUT_BYTES` | Maximum visible bytes per stream (stdout/stderr each) returned by `execute_bash` (`0` = unlimited). Excess keeps the tail and is marked truncated. Capture is still bounded by `--max-tool-result-bytes`. | `4096` |
-| `--tool-timeout-secs <NUM>` | `TOOL_TIMEOUT_SECS` | Wall-clock timeout in seconds for `execute_bash` / `grep_search` (`0` = unlimited). | `30` |
+| `--tool-timeout-secs <NUM>` | `TOOL_TIMEOUT_SECS` | Wall-clock timeout in seconds for `execute_bash` / `grep_search` (`0` = unlimited). `json_query` is additionally bounded by its child CPU limit (min of 10s and this value). | `30` |
 | `-R, --tool-result-format <FORMAT>` | `TOOL_RESULT_FORMAT` | How tool results are structured when sent to the LLM. | `json_string` |
 | `--only-tools <NAMES>` | `ONLY_TOOLS` | Only these AI tools are enabled (comma-separated or repeated). Unset = all tools. Disabled tools are hidden from the LLM and refuse to execute. | (all) |
 | `-v, --verbose-level <LEVEL>` | `VERBOSE_LEVEL` | LLM API traffic verbosity (`0`-`4`). | `1` |
@@ -96,7 +96,7 @@ Controls how tool results are structured when sent back to the LLM.
 
 Restricts which AI tools the LLM can use. When unset, all tools are enabled. When set (comma-separated or repeated), **only** the listed tools are enabled; disabled tools are hidden from the LLM and refuse to execute even if called.
 
-Available names: `list_directory`, `read_file`, `write_file`, `str_replace_editor`, `grep_search`, `execute_bash`, `fetch_web`, `data_search`, `data_schema`, `kb_search`, `kb_schema`, `kb_read`, `kb_insert`, `kb_update`, `calc`, `mini_python_interpreter`, `repo_status`, `repo_diff`, `repo_log`, `repo_show`, `repo_list_branches`.
+Available names: `list_directory`, `read_file`, `write_file`, `str_replace_editor`, `grep_search`, `json_query`, `execute_bash`, `fetch_web`, `data_search`, `data_schema`, `kb_search`, `kb_schema`, `kb_read`, `kb_insert`, `kb_update`, `calc`, `mini_python_interpreter`, `repo_status`, `repo_diff`, `repo_log`, `repo_show`, `repo_list_branches`.
 
 The `repo_*` tools are only available when the working directory is inside a git worktree; otherwise they are hidden and cannot be enabled.
 

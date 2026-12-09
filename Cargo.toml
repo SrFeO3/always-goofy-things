@@ -13,6 +13,9 @@ futures-util = "0.3"
 gix = { version = "0.91", default-features = false, features = ["sha1", "revision", "status"] }
 globset = "0.4"
 ignore = "0.4"
+jaq-core = "3.1"
+jaq-json = { version = "2.0", features = ["serde"] }
+jaq-std = "3.0"
 # UTC-only usage; default features pull a time-zone database.
 jiff = { version = "1.1", default-features = false, features = ["std", "serde"] }
 monty = "1.7"
@@ -39,3 +42,6 @@ system-fonts = { version = "0.1", optional = true }
 default = []
 gui = ["dep:eframe", "dep:system-fonts"]
 kb = ["dep:rusqlite", "dep:sha2", "dep:unicode-normalization"]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

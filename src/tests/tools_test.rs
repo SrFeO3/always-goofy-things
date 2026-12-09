@@ -1162,12 +1162,6 @@ fn test_is_denied_command() {
     }
 }
 
-/// Run the jq env guard the same way `execute_bash` does, without spawning.
-fn jq_env_guard(command: &str) -> anyhow::Result<()> {
-    let stages: Vec<&str> = command.trim().split('|').map(str::trim).collect();
-    super::check_jq_env_guard(&stages)
-}
-
 #[test]
 fn cargo_fmt_forms_are_allowed() {
     // Bare `cargo fmt` rewrites files; allowed here by policy (exact-form
@@ -1259,11 +1253,6 @@ fn options_outside_the_program_allow_list_are_rejected() {
         "echo x | sort --files0-from=tmp/list",
         "echo x | sort -o out.txt",
         "echo x | sort -T tmp",
-        // jq: filter/raw/slurp file readers.
-        "jq -f tmp/filter . src/x.json",
-        "jq --from-file tmp/filter . src/x.json",
-        "jq --rawfile x tmp/list .",
-        "jq --slurpfile x tmp/list .",
         // diff: paginator and exclude-list reader.
         "diff -l a b",
         "diff --paginate a b",
@@ -1317,8 +1306,6 @@ fn options_outside_the_program_allow_list_are_rejected() {
         "nl -w3 -s: src/tools.rs",
         "stat -c %s src/tools.rs",
         "which -a rustc",
-        "jq -r . src/x.json",
-        "jq -c -S . src/x.json",
         "touch -a src/tools.rs",
     ] {
         assert!(program_args_guard(allowed).is_ok(), "must allow: {allowed}");
@@ -1333,7 +1320,6 @@ async fn file_list_options_are_rejected_by_execute_bash() {
         "md5sum -c tmp/list",
         "sha256sum --check tmp/list",
         "echo x | sort --files0-from=tmp/list",
-        "jq --rawfile x tmp/list .",
         "diff -l a b",
     ] {
         let err = execute_bash(&json!({ "command": cmd })).await.unwrap_err();
@@ -1376,12 +1362,12 @@ fn clippy_fix_is_denied_by_arg_list() {
 }
 
 #[test]
-fn jq_env_access_is_rejected() {
-    // Common env-reading forms are blocked; secrets are scrubbed regardless.
-    assert!(jq_env_guard("jq . file.json").is_ok());
-    for cmd in ["jq -n .", "jq --null-input .", "jq env", "echo x | jq env"] {
-        assert!(jq_env_guard(cmd).is_err(), "must reject {cmd}");
+fn jq_is_not_whitelisted() {
+    // jq is replaced by the `json_query` tool; bash no longer runs it.
+    for cmd in ["jq . src/x.json", "jq -r . src/x.json"] {
+        assert!(!super::is_allowed_command(cmd), "must not allow: {cmd}");
     }
+    assert!(!super::is_allowed_pipe_command("jq ."));
 }
 
 #[tokio::test]

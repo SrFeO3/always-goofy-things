@@ -472,6 +472,12 @@ fn base_system_sections(
             "- grep_search: Search workspace files with a Rust regex; respects .gitignore, skips .git/hidden/binary, and supports include/exclude globs, context lines, case_sensitive, fixed_strings, invert, and limit/offset paging.",
         );
     }
+    if is_enabled("json_query") {
+        retrieval_names.push("json_query");
+        retrieval_lines.push(
+            "- json_query: Query a workspace JSON/NDJSON file (or inline input) with jq syntax (path or input, slurp, null_input, limit/offset). Ambient I/O such as env/input/debug is blocked; use mini_python for complex logic.",
+        );
+    }
     if is_enabled("fetch_web") {
         retrieval_names.push("fetch_web");
         retrieval_lines.push(
@@ -617,6 +623,7 @@ pub(crate) const TODO_PLANNER_TOOLS: &[&str] = &[
     "list_directory",
     "read_file",
     "grep_search",
+    "json_query",
     "fetch_web",
     "calc",
     "repo_status",
@@ -636,6 +643,7 @@ pub(crate) const TODO_EXEC_TOOLS: &[&str] = &[
     "write_file",
     "str_replace_editor",
     "grep_search",
+    "json_query",
     "fetch_web",
     "execute_bash",
     "calc",

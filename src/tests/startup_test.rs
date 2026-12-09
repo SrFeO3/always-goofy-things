@@ -204,7 +204,7 @@ fn system_message_full_when_all_enabled() {
         msg.content
             .contains("- str_replace_editor: Replace one exact string block; prefer it over write_file for partial edits.")
     );
-    assert!(msg.content.contains("## 2-3. Information Retrieval (list_directory, grep_search, fetch_web, data_search, data_schema"));
+    assert!(msg.content.contains("## 2-3. Information Retrieval (list_directory, grep_search, json_query, fetch_web, data_search, data_schema"));
     #[cfg(feature = "kb")]
     {
         assert!(

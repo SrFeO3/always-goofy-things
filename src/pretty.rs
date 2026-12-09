@@ -795,6 +795,28 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
                 println!("\x1b[90mResult:\x1b[0m {}", result);
             }
         },
+        "json_query" => {
+            let values = obj.get("values").and_then(|v| v.as_array());
+            let count = values.map(|v| v.len()).unwrap_or(0);
+            if let Some(values) = values {
+                for value in values.iter().take(5) {
+                    println!(" - {}", value);
+                }
+                if count > 5 {
+                    println!(" - ... ({} more)", count - 5);
+                }
+            }
+            let truncated = obj
+                .get("truncated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            println!(
+                "[{} value{}{}]",
+                count,
+                if count != 1 { "s" } else { "" },
+                if truncated { ", truncated" } else { "" }
+            );
+        }
         "repo_status" => {
             let branch = obj
                 .get("branch")
@@ -1098,6 +1120,14 @@ pub fn pretty_print_command(name: &str, args: &Value) {
                 .unwrap_or(false)
             {
                 line.push_str(" [files only]");
+            }
+            println!("{}", line);
+        }
+        "json_query" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("?");
+            let mut line = format!("-- JSON: {}{}{}", C_YELLOW, query, RESET);
+            if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+                line.push_str(&format!(" (in {}{}{})", C_YELLOW, path, RESET));
             }
             println!("{}", line);
         }

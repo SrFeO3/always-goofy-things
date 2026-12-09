@@ -62,6 +62,7 @@ mod tools_calc;
 mod tools_data;
 mod tools_fuzzy;
 mod tools_git;
+mod tools_json;
 mod tools_process;
 mod tools_pymini;
 mod tools_search;
@@ -84,6 +85,14 @@ const THIRD_PARTY_LICENSES: &str =
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Hidden self-exec child for `json_query`: read the envelope from stdin and
+    // exit before any CLI parsing or LLM setup.
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(tools_json::CHILD_SUBCOMMAND))
+    {
+        return tools_json::run_child();
+    }
+
     let mut config = startup::Config::parse();
 
     // `license` subcommand: show the third-party notices and exit.
