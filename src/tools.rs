@@ -107,14 +107,12 @@ pub const ALLOW_COMMAND_LIST: &[&str] = &[
     "^ls",
     "^cat",
     "^echo",
-    "^grep",
     "^touch",
     "^which",
     "^head",
     "^tail",
     "^file",
     "^diff",
-    "^rg",
     "^cargo build",
     "^cargo check",
     "^cargo clean",
@@ -140,7 +138,7 @@ const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10MB
 
 /// Commands allowed as later stages of a `|` pipeline.
 pub const ALLOW_PIPE_COMMAND_LIST: &[&str] = &[
-    "cat", "wc", "sort", "uniq", "nl", "head", "tail", "cut", "tr", "grep", "jq",
+    "cat", "wc", "sort", "uniq", "nl", "head", "tail", "cut", "tr", "jq",
 ];
 
 /// Rejected shell metacharacters. Quotes and backslashes too, so a `|` split
@@ -150,15 +148,9 @@ const DENY_SHELL_METACHAR_LIST: &[char] = &[
 ];
 
 /// Dangerous long arguments, matched to a minimum token length so getopt_long
-/// abbreviations are also caught (`--pr` -> `--pre`, `--co` ->
-/// `--compress-program`). `--fix` is exact and makes `cargo clippy` rewrite
-/// sources, so it stays lint-only.
-const DENY_COMMAND_ARG_PREFIX_LIST: &[(&str, usize)] = &[
-    ("--pre", 4),
-    ("--pre-glob", 4),
-    ("--compress-program", 4),
-    ("--fix", 5),
-];
+/// abbreviations are also caught (`--co` -> `--compress-program`). `--fix` is
+/// exact and makes `cargo clippy` rewrite sources, so it stays lint-only.
+const DENY_COMMAND_ARG_PREFIX_LIST: &[(&str, usize)] = &[("--compress-program", 4), ("--fix", 5)];
 
 /// Programs that must never run (interactive / session-taking).
 const INTERACTIVE_COMMAND_LIST: &[&str] = &[
@@ -266,10 +258,6 @@ const ALLOW_PROGRAM_OPTIONS: &[(&str, &str, &str)] = &[
     ("ls", "1AaCdFhilnrRSt", ""),
     ("cat", "AbEnsTuv", ""),
     ("echo", "neE", ""),
-    // No `-f` (pattern file). Long options are left out; grep is going away.
-    ("grep", "ABCEFGHILPRabcdehilmnoqrsvwxz", ""),
-    // No `-f` (pattern file); `--pre`/`--pre-glob` are not allow-listed.
-    ("rg", "ABCFILSTUabcdeghilmnopqrstuvwxz0123456789", ""),
     ("touch", "acdfhmrt", ""),
     ("which", "a", "all"),
     ("head", "ncqvz0123456789", ""),
@@ -560,13 +548,22 @@ pub fn get_tool_definitions(
             "type": "function",
             "function": {
                 "name": "grep_search",
-                "description": "Search for text patterns across files in the workspace. Use this tool to locate functions, classes, symbols, or error messages before reading or editing files. This does NOT search for filenames. Results are capped; narrow the path or query for large searches.",
+                "description": "Search workspace files with a Rust (RE2-like) regular expression; no lookaround or backreferences. Respects .gitignore and skips .git, hidden files, and binary files. Use include/exclude for globs, context for surrounding lines, and fixed_strings for literal text. Set invert=true for lines that do not match.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Extended regex (`grep -E`, max 1024 bytes). Unsupported: lookarounds/flags (`(?...)`), backreferences, `\\d`/`\\w`-style escapes, POSIX `[[:...:]]` classes." },
-                        "files_with_matches": { "type": "boolean", "default": false, "description": "Return only the paths of files whose contents match (like grep -l)." },
-                        "path": { "type": "string", "description": "Directory path relative to the workspace root. If omitted, searches the entire workspace." }
+                        "query": { "type": "string", "description": "Rust regex (max 1024 bytes). With fixed_strings=true it is literal text." },
+                        "path": { "type": "string", "description": "File or directory relative to the workspace root. Defaults to the whole workspace." },
+                        "files_with_matches": { "type": "boolean", "default": false, "description": "Return only the paths of files with a match (like grep -l)." },
+                        "case_sensitive": { "type": "boolean", "default": true, "description": "Set false for a case-insensitive search." },
+                        "fixed_strings": { "type": "boolean", "default": false, "description": "Treat query as a literal string instead of a regex." },
+                        "invert": { "type": "boolean", "default": false, "description": "Return lines that do NOT match the query." },
+                        "include": { "type": "array", "items": { "type": "string" }, "description": "Workspace-relative globs to include (for example src/**/*.rs). Exclude wins on conflict." },
+                        "exclude": { "type": "array", "items": { "type": "string" }, "description": "Workspace-relative globs to exclude." },
+                        "context": { "type": "integer", "default": 0, "description": "Lines of context before and after each match (0-10)." },
+                        "limit": { "type": "integer", "default": 200, "description": "Maximum matches (or files) to return (1-1000)." },
+                        "offset": { "type": "integer", "default": 0, "description": "Matches (or files) to skip for pagination (0-10000)." },
+                        "include_hidden": { "type": "boolean", "default": false, "description": "Include hidden files and directories. .git is always excluded." }
                     },
                     "required": ["query"]
                 }
@@ -783,7 +780,7 @@ where
         "read_file" => execute_read_file_with_limit(args, context.max_result_bytes),
         "write_file" => execute_write_file(args),
         "str_replace_editor" => execute_str_replace(args),
-        "grep_search" => execute_grep_search(args).await,
+        "grep_search" => crate::tools_search::execute_grep_search(args).await,
         "list_directory" => execute_list_directory(args, context.max_result_bytes),
         "execute_bash" => execute_bash(args).await,
         "fetch_web" => execute_fetch_web(args).await,
@@ -2056,146 +2053,6 @@ fn execute_list_directory(
                 "No entries returned within the visit cap; narrow the path or loosen the filters / exclusions."
             } else {
                 "Listing too large; narrow the path."
-            }),
-        );
-    }
-    Ok(json!(result))
-}
-
-/// Execution gate for `grep -E` patterns: a shallow allow-list of literals
-/// (including Unicode), common ERE operators, and punctuation escapes.
-///
-/// This is separate from the auto-confirm policy
-/// (`reflex_literal::is_safe_grep_query`), which is narrower.
-fn is_strict_grep_pattern(query: &str) -> bool {
-    if query.is_empty() || query.len() > crate::reflex_literal::MAX_GREP_PATTERN_BYTES {
-        return false;
-    }
-
-    let bytes = query.as_bytes();
-    let mut i = 0;
-    let mut parens = 0usize;
-    let mut in_class = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            let Some(&next) = bytes.get(i + 1) else {
-                return false;
-            };
-            // Only literal escapes of punctuation; blocks \d, \w, \b, \1, \n, \x, \Q...
-            if next.is_ascii_alphanumeric() || next < 0x20 || next == 0x7F {
-                return false;
-            }
-            i += 2;
-            continue;
-        }
-        if b < 0x20 || b == 0x7F {
-            return false;
-        }
-        if in_class {
-            match b {
-                b'[' => return false, // no nested / POSIX classes
-                b']' => in_class = false,
-                _ => {}
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'[' => in_class = true,
-            b'(' => {
-                if bytes.get(i + 1) == Some(&b'?') {
-                    return false;
-                }
-                parens += 1;
-            }
-            b')' => {
-                if parens == 0 {
-                    return false;
-                }
-                parens -= 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    !in_class && parens == 0
-}
-
-async fn execute_grep_search(args: &serde_json::Value) -> Result<serde_json::Value> {
-    let query = args["query"]
-        .as_str()
-        .ok_or_else(|| anyhow!("[MISSING_PARAMETER] query is required"))?;
-    if !is_strict_grep_pattern(query) {
-        return Err(anyhow!("[INVALID_QUERY] query is empty or unsupported."));
-    }
-    let search_path = args["path"].as_str().unwrap_or(".");
-    let files_with_matches = args["files_with_matches"].as_bool().unwrap_or(false);
-
-    // `-l` lists one path per matching file; `-n` returns path:line:text.
-    // `-e` / `--` keep user input out of grep's option parsing. Failures are
-    // collapsed to a generic error so the LLM gets no stderr or path details.
-    let mode = if files_with_matches { "-rlE" } else { "-rnE" };
-    let output =
-        crate::tools_process::run_captured("grep", &[mode, "-e", query, "--", search_path], "GREP")
-            .await
-            .map_err(|_| anyhow!("[GREP_FAILED] search failed."))?;
-    // Exit 2 also happens when some files are unreadable but others matched, so
-    // keep whatever was printed and fail only when no usable output exists.
-    if output.signal.is_some() || (output.exit_code > 1 && output.stdout.trim().is_empty()) {
-        return Err(anyhow!("[GREP_FAILED] search failed."));
-    }
-
-    // Exit code 1 means "no matches" (not an error); output is parsed below.
-    // The cap keeps the tail; drop the first (possibly partial) line.
-    let stdout = if output.stdout_truncated {
-        output.stdout.split_once('\n').map_or("", |(_, rest)| rest)
-    } else {
-        output.stdout.as_str()
-    };
-
-    let mut result = serde_json::Map::new();
-    if files_with_matches {
-        let mut files: Vec<&str> = stdout.lines().filter(|line| !line.is_empty()).collect();
-        files.sort_unstable();
-        files.dedup();
-        let total_files = files.len();
-        result.insert("files".to_string(), json!(files));
-        result.insert("total_files".to_string(), json!(total_files));
-    } else {
-        let mut matches = Vec::new();
-        for line in stdout.lines() {
-            let parts: Vec<&str> = line.splitn(3, ':').collect();
-            if parts.len() == 3
-                && let Ok(line_num) = parts[1].parse::<usize>()
-            {
-                matches.push(json!({
-                    "path": parts[0],
-                    "line": line_num,
-                    "text": parts[2]
-                }));
-            }
-        }
-        let total_matches = matches.len();
-        result.insert("matches".to_string(), json!(matches));
-        result.insert("total_matches".to_string(), json!(total_matches));
-    }
-    result.insert("truncated".to_string(), json!(output.stdout_truncated));
-    if output.stdout_truncated {
-        // Exact byte count discarded by the cap (lower bound on drain abort).
-        result.insert(
-            "output_bytes_omitted".to_string(),
-            json!(output.stdout_omitted),
-        );
-        let cap = crate::tools_process::tool_limits().max_output_bytes;
-        result.insert(
-            "hint".to_string(),
-            json!(if cap == 0 {
-                "Results were cut short; narrow the path or query.".to_string()
-            } else {
-                format!(
-                    "Results capped at {cap} bytes; narrow the path or query, or raise --max-tool-result-bytes."
-                )
             }),
         );
     }

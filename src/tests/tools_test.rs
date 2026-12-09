@@ -7,6 +7,10 @@ fn execute_str_replace(args: &serde_json::Value) -> anyhow::Result<serde_json::V
     super::execute_str_replace(args)
 }
 
+async fn execute_grep_search(args: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    crate::tools_search::execute_grep_search(args).await
+}
+
 fn tool_context<F>(is_enabled: F) -> ToolExecutionContext<'static, F>
 where
     F: Fn(&str) -> bool,
@@ -1074,111 +1078,47 @@ async fn test_grep_search_errors_are_generic() {
     assert!(!err.contains(&missing), "must not leak the path: {err}");
 }
 
-#[test]
-fn test_is_strict_grep_pattern_allow_list() {
-    for ok in [
-        "foo",
-        "foo.*bar",
-        "^fn main\\(",
-        "a|b",
-        "[a-z]+",
-        "日本語",
-        "--verbose",
-        "a{2,3}",
-        "foo\\.bar",
-        "a\\[b\\]",
-        "a\\*b",
-    ] {
-        assert!(super::is_strict_grep_pattern(ok), "should allow: {ok}");
-    }
-
-    for bad in [
-        "",
-        "(?=foo)",
-        "(?:foo)",
-        "(?i)foo",
-        "\\1",
-        "\\d+",
-        "\\w",
-        "\\bfoo",
-        "[[:alpha:]]",
-        "foo\nbar",
-        "foo\tbar",
-        "[abc",
-        "(abc",
-        "abc)",
-        "\\",
-        "a\\",
-        "a\\nb",
-    ] {
-        assert!(
-            !super::is_strict_grep_pattern(bad),
-            "should reject: {bad:?}"
-        );
-    }
-    assert!(!super::is_strict_grep_pattern(
-        &"a".repeat(crate::reflex_literal::MAX_GREP_PATTERN_BYTES + 1)
-    ));
-}
-
-#[test]
-fn test_safe_grep_query_implies_strict_pattern() {
-    for q in [
-        "abc",
-        "--verbose",
-        "^abc$",
-        "some query",
-        "日本語",
-        "a-b_c",
-        "   ",
-    ] {
-        assert!(
-            crate::reflex_literal::is_safe_grep_query(q),
-            "reflex-safe: {q:?}"
-        );
-        assert!(super::is_strict_grep_pattern(q), "strict: {q:?}");
-    }
-    let long = "a".repeat(crate::reflex_literal::MAX_GREP_PATTERN_BYTES + 1);
-    assert!(!crate::reflex_literal::is_safe_grep_query(&long));
-    assert!(!super::is_strict_grep_pattern(&long));
-}
-
 #[tokio::test]
-async fn test_grep_search_large_output_reports_truncated() {
-    // Backed by more than the default output cap (128 KiB; the test binary
-    // never overrides ToolLimits) so the tail is kept and the result must
-    // say truncated = true instead of silently dropping the head.
-    let path = get_temp_path("grep_trunc");
+async fn test_grep_search_paginates_large_results() {
+    let path = get_temp_path("grep_page");
     fs::create_dir_all(&path).unwrap();
     let data_file = path.join("data.txt");
-    let mut big = String::with_capacity(1_300_000);
-    for i in 0..30_000 {
+    let mut big = String::with_capacity(20_000);
+    for i in 0..1000 {
         big.push_str(&format!("match_line_{:06}\n", i));
     }
     fs::write(&data_file, &big).unwrap();
 
-    // Search a directory so grep emits `path:linenum:text` lines that the
-    // tool parses deterministically.
-    let res =
-        execute_grep_search(&json!({ "query": "match_line_", "path": path.to_str().unwrap() }))
-            .await
-            .unwrap();
-    assert_eq!(res["truncated"], true);
-    let omitted = res["output_bytes_omitted"].as_u64().unwrap();
-    assert!(omitted > 0, "omitted byte count must be reported");
+    let page = execute_grep_search(&json!({
+        "query": "match_line_",
+        "path": path.to_str().unwrap(),
+        "limit": 10
+    }))
+    .await
+    .unwrap();
+    assert_eq!(page["truncated"], true);
+    assert_eq!(page["total_matches"], 10);
+    assert_eq!(page["next_offset"], 10);
+    assert_eq!(page["matches"].as_array().unwrap().len(), 10);
     assert!(
-        res["hint"]
-            .as_str()
+        page["truncated_reasons"]
+            .as_array()
             .unwrap()
-            .contains("--max-tool-result-bytes"),
-        "truncation must tell the model how to narrow or raise the cap: {}",
-        res["hint"]
+            .iter()
+            .any(|r| r == "match_limit")
     );
-    let matches = res["matches"].as_array().unwrap();
-    assert!(
-        !matches.is_empty(),
-        "tail must still yield complete match lines"
-    );
+
+    // The continuation cursor resumes after the previous page.
+    let next = execute_grep_search(&json!({
+        "query": "match_line_",
+        "path": path.to_str().unwrap(),
+        "limit": 10,
+        "offset": 10
+    }))
+    .await
+    .unwrap();
+    assert_eq!(next["matches"].as_array().unwrap().len(), 10);
+    assert_eq!(next["matches"][0]["line"], 11);
 
     fs::remove_dir_all(path).ok();
 }
@@ -1205,8 +1145,6 @@ async fn test_execute_bash_security() {
 #[test]
 fn test_is_denied_command() {
     for denied in [
-        "rg --pre rm foo",
-        "rg --pre=rm foo",
         "sort --compress-program=bash",
         "sort --compress-prog=bash",
         "sort --co=bash",
@@ -1216,12 +1154,7 @@ fn test_is_denied_command() {
     }
 
     // Legitimate flags that merely share a prefix must not be rejected.
-    for allowed in [
-        "grep --text src/tools.rs",
-        "rg --pretty",
-        "sort -n",
-        "cargo clippy --fixable",
-    ] {
+    for allowed in ["sort -n", "cargo clippy --fixable"] {
         assert!(
             !super::is_denied_command(allowed),
             "should allow: {allowed}"
@@ -1276,7 +1209,14 @@ fn metadata_and_rev_parse_are_rejected() {
 
 #[tokio::test]
 async fn removed_commands_are_rejected_by_execute_bash() {
-    for cmd in ["cargo metadata --no-deps", "git rev-parse --show-toplevel"] {
+    for cmd in [
+        "cargo metadata --no-deps",
+        "git rev-parse --show-toplevel",
+        "grep -rn token src",
+        "rg token src",
+        "rg --files",
+        "echo x | grep x",
+    ] {
         let err = execute_bash(&json!({ "command": cmd })).await.unwrap_err();
         assert!(
             err.to_string().contains("BASH_NOT_WHITELISTED"),
@@ -1328,10 +1268,6 @@ fn options_outside_the_program_allow_list_are_rejected() {
         "diff -l a b",
         "diff --paginate a b",
         "diff -X tmp/list a b",
-        // grep/rg pattern-file readers.
-        "grep -f tmp/patterns .",
-        "rg -f tmp/patterns .",
-        "rg --files",
         "ls --color=always",
     ] {
         assert!(program_args_guard(denied).is_err(), "must reject: {denied}");
@@ -1368,9 +1304,6 @@ fn options_outside_the_program_allow_list_are_rejected() {
         "head -n 5 src/tools.rs",
         "head -5 src/tools.rs",
         "tail -n 3 src/tools.rs",
-        "grep -rn E src",
-        "grep -c E src/tools.rs",
-        "rg -n E src",
         "diff -u a b",
         "diff -U3 a b",
         "sort -n",
@@ -1402,7 +1335,6 @@ async fn file_list_options_are_rejected_by_execute_bash() {
         "echo x | sort --files0-from=tmp/list",
         "jq --rawfile x tmp/list .",
         "diff -l a b",
-        "rg --files",
     ] {
         let err = execute_bash(&json!({ "command": cmd })).await.unwrap_err();
         assert!(
@@ -1469,6 +1401,7 @@ async fn test_execute_bash_rejects_shell_syntax() {
         "find . -delete",
         "rg --pre rm foo",
         "rg --pre-glob=*.rs rm foo",
+        "echo x | grep x",
         "echo x | sort --co=bash",
         "echo x | sort --compress-program=bash",
         "echo x | sort --compress-prog=bash",

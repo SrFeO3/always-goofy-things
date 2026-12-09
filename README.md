@@ -16,7 +16,7 @@ To demonstrate the core mechanics of iterative LLM function-calling, this lightw
 ## Requirements
 - **Rust**: Latest stable toolchain, plus a C compiler for the native dependencies (`aws-lc-sys`; `monty` via `psm`).
 - **Backend**: Ollama, OpenAI (Chat Completions / Responses), or Anthropic-compatible API.
-- **Execution Environment**: System tools and network capabilities required for tool execution, such as bash, grep, and web fetching.
+- **Execution Environment**: System tools and network capabilities required for tool execution, such as bash and web fetching.
 
 ## Quick Start
 

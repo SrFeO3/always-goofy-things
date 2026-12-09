@@ -1,11 +1,12 @@
 //! Tests for `src/reflex_literal.rs`: the literal-matching safety filters used
 //! by `--unsafe-reflex` auto-confirmation.
 //!
-//! Focus: `is_safe_grep_query` - Japanese (hiragana / katakana / kanji) queries
-//! must be accepted so `grep_search` works on Japanese documents, while shell
-//! metacharacters, regex metacharacters, control characters, quotes, and
-//! non-covered scripts must still be rejected. Also locks the safety
-//! invariants of `is_safe_subpath`.
+//! Focus: `is_safe_grep_query` now shares the in-process `grep_search`
+//! validator. Any syntactically valid Rust regex (including `\d`, `(?i)`, and
+//! Japanese literals) is accepted; shell metacharacters are ordinary regex
+//! characters, so they are safe because no shell or child process is used.
+//! Control characters, `\n`/`\r` escapes, and inline `s` flags stay rejected.
+//! Also locks the safety invariants of `is_safe_subpath`.
 
 use super::*;
 
@@ -14,117 +15,134 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 #[test]
-fn ascii_queries_are_allowed() {
-    assert!(is_safe_grep_query("abc"));
-    assert!(is_safe_grep_query("ABC_123 -"));
-    assert!(is_safe_grep_query("some query"));
+fn ascii_and_regex_queries_are_allowed() {
+    for q in [
+        "abc",
+        "ABC_123 -",
+        "some query",
+        "a|b",
+        "[a-z]+",
+        "a.b",
+        "foo.*bar",
+        "^fn main\\(",
+        "\\d+",
+        "\\w",
+        "\\bfoo",
+        "(?i)foo",
+        "[[:alpha:]]",
+        "^foo$",
+        "日本語",
+    ] {
+        assert!(is_safe_grep_query(q), "should allow {q:?}");
+    }
 }
 
 #[test]
-fn japanese_hiragana_are_allowed() {
-    assert!(is_safe_grep_query("よ"));
-    assert!(is_safe_grep_query("ひらがな"));
-}
-
-#[test]
-fn japanese_katakana_are_allowed() {
-    assert!(is_safe_grep_query("モニタリング"));
-    assert!(is_safe_grep_query("モニト"));
-}
-
-#[test]
-fn japanese_kanji_are_allowed() {
-    assert!(is_safe_grep_query("必須"));
-    assert!(is_safe_grep_query("株式会社"));
+fn japanese_queries_are_allowed() {
+    for q in ["よ", "ひらがな", "モニタリング", "必須", "株式会社"] {
+        assert!(is_safe_grep_query(q), "should allow {q:?}");
+    }
 }
 
 #[test]
 fn mixed_ascii_and_japanese_are_allowed() {
-    // These are literal queries from the qwen3.8 test logs that were denied
-    // before the Japanese ranges were added.
-    assert!(is_safe_grep_query("クラウドService"));
-    assert!(is_safe_grep_query("Service受領"));
-    assert!(is_safe_grep_query("モodel"));
-    assert!(is_safe_grep_query("股 式"));
-    assert!(is_safe_grep_query("must-例"));
+    for q in [
+        "クラウドService",
+        "Service受領",
+        "モodel",
+        "股 式",
+        "must-例",
+    ] {
+        assert!(is_safe_grep_query(q), "should allow {q:?}");
+    }
 }
 
 #[test]
-fn leading_caret_and_trailing_dollar_are_stripped() {
-    assert!(is_safe_grep_query("^foo"));
-    assert!(is_safe_grep_query("foo$"));
-    assert!(is_safe_grep_query("^foo$"));
+fn shell_and_regex_punctuation_are_allowed() {
+    // These are ordinary regex characters now that matching is in-process.
+    for q in [
+        "a; rm -rf",
+        "a|b",
+        "a&b",
+        "a>b",
+        "a<b",
+        "$HOME",
+        "(a|b)",
+        "a*b",
+        "a+b",
+        "a?b",
+        "\"",
+        "'",
+        "a\"b",
+        "a'b",
+        "§",
+        "##",
+        ":",
+        ";",
+        "@",
+        "%",
+        "!",
+        "..",
+        "../etc",
+        "./x",
+    ] {
+        assert!(is_safe_grep_query(q), "should allow {q:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------
-// is_safe_grep_query: rejected (malicious / unsafe / not covered)
+// is_safe_grep_query: rejected
 // ---------------------------------------------------------------------------
 
 #[test]
 fn empty_query_is_rejected() {
     assert!(!is_safe_grep_query(""));
-    // A lone "^" / "$" strips down to empty.
-    assert!(!is_safe_grep_query("^"));
-    assert!(!is_safe_grep_query("$"));
 }
 
 #[test]
-fn shell_metacharacters_are_rejected() {
+fn control_characters_are_rejected() {
+    for q in ["a\nb", "a\tb", "a\rb"] {
+        assert!(!is_safe_grep_query(q), "should reject {q:?}");
+    }
+}
+
+#[test]
+fn newline_escapes_are_rejected() {
+    for q in ["a\\nb", "a\\rb"] {
+        assert!(!is_safe_grep_query(q), "should reject {q:?}");
+    }
+}
+
+#[test]
+fn dot_matches_newline_flag_is_rejected() {
+    for q in ["(?s)", "(?-s)", "(?is)foo", "(?s:.)"] {
+        assert!(!is_safe_grep_query(q), "should reject {q:?}");
+    }
+}
+
+#[test]
+fn unsupported_or_invalid_regex_is_rejected() {
     for q in [
-        "a; rm -rf", // command separator
-        "a|b",       // pipe
-        "a&b",       // background / AND
-        "a>b",       // redirect out
-        "a<b",       // redirect in
-        "$(ls)",     // command substitution
-        "`ls`",      // backticks
-        "$HOME",     // environment variable
-        "a\nb",      // newline
-        "a\tb",      // tab
+        "(?=foo)", // lookahead
+        "(?!foo)", // negative lookahead
+        "\\1",     // backreference
+        "[abc",    // unclosed class
+        "(abc",    // unclosed group
+        "abc)",    // unmatched close
+        "\\",      // trailing escape
+        "a\\",     // trailing escape
     ] {
-        assert!(!is_safe_grep_query(q), "should reject {:?}", q);
+        assert!(!is_safe_grep_query(q), "should reject {q:?}");
     }
 }
 
 #[test]
-fn regex_metacharacters_are_rejected() {
-    for q in [
-        "(a|b)", // group + alternation
-        "[a-z]", // character class
-        "{a,b}", // repetition
-        "a*b",   // star
-        "a+b",   // plus
-        "a?b",   // question
-        "a.b",   // any character
-        "a\\b",  // escape
-        "a^b",   // interior caret
-        "a$b",   // interior dollar
-    ] {
-        assert!(!is_safe_grep_query(q), "should reject {:?}", q);
-    }
-}
-
-#[test]
-fn quotes_and_punctuation_are_rejected() {
-    for q in ["\"", "'", "a\"b", "a'b", "§", "##", ":", ";", "@", "%", "!"] {
-        assert!(!is_safe_grep_query(q), "should reject {:?}", q);
-    }
-}
-
-#[test]
-fn path_traversal_like_queries_are_rejected() {
-    for q in ["..", "../etc", "./x", "a/../b"] {
-        assert!(!is_safe_grep_query(q), "should reject {:?}", q);
-    }
-}
-
-#[test]
-fn non_covered_scripts_are_rejected() {
-    // Hangul, Cyrillic, CJK Extension B (U+20BB7), CJK Compatibility
-    // Ideograph (U+F902): all outside the allowed Japanese ranges.
-    for q in ["한", "привет", "𠮷", "車"] {
-        assert!(!is_safe_grep_query(q), "should reject {:?}", q);
-    }
+fn query_length_is_capped() {
+    assert!(is_safe_grep_query(&"a".repeat(MAX_GREP_PATTERN_BYTES)));
+    assert!(!is_safe_grep_query(&"a".repeat(MAX_GREP_PATTERN_BYTES + 1)));
+    assert!(!is_safe_grep_query(
+        &"あ".repeat(MAX_GREP_PATTERN_BYTES / 3 + 1)
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -162,7 +180,7 @@ fn subpath_rejects_traversal_absolute_and_home() {
         "a//b",          // double slash
         "~",             // home expansion
     ] {
-        assert!(!is_safe_subpath(p), "should reject {:?}", p);
+        assert!(!is_safe_subpath(p), "should reject {p:?}");
     }
 }
 
@@ -170,13 +188,4 @@ fn subpath_rejects_traversal_absolute_and_home() {
 fn subpath_rejects_trailing_slash() {
     // `list_directory artifacts/` is rejected by the subpath rule.
     assert!(!is_safe_subpath("artifacts/"));
-}
-
-#[test]
-fn query_length_is_capped() {
-    assert!(is_safe_grep_query(&"a".repeat(MAX_GREP_PATTERN_BYTES)));
-    assert!(!is_safe_grep_query(&"a".repeat(MAX_GREP_PATTERN_BYTES + 1)));
-    assert!(!is_safe_grep_query(
-        &"あ".repeat(MAX_GREP_PATTERN_BYTES / 3 + 1)
-    ));
 }

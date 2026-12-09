@@ -64,6 +64,7 @@ mod tools_fuzzy;
 mod tools_git;
 mod tools_process;
 mod tools_pymini;
+mod tools_search;
 
 use attach::AttachedFile;
 use compat_provider::LlmProvider;

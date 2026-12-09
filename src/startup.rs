@@ -468,8 +468,9 @@ fn base_system_sections(
     }
     if is_enabled("grep_search") {
         retrieval_names.push("grep_search");
-        retrieval_lines
-            .push("- grep_search: Search for text patterns across workspace files to locate code.");
+        retrieval_lines.push(
+            "- grep_search: Search workspace files with a Rust regex; respects .gitignore, skips .git/hidden/binary, and supports include/exclude globs, context lines, case_sensitive, fixed_strings, invert, and limit/offset paging.",
+        );
     }
     if is_enabled("fetch_web") {
         retrieval_names.push("fetch_web");

@@ -74,8 +74,20 @@ pub fn auto_confirm(name: &str, args: &serde_json::Value) -> (bool, Option<Strin
                 None => return (false, None),
             };
 
+            // Literal queries are validated as text; only raw control
+            // characters can make them unsafe.
+            let fixed = obj
+                .get("fixed_strings")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let query_ok = if fixed {
+                crate::tools_search::validate_query(&query, true).is_ok()
+            } else {
+                is_safe_grep_query(&query)
+            };
+
             if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
-                if is_safe_grep_query(&query) && is_safe_subpath(path) {
+                if query_ok && is_safe_subpath(path) {
                     (
                         true,
                         Some(format!(
@@ -87,7 +99,7 @@ pub fn auto_confirm(name: &str, args: &serde_json::Value) -> (bool, Option<Strin
                     (false, None)
                 }
             } else {
-                if is_safe_grep_query(&query) {
+                if query_ok {
                     (true, Some(format!("A reasonably quiet query: {}", query)))
                 } else {
                     (false, None)

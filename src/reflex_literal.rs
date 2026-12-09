@@ -92,38 +92,11 @@ pub fn is_safe_url(url: &str) -> bool {
 /// Shared byte cap for grep patterns (auto-confirm and execution gates).
 pub(crate) const MAX_GREP_PATTERN_BYTES: usize = 1024;
 
-/// Validates a safe grep query string by restricting input to ASCII alphanumerics, `_`, `-`, ` ` (max `MAX_GREP_PATTERN_BYTES`).
+/// Validates a grep query for auto-confirmation. Shares the execution
+/// validator, so a query accepted here is also accepted by `grep_search`
+/// (in-process matching; no shell is involved).
 pub fn is_safe_grep_query(query: &str) -> bool {
-    if query.is_empty() || query.len() > MAX_GREP_PATTERN_BYTES {
-        return false;
-    }
-
-    let mut query = query;
-
-    if let Some(stripped) = query.strip_prefix('^') {
-        query = stripped;
-    }
-
-    if let Some(stripped) = query.strip_suffix('$') {
-        query = stripped;
-    }
-
-    if query.is_empty() {
-        return false;
-    }
-
-    query.chars().all(|c| {
-        c.is_ascii_alphanumeric()
-            || c == '_'
-            || c == '-'
-            || c == ' '
-            || matches!(
-                c,
-                '\u{3040}'..='\u{309F}'       // Japanese Hiragana
-                    | '\u{30A0}'..='\u{30FF}' // Japanese Katakana
-                    | '\u{4E00}'..='\u{9FAF}' // CJK Unified Ideographs (Japanese Kanji)
-            )
-    })
+    crate::tools_search::validate_query(query, false).is_ok()
 }
 
 /// Validates a safe subpath by restricting input to ASCII alphanumerics, `_`, `-`, `/`, `.`, and an optional leading `./`.

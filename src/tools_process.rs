@@ -1,4 +1,4 @@
-//! Child-process execution for tools (bash / grep).
+//! Child-process execution for tools (bash).
 //!
 //! Separates how tool child processes are run (scrubbed environment,
 //! bounded output, wall-clock timeout, signal-kill reporting) from the
@@ -15,7 +15,7 @@ use anyhow::{Context, Result, anyhow};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command as TokioCommand;
 
-/// Tool execution limits for child processes (bash / grep).
+/// Tool execution limits for child processes (bash).
 #[derive(Clone, Copy)]
 pub struct ToolLimits {
     /// Hard cap (bytes) per output stream; `0` = unlimited.

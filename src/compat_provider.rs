@@ -808,6 +808,10 @@ fn render_tool_text(result: &Value, tool_name: &str) -> Option<String> {
                 if truncated {
                     text.push_str(" (truncated; narrow the query or scope the path)");
                 }
+                if let Some(hint) = result.get("hint").and_then(|v| v.as_str()) {
+                    text.push('\n');
+                    text.push_str(hint);
+                }
                 return Some(text);
             }
             let matches = result.get("matches").and_then(|v| v.as_array())?;
@@ -828,6 +832,10 @@ fn render_tool_text(result: &Value, tool_name: &str) -> Option<String> {
             text.push_str(&format!("\u{2192} {} matches", matches.len()));
             if truncated {
                 text.push_str(" (truncated; narrow the query or scope the path)");
+            }
+            if let Some(hint) = result.get("hint").and_then(|v| v.as_str()) {
+                text.push('\n');
+                text.push_str(hint);
             }
             Some(text)
         }
