@@ -1,4 +1,4 @@
-//! Job runner — the outer loop.
+//! Job runner - the outer loop.
 //!
 //! Runs one task at a time: enumerate, fresh session, verify, record.
 //! Retries failed tasks fresh; warnings proceed; interruptions stop resumable.

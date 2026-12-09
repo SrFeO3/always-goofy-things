@@ -126,7 +126,7 @@ fn sanitize_query(query: &str) -> Result<()> {
                 s = rest[nl + 1..].to_string();
                 continue;
             }
-            // Entire remainder is a single-line comment → empty query
+            // Entire remainder is a single-line comment -> empty query
             bail!(
                 "[DB_READONLY_VIOLATION] Query contains only comments. Write operations are not allowed. \
                  Only SELECT/SHOW/DESCRIBE/EXPLAIN are permitted."

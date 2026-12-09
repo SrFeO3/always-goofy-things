@@ -1,4 +1,4 @@
-//! Session contract and runner — the inner unit.
+//! Session contract and runner - the inner unit.
 //!
 //! `run_session` runs one fresh `Session`: a new message history, per-session
 //! tool narrowing, and final-message condense. `SessionSpec`/`SessionOutcome`

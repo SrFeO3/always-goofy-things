@@ -901,7 +901,7 @@ pub(crate) fn build_kb_insert_def() -> Value {
                     },
                     "claims": {
                         "type": "array",
-                        "description": "Claims/facts to insert. Item fields (all TOP-LEVEL, not nested): predicate (required); subject_id (UUID) OR subject_ref (local ref) OR subject_value (JSON object for an unextracted subject) — one is required; object_id / object_ref / object_value (optional, same forms); modality (optional, default assertion: fact/assertion/hypothesis/prediction/possibility/requirement/recommendation/opinion); polarity (optional: positive/negative); confidence (optional 0..1); attributes (optional object); ref (required so evidence can target this item).",
+                        "description": "Claims/facts to insert. Item fields (all TOP-LEVEL, not nested): predicate (required); subject_id (UUID) OR subject_ref (local ref) OR subject_value (JSON object for an unextracted subject) - one is required; object_id / object_ref / object_value (optional, same forms); modality (optional, default assertion: fact/assertion/hypothesis/prediction/possibility/requirement/recommendation/opinion); polarity (optional: positive/negative); confidence (optional 0..1); attributes (optional object); ref (required so evidence can target this item).",
                         "items": { "type": "object" }
                     },
                     "relations": {
