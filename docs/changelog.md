@@ -49,3 +49,6 @@ Small efficiency work for lean & explicit operation: bash allow-list additions, 
 
 ## v0.9.11 (2026-12 early) - paragraph-only KB units
 KB stores paragraphs only (document-wide positions, page in metadata); evidence is re-anchored from `matched_text`, and extraction gets `document_id` plus a per-chunk turn budget.
+
+## v0.10.0 (2026-12 early) - fine-grained permissions, user settings and logs
+Per-tool capability grants (`--unsafe-grant-*`; `r`/`w`/`x`, each denied, confirmed, or automatic) replace the reflex and auto-confirm flags, and a new `execute_dev_command` runs fixed-argv build / test / lint commands (bash drops cargo / rustdoc / rustc). Settings move to `config.toml`, and state and logs to XDG directories. BREAKING: the approval flags and `SESSION_DATA_DIR` / `--kb-dir` / `KB_DIR` are removed (no migration).

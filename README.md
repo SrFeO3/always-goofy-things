@@ -1,6 +1,6 @@
 # Always-Goofy-Things
 
-To demonstrate the core mechanics of iterative LLM function-calling, this lightweight, experimental CLI application showcases a lean and explicit workflow for AI-assisted software development and investigation beyond code. It interacts with LLMs to reason about tasks, executes system tools with user confirmation when needed, and processes long todo lists sequentially in an outer loop, spawning a fresh LLM instance for each task.
+To demonstrate the core mechanics of iterative LLM function-calling, this lightweight, experimental CLI application offers a lean and explicit workflow for AI-assisted software development and research beyond code. It interacts with LLMs to reason about tasks, executes system tools under fine-grained, permissioned autonomy (confirm or automatic), and processes long todo lists sequentially in an outer loop, spawning a fresh LLM session per task.
 
 > [!CAUTION]
 > **Experimental Implementation**: AI unpredictability and bugs may cause unexpected behavior.
@@ -8,9 +8,8 @@ To demonstrate the core mechanics of iterative LLM function-calling, this lightw
 > **Billing Alert**: AI reasoning loops or oversized contexts can rapidly spike API costs. Monitor closely.
 
 ## Features
-- **Tool-Augmented Iteration**: Automatically calls tools such as file I/O, search, JSON querying, bash execution, and web fetching.
-- **Todo Outer Loop**: Sequentially processes long todo lists, spawning a fresh LLM session per task (static plan or AI-driven replan).
-- **Open Standards & Safety**: Supports Ollama, OpenAI (Chat Completions / Responses), and Anthropic-compatible APIs with streaming reasoning; tool execution can choose between user confirmation and unsafe auto-approval.
+- **Tool-Augmented Iteration**: Interleaves LLM calls with local computer operations; results feed back into the next call. Long work is split into a sequence of tasks, each in a fresh LLM session, and the LLM replans on its own between them to see it through.
+- **Open Standards & User-Controlled Safety**: Supports Ollama, OpenAI (Chat Completions / Responses), and Anthropic-compatible APIs with streaming reasoning; each tool family accepts an `r`/`w`/`x` grant the user sets (deny, confirm, or automatic per capability).
 - **Local KB (`--features kb`)**: an optional local document library you can search and analyze with the AI. See [docs/kb.md](docs/kb.md).
 
 ## Requirements
