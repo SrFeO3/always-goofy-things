@@ -1142,11 +1142,11 @@ async fn test_grep_search_paginates_large_results() {
 #[tokio::test]
 async fn test_execute_bash_security() {
     // Test an allowed command from the whitelist (no quotes: they are rejected).
-    let res = execute_bash(&json!({ "command": "cargo --version" }))
+    let res = execute_bash(&json!({ "command": "file Cargo.toml" }))
         .await
         .unwrap();
     assert_eq!(res["exit_code"], 0);
-    assert!(res["stdout"].as_str().unwrap().contains("cargo"));
+    assert!(res["stdout"].as_str().unwrap().contains("Cargo.toml"));
 
     // Test a command blocked by the security whitelist
     let res = execute_bash(&json!({ "command": "rm -rf /tmp/some_non_existent_file" })).await;
@@ -1159,41 +1159,19 @@ async fn test_execute_bash_security() {
 }
 
 #[test]
-fn test_is_denied_command() {
-    for denied in ["cargo clippy --fix", "cargo clippy --fix=all"] {
-        assert!(super::is_denied_command(denied), "should deny: {denied}");
-    }
-
-    // Legitimate flags that merely share a prefix must not be rejected.
-    for allowed in ["cargo clippy", "cargo clippy --fixable"] {
-        assert!(
-            !super::is_denied_command(allowed),
-            "should allow: {allowed}"
-        );
-    }
-}
-
-#[test]
-fn cargo_fmt_forms_are_allowed() {
-    // Bare `cargo fmt` rewrites files; allowed here by policy (exact-form
-    // auto-confirm under --unsafe-reflex, prompt otherwise).
+fn cargo_is_not_whitelisted_for_bash() {
+    // Cargo and the Rust toolchain moved to execute_dev_command (fixed argv),
+    // so bash must no longer run them.
     for cmd in [
+        "cargo build",
         "cargo fmt",
-        "cargo fmt --check",
-        "cargo fmt -- --check",
-        "cargo fmt --all",
+        "cargo test",
+        "cargo clippy",
+        "cargo --version",
+        "rustdoc src/lib.rs",
+        "rustc --version",
     ] {
-        assert!(super::is_allowed_command(cmd), "must accept {cmd}");
-    }
-}
-
-#[tokio::test]
-async fn cargo_fmt_check_forms_pass_the_gate() {
-    // Read-only forms are safe to run end-to-end. Bare `cargo fmt` is
-    // intentionally not executed here (it would rewrite the repo).
-    for cmd in ["cargo fmt --check", "cargo fmt -- --check"] {
-        let res = execute_bash(&json!({ "command": cmd })).await;
-        assert!(res.is_ok(), "{cmd} must pass the gate");
+        assert!(!super::is_allowed_command(cmd), "must not allow {cmd}");
     }
 }
 
@@ -1297,22 +1275,15 @@ async fn clippy_fix_is_rejected_by_execute_bash() {
 }
 
 #[test]
-fn clippy_fix_is_denied_by_arg_list() {
-    // clippy: `--fix` is blocked by the shared arg deny-list.
+fn replaced_commands_do_not_reappear() {
+    // The tools that replaced these programs own them now.
     for cmd in [
-        "cargo clippy --fix",
-        "cargo clippy --fix --allow-dirty",
-        "cargo clippy --fix=all",
-        "cargo clippy -- --fix",
+        "cargo metadata --no-deps",
+        "git rev-parse --show-toplevel",
+        "grep -rn token src",
+        "rg token src",
     ] {
-        assert!(super::is_denied_command(cmd), "must deny {cmd}");
-    }
-    for cmd in [
-        "cargo clippy",
-        "cargo clippy -- -D warnings",
-        "cargo clippy --all-targets",
-    ] {
-        assert!(!super::is_denied_command(cmd), "must allow {cmd}");
+        assert!(!super::is_allowed_command(cmd), "must not allow {cmd}");
     }
 }
 
@@ -1465,11 +1436,11 @@ async fn test_execute_bash_env_scrubbed() {
     );
 
     // Control: PATH is still passed through, so ordinary commands work.
-    let res = execute_bash(&json!({ "command": "cargo --version" }))
+    let res = execute_bash(&json!({ "command": "file Cargo.toml" }))
         .await
         .unwrap();
     assert_eq!(res["exit_code"], 0);
-    assert!(res["stdout"].as_str().unwrap().contains("cargo"));
+    assert!(res["stdout"].as_str().unwrap().contains("Cargo.toml"));
     assert_eq!(res["signal"], serde_json::Value::Null);
 }
 

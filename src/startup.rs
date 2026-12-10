@@ -522,6 +522,7 @@ impl Config {
         for grant in &config.grant_dev {
             config::validate_dev_profile(&store, &grant.profile)?;
         }
+        crate::tools_dev::resolve(&store, &config.grant_dev)?;
 
         let mut origins = BTreeMap::new();
         for spec in config::KEYS {
@@ -569,7 +570,7 @@ pub fn system_message(config: &Config) -> crate::model::Message {
 /// intentional when tools are disabled.
 /// - ## 1 / ## 3: always present
 /// - ## 2: umbrella for tool sections, present only when at least one tool
-///   is enabled; ## 2-1 ... ## 2-5 are the fixed tool categories
+///   is enabled; ## 2-1 ... ## 2-7 are the fixed tool categories
 /// - ## 4: Todo Context (appended by the todo-mode builders)
 fn base_system_sections(
     is_enabled: impl Fn(&str) -> bool,
@@ -738,6 +739,16 @@ fn base_system_sections(
         ));
     }
 
+    if is_enabled("execute_dev_command") {
+        tool_sections.push(
+            "## 2-7. Development Commands (execute_dev_command)\n\
+             - Prefer execute_dev_command over execute_bash for build, test, lint, and format.\n\
+             - Each action runs a fixed argv chosen by the user; there are no extra options or shell syntax.\n\
+             - Set `post_process` to filter one output stream instead of returning large output."
+                .to_string(),
+        );
+    }
+
     if !tool_sections.is_empty() {
         sections.push(format!(
             "## 2. Tools (your interface to the workspace and the outside world)\n{}",
@@ -826,6 +837,7 @@ pub(crate) const TODO_EXEC_TOOLS: &[&str] = &[
     "text_inspect",
     "fetch_web",
     "execute_bash",
+    "execute_dev_command",
     "calc",
     "mini_python_interpreter",
     "repo_status",
@@ -929,15 +941,15 @@ pub fn print_startup_info(
     if !config.grant_dev.is_empty() {
         println!(
             "  grant-dev          : {}",
-            config
-                .grant_dev
-                .iter()
-                .map(|grant| grant.to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
+            crate::tools_dev::summary_text()
         );
+        if !crate::tools_dev::enabled() {
+            println!(
+                "{C_YELLOW}[Warning] execute_dev_command is disabled: no granted profile allows `x`.{RESET}"
+            );
+        }
     }
-    let automatic: Vec<String> = [
+    let mut automatic: Vec<String> = [
         ("general", config.grant_general),
         ("data", config.grant_data),
         ("kb", config.grant_kb),
@@ -952,6 +964,12 @@ pub fn print_startup_info(
             .map(move |class| format!("{family}:{}", class.label()))
     })
     .collect();
+    // Dev profiles carry their own mask; only `x` matters for the tool.
+    for (name, mask, _) in crate::tools_dev::summary() {
+        if mask.state(crate::grant::Class::Exec) == crate::grant::Level::Auto {
+            automatic.push(format!("dev:{name}:x"));
+        }
+    }
     if !automatic.is_empty() {
         println!(
             "{C_YELLOW}[Warning] no confirmation for: {}{RESET}",
@@ -1076,6 +1094,16 @@ pub fn print_startup_info(
         {
             println!(
                 "{C_YELLOW}[Warning] repo_* tools require a git worktree; they stay disabled here.{RESET}"
+            );
+        }
+        if config
+            .only_tools
+            .iter()
+            .any(|t| matches!(t, ToolName::ExecuteDevCommand))
+            && !crate::tools_dev::enabled()
+        {
+            println!(
+                "{C_YELLOW}[Warning] execute_dev_command requires --unsafe-grant-dev; it stays disabled here.{RESET}"
             );
         }
         #[cfg(not(feature = "kb"))]

@@ -73,6 +73,7 @@ async fn test_run_child_empty_env_passes_no_environment() {
         keep: Keep::Head,
         cpu_secs: None,
         memory_bytes: None,
+        cwd: None,
     };
     let out = match run_child(spec).await.unwrap() {
         ChildOutcome::Exited(out) => out,

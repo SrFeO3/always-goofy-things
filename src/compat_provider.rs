@@ -725,6 +725,28 @@ fn merge_anthropic_tool_results(messages: Vec<serde_json::Value>) -> Vec<serde_j
 /// Render a tool result as a concise text string.
 fn render_tool_text(result: &Value, tool_name: &str) -> Option<String> {
     match tool_name {
+        "execute_dev_command" => {
+            if let Some(processed) = result.get("post_process").and_then(|v| v.as_object()) {
+                if let Some(inner) = processed.get("result") {
+                    let tool = processed.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                    return render_tool_text(inner, tool);
+                }
+                if let Some(error) = processed.get("error").and_then(|v| v.as_str()) {
+                    return Some(error.to_string());
+                }
+            }
+            let stdout = result.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
+            let stderr = result.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
+            let mut text = stdout.to_string();
+            if !stderr.is_empty() {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str("stderr:\n");
+                text.push_str(stderr);
+            }
+            Some(text.trim_end_matches('\n').to_string())
+        }
         "read_file" | "fetch_web" => result
             .get("content")
             .and_then(|v| v.as_str())

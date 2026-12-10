@@ -86,6 +86,7 @@ pub(crate) async fn execute_json_query(args: &Value) -> Result<Value> {
         keep: Keep::Head,
         cpu_secs: Some(child_secs),
         memory_bytes: Some(CHILD_MEMORY_BYTES),
+        cwd: None,
     };
 
     let out = match crate::tools_process::run_child(spec).await {

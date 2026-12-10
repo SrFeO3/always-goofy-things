@@ -64,6 +64,7 @@ mod todo_job;
 mod tools;
 mod tools_calc;
 mod tools_data;
+mod tools_dev;
 mod tools_fuzzy;
 mod tools_git;
 mod tools_inspect;
@@ -167,6 +168,10 @@ async fn main() -> Result<()> {
             (
                 "grant_bash",
                 serde_json::json!(runtime::get().bash.to_string()),
+            ),
+            (
+                "grant_dev",
+                serde_json::json!(crate::tools_dev::summary_text()),
             ),
         ],
     );

@@ -691,6 +691,11 @@ fn list_config(settings: &Settings, ctx: &ConfigCtx<'_>) -> Result<()> {
     println!("    {:<34}: {}", "grant-bash", policy.bash);
     println!(
         "    {:<34}: {}",
+        "grant-dev",
+        crate::tools_dev::summary_text()
+    );
+    println!(
+        "    {:<34}: {}",
         "config-file",
         config_path_display(ctx.store)
     );

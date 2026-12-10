@@ -75,7 +75,7 @@ Options can be set via environment variables or command-line flags (flags take p
 | `--unsafe-grant-python <MASK>` | `AGT_GRANT_PYTHON` | Grant for `mini_python_interpreter`; `w` selects the read-only / read-write workspace mount. | `-wx` |
 | `--unsafe-grant-git <MASK>` | `AGT_GRANT_GIT` | Grant for the read-only `repo_*` tools. | `r--` |
 | `--unsafe-grant-bash <MASK>` | `AGT_GRANT_BASH` | Grant for `execute_bash`; every command is classified as `r`, `w`, or `x` first. | `rwx` |
-| `--unsafe-grant-dev <PROFILE[:MASK]>` | `AGT_GRANT_DEV` | Development command profiles to allow (repeatable or comma-separated). The tool itself is not implemented yet. | (none) |
+| `--unsafe-grant-dev <PROFILE[:MASK]>` | `AGT_GRANT_DEV` | Development command profiles exposed through `execute_dev_command` (repeatable or comma-separated). Built-in profiles: `rust`, `go`, `c`. | (none) |
 | `license` | (none) | Subcommand: print the third-party license notices bundled into this binary and exit. | (none) |
 
 ### Unsafe Autonomy
@@ -98,6 +98,35 @@ writes denied (mini-python then gets a read-only mount).
 When something is automatic, startup prints `[Warning] no confirmation for: …`, and every
 change is logged. Bash commands are classified `r` / `w` / `x` before the grant applies;
 that classification is an approval heuristic, not a sandbox.
+
+### Development Commands (`execute_dev_command`)
+
+Granting a profile gives the LLM one tool that runs only the commands you defined:
+
+```bash
+cargo run -- --unsafe-grant-dev rust:R-X
+```
+
+`PROFILE` is a built-in preset (`rust`, `go`, `c`) or a `[dev_commands.<PROFILE>]` table in
+the config file; the optional `:MASK` (default `rwx`) uses `x` to decide whether each call
+asks or runs automatically. The argv is fixed, so there is no shell, no extra options, and
+no globbing: the LLM only picks an `action` (plus a `target` for actions declared with
+`{target}`). `post_process` filters one output stream with `text_inspect`, `grep_search`,
+or `json_query`.
+
+```toml
+[dev_commands.my-rust]
+format = ["cargo", "fmt"]
+lint = ["cargo", "clippy", "--all-targets"]
+test = ["cargo", "test"]
+test_target = ["cargo", "test", "{target}"]
+```
+
+Action names match `^[a-z][a-z0-9_]{0,31}$` (at most 32 per profile); argv is at most 64
+elements of 256 bytes. `{target}` must be a whole element and appear at most once; the
+`target` value itself must be one argv element (no leading `-` or `/`, no `..`). Granting
+two profiles that define the same action name is a startup error. The tool runs whatever
+the argv points at (build scripts, tests), so register only commands you trust.
 
 ### Config File
 
@@ -147,7 +176,7 @@ Controls how tool results are structured when sent back to the LLM.
 
 Restricts which AI tools the LLM can use. When unset, all tools are enabled. When set (comma-separated or repeated), **only** the listed tools are enabled; disabled tools are hidden from the LLM and refuse to execute even if called.
 
-Available names: `list_directory`, `read_file`, `write_file`, `str_replace_editor`, `grep_search`, `json_query`, `text_inspect`, `execute_bash`, `fetch_web`, `data_search`, `data_schema`, `kb_search`, `kb_schema`, `kb_read`, `kb_insert`, `kb_update`, `calc`, `mini_python_interpreter`, `repo_status`, `repo_diff`, `repo_log`, `repo_show`, `repo_list_branches`.
+Available names: `list_directory`, `read_file`, `write_file`, `str_replace_editor`, `grep_search`, `json_query`, `text_inspect`, `execute_bash`, `execute_dev_command`, `fetch_web`, `data_search`, `data_schema`, `kb_search`, `kb_schema`, `kb_read`, `kb_insert`, `kb_update`, `calc`, `mini_python_interpreter`, `repo_status`, `repo_diff`, `repo_log`, `repo_show`, `repo_list_branches`.
 
 The `repo_*` tools are only available when the working directory is inside a git worktree; otherwise they are hidden and cannot be enabled.
 
@@ -157,6 +186,7 @@ cargo run -- --only-tools read_file,list_directory,grep_search
 ```
 
 - `data_search` / `data_schema` additionally require `--db-type`.
+- `execute_dev_command` additionally requires `--unsafe-grant-dev`.
 - `kb_*` tools require a binary built with `--features kb`.
 - Job runs need the workspace tools they use; disabling a used tool breaks the run.
 

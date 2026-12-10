@@ -115,6 +115,8 @@ pub struct ChildRun<'a> {
     pub cpu_secs: Option<u64>,
     /// Best-effort `RLIMIT_AS` (`RLIMIT_DATA` on macOS) in bytes (Unix only).
     pub memory_bytes: Option<u64>,
+    /// Working directory for the child; `None` keeps the parent's cwd.
+    pub cwd: Option<&'a std::path::Path>,
 }
 
 /// Result of [`run_child`] when the process ended (rather than timing out).
@@ -159,6 +161,7 @@ pub async fn run_captured(program: &str, args: &[&str], tool: &str) -> Result<Ca
         keep: Keep::Tail,
         cpu_secs: None,
         memory_bytes: None,
+        cwd: None,
     };
     match run_child(spec).await? {
         ChildOutcome::Exited(out) => Ok(out),
@@ -177,6 +180,9 @@ pub async fn run_captured(program: &str, args: &[&str], tool: &str) -> Result<Ca
 pub async fn run_child(spec: ChildRun<'_>) -> Result<ChildOutcome> {
     let mut cmd = TokioCommand::new(spec.program);
     cmd.args(spec.args);
+    if let Some(cwd) = spec.cwd {
+        cmd.current_dir(cwd);
+    }
     cmd.stdin(if spec.stdin.is_some() {
         Stdio::piped()
     } else {

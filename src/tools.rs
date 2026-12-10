@@ -105,26 +105,7 @@ where
     }
 }
 
-pub const ALLOW_COMMAND_LIST: &[&str] = &[
-    "^touch",
-    "^which",
-    "^file",
-    "^diff",
-    "^cargo build",
-    "^cargo check",
-    "^cargo clean",
-    "^cargo clippy",
-    "^cargo fmt",
-    "^cargo init",
-    "^cargo test",
-    "^cargo --version$",
-    "^cargo version",
-    "^cargo tree",
-    "^cargo doc",
-    "^rustdoc",
-    "^rustc --version$",
-    "^stat",
-];
+pub const ALLOW_COMMAND_LIST: &[&str] = &["^touch", "^which", "^file", "^diff", "^stat"];
 
 const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10MB
 
@@ -132,11 +113,6 @@ const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10MB
 const DENY_SHELL_METACHAR_LIST: &[char] = &[
     ';', '&', '|', '<', '>', '$', '`', '(', ')', '{', '}', '~', '\'', '"', '\\', '\n', '\r',
 ];
-
-/// Dangerous long arguments, matched to a minimum token length so getopt_long
-/// abbreviations are also caught. `--fix` makes `cargo clippy` rewrite sources,
-/// so it stays lint-only.
-const DENY_COMMAND_ARG_PREFIX_LIST: &[(&str, usize)] = &[("--fix", 5)];
 
 /// Programs that must never run (interactive / session-taking).
 const INTERACTIVE_COMMAND_LIST: &[&str] = &[
@@ -172,15 +148,6 @@ fn is_allowed_command(command: &str) -> bool {
     ALLOW_COMMAND_LIST_RE.iter().any(|re| re.is_match(command))
 }
 
-fn is_denied_command(command: &str) -> bool {
-    command.split_whitespace().any(|token| {
-        let name = token.split('=').next().unwrap_or(token);
-        DENY_COMMAND_ARG_PREFIX_LIST
-            .iter()
-            .any(|(flag, min)| name.len() >= *min && flag.starts_with(name))
-    })
-}
-
 /// A leading `NAME=value` can hijack `PATH` (or another lookup) for the command.
 fn has_env_assignment(command: &str) -> bool {
     let head = command.split_whitespace().next().unwrap_or("");
@@ -204,10 +171,9 @@ fn is_interactive_command(command: &str) -> bool {
         .is_some_and(|program| INTERACTIVE_COMMAND_LIST.contains(&program))
 }
 
-/// Per-program default-deny option allow lists (`cargo`/`rustdoc`/`rustc` run
-/// code, so options cannot contain them). Unknown options are refused because
-/// one may read a list file, spawn a program, or write a file. `--help` and
-/// `--version` are always allowed, `--` ends options, and `-` is stdin.
+/// Per-program default-deny option allow lists: an unknown option may read a
+/// list file, spawn a program, or write a file. `--help` and `--version` are
+/// always allowed, `--` ends options, and `-` is stdin.
 const ALLOW_PROGRAM_OPTIONS: &[(&str, &str, &str)] = &[
     // program, allowed short flags, allowed long options (space-separated)
     ("touch", "acdfhmrt", ""),
@@ -289,6 +255,7 @@ pub enum ToolName {
     JsonQuery,
     TextInspect,
     ExecuteBash,
+    ExecuteDevCommand,
     FetchWeb,
     DataSearch,
     DataSchema,
@@ -318,6 +285,7 @@ impl ToolName {
             ToolName::JsonQuery => "json_query",
             ToolName::TextInspect => "text_inspect",
             ToolName::ExecuteBash => "execute_bash",
+            ToolName::ExecuteDevCommand => "execute_dev_command",
             ToolName::FetchWeb => "fetch_web",
             ToolName::DataSearch => "data_search",
             ToolName::DataSchema => "data_schema",
@@ -520,11 +488,11 @@ pub fn get_tool_definitions(
             "type": "function",
             "function": {
                 "name": "execute_bash",
-                "description": "Execute a shell command in a non-interactive bash environment. Use this tool to run tests, build projects, and execute development commands. Output is capped; use targeted commands or redirect large output to a file.",
+                "description": "Execute a shell command in a non-interactive bash environment. Use this tool for the small set of whitelisted inspection commands; build and test commands belong to execute_dev_command when available. Output is capped; use targeted commands or redirect large output to a file.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "command": { "type": "string", "description": "The shell command to execute. Only whitelisted commands are allowed; shell operators including `|` are rejected. Examples: 'diff -u a b', 'cargo build'." }
+                        "command": { "type": "string", "description": "The shell command to execute. Only whitelisted commands are allowed; shell operators including `|` are rejected. Examples: 'diff -u a b', 'stat src/main.rs'." }
                     },
                     "required": ["command"]
                 }
@@ -685,6 +653,11 @@ pub fn get_tool_definitions(
     #[cfg(not(feature = "kb"))]
     let _ = kb_enabled;
 
+    // Development commands exist only when a profile was granted at startup.
+    if let Some(def) = crate::tools_dev::tool_definition() {
+        tools.push(def);
+    }
+
     // Hide disabled tools, and tools whose capability is denied by the mask.
     tools.retain(|def| {
         def.get("function")
@@ -731,6 +704,7 @@ where
         "text_inspect" => crate::tools_inspect::execute_text_inspect(args).await,
         "list_directory" => execute_list_directory(args, context.max_result_bytes),
         "execute_bash" => execute_bash(args).await,
+        "execute_dev_command" => crate::tools_dev::execute(args).await,
         "fetch_web" => execute_fetch_web(args).await,
         "data_search" => {
             let ctx = context.db_ctx.ok_or_else(|| {
@@ -952,6 +926,9 @@ fn mask_of(policy: &crate::runtime::Policy, family: Family) -> Mask {
 /// Bash is kept while any capability is allowed because its class depends on
 /// the command.
 pub(crate) fn tool_allowed(policy: &crate::runtime::Policy, name: &str) -> bool {
+    if name == "execute_dev_command" {
+        return crate::tools_dev::enabled();
+    }
     let Some((family, class)) = family_and_class(name) else {
         return false;
     };
@@ -991,37 +968,53 @@ pub async fn confirm_execute_tool(
     // never prompt (unless the read capability is denied).
     let always_auto = matches!(name, "json_query" | "text_inspect");
 
-    let Some((family, base_class)) = family_and_class(name) else {
-        return ToolRunDecision::new(
-            false,
-            ToolRunDecisionKind::SystemError,
-            Some(format!(
-                "[TOOL_DENIED] '{name}' has no permission class; add it to the grant table."
-            )),
-        );
-    };
-    let mut classes = vec![base_class];
-    let mut python_write = None;
-    match family {
-        Family::Bash => {
-            let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            classes = vec![crate::reflex_literal::classify_command(command)];
-        }
-        Family::Python => {
-            // `w` decides the sandbox mount: read-only or read-write.
-            let write = policy.python.allows(Class::Write);
-            if write {
-                classes.push(Class::Write);
+    // Development commands use the grant of the profile that owns the action.
+    let (level, python_write, family_label, mask_text) = if name == "execute_dev_command" {
+        let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        match crate::tools_dev::decision(action) {
+            Some((mask, level)) => (level, None, "dev", mask.to_string()),
+            None => {
+                return ToolRunDecision::new(
+                    false,
+                    ToolRunDecisionKind::SystemError,
+                    Some(format!("[INVALID_ARGUMENTS] Unknown action '{action}'.")),
+                );
             }
-            python_write = Some(write);
         }
-        _ => {}
-    }
+    } else {
+        let Some((family, base_class)) = family_and_class(name) else {
+            return ToolRunDecision::new(
+                false,
+                ToolRunDecisionKind::SystemError,
+                Some(format!(
+                    "[TOOL_DENIED] '{name}' has no permission class; add it to the grant table."
+                )),
+            );
+        };
+        let mut classes = vec![base_class];
+        let mut python_write = None;
+        match family {
+            Family::Bash => {
+                let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                classes = vec![crate::reflex_literal::classify_command(command)];
+            }
+            Family::Python => {
+                // `w` decides the sandbox mount: read-only or read-write.
+                let write = policy.python.allows(Class::Write);
+                if write {
+                    classes.push(Class::Write);
+                }
+                python_write = Some(write);
+            }
+            _ => {}
+        }
 
-    let mask = mask_of(policy, family);
-    let level = match decide(mask, &classes) {
-        Level::Ask if always_auto => Level::Auto,
-        level => level,
+        let mask = mask_of(policy, family);
+        let level = match decide(mask, &classes) {
+            Level::Ask if always_auto => Level::Auto,
+            level => level,
+        };
+        (level, python_write, family.label(), mask.to_string())
     };
     match level {
         Level::Deny => {
@@ -1029,8 +1022,7 @@ pub async fn confirm_execute_tool(
                 false,
                 ToolRunDecisionKind::SystemError,
                 Some(format!(
-                    "[TOOL_DENIED] '{name}' is denied by the {} grant ({mask}).",
-                    family.label()
+                    "[TOOL_DENIED] '{name}' is denied by the {family_label} grant ({mask_text})."
                 )),
             );
         }
@@ -1039,8 +1031,7 @@ pub async fn confirm_execute_tool(
                 proceed: true,
                 kind: ToolRunDecisionKind::AutoConfirm,
                 reason: Some(format!(
-                    "allowed automatically by the {} grant ({mask})",
-                    family.label()
+                    "allowed automatically by the {family_label} grant ({mask_text})"
                 )),
                 mini_python_write: python_write,
             };
@@ -2097,8 +2088,7 @@ async fn execute_bash(args: &serde_json::Value) -> Result<serde_json::Value> {
 
     let allowed = !has_shell_metachar(cmd_trim)
         && !has_env_assignment(cmd_trim)
-        && is_allowed_command(cmd_trim)
-        && !is_denied_command(cmd_trim);
+        && is_allowed_command(cmd_trim);
 
     if !allowed {
         return Err(anyhow!("[BASH_NOT_WHITELISTED] Command not in whitelist."));

@@ -3,8 +3,13 @@ use clap::Parser;
 use super::*;
 use crate::grant::Mask;
 
+/// The runtime policy is process-global; tests that reset it must not run
+/// concurrently with tests that read it.
+static POLICY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn save_applies_non_settings_keys_at_runtime() {
+    let _guard = POLICY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut config = Config::try_parse_from(["agt"]).expect("parse");
     let mut settings = Settings::from_config(&config);
     crate::runtime::init(crate::runtime::Policy::from_config(&config));
@@ -37,6 +42,7 @@ fn save_applies_non_settings_keys_at_runtime() {
 /// `/config <family> <mask>` changes the policy for the running process only.
 #[test]
 fn masks_change_at_runtime() {
+    let _guard = POLICY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let config = Config::try_parse_from(["agt"]).expect("parse");
     let mut settings = Settings::from_config(&config);
     crate::runtime::init(crate::runtime::Policy::from_config(&config));

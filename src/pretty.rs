@@ -723,6 +723,40 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
                 println!("({})", hint);
             }
         }
+        "execute_dev_command" => {
+            if let Some(post) = obj.get("post_process").and_then(|v| v.as_object()) {
+                if let Some(result) = post.get("result") {
+                    let tool = post.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+                    pretty_print_result(tool, result, None);
+                } else if let Some(error) = post.get("error").and_then(|v| v.as_str()) {
+                    println!("{}post-process: {}{}", C_RED, error, RESET);
+                }
+            }
+            // The post-processed stream is absent; the other one is raw.
+            for key in ["stdout", "stderr"] {
+                let text = obj.get(key).and_then(|v| v.as_str()).unwrap_or("");
+                if text.is_empty() {
+                    continue;
+                }
+                println!("{}{}:{}", C_GRAY, key, RESET);
+                for line in text.lines() {
+                    println!("{}", line);
+                }
+                if !text.ends_with('\n') {
+                    println!();
+                }
+            }
+            let exit = obj.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(0);
+            let signal_suffix = match obj.get("signal").and_then(|v| v.as_i64()) {
+                Some(signal) => format!(", signal {}", signal),
+                None => String::new(),
+            };
+            let color = if exit == 0 { C_GREEN } else { C_RED };
+            println!("[exit {}{}{}{}]", color, exit, signal_suffix, RESET);
+            if let Some(hint) = obj.get("hint").and_then(|v| v.as_str()) {
+                println!("({})", hint);
+            }
+        }
         "fetch_web" => {
             let url = obj.get("url").and_then(|v| v.as_str()).unwrap_or("?");
             let content = obj.get("content").and_then(|v| v.as_str()).unwrap_or("");
@@ -1151,6 +1185,23 @@ pub fn pretty_print_command(name: &str, args: &Value) {
                 None => return,
             };
             println!("-- Command: {}{}{}", C_YELLOW, cmd, RESET);
+        }
+        "execute_dev_command" => {
+            let Some(action) = args.get("action").and_then(|v| v.as_str()) else {
+                return;
+            };
+            let mut line = format!("-- Dev: {}{}{}", C_YELLOW, action, RESET);
+            if let Some(target) = args.get("target").and_then(|v| v.as_str()) {
+                line.push_str(&format!(" {}{}{}", C_YELLOW, target, RESET));
+            }
+            if let Some(tool) = args
+                .get("post_process")
+                .and_then(|v| v.get("tool"))
+                .and_then(|v| v.as_str())
+            {
+                line.push_str(&format!(" -> {}", tool));
+            }
+            println!("{}", line);
         }
         "grep_search" => {
             let query = match args.get("query").and_then(|v| v.as_str()) {

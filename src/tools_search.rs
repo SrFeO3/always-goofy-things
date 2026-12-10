@@ -28,6 +28,8 @@ const DEFAULT_LIMIT: usize = 200;
 const MAX_LIMIT: usize = 1000;
 const MAX_OFFSET: usize = 10_000;
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// Cap for the inline `input` text (post-processing a command's output).
+const MAX_INPUT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_VISITED_ENTRIES: usize = 100_000;
 const MAX_FILES_SCANNED: usize = 20_000;
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
@@ -146,6 +148,8 @@ struct Pattern {
 struct Request {
     regex: Regex,
     path: String,
+    /// Inline text to search instead of the workspace (`path` is unused).
+    input: Option<String>,
     files_with_matches: bool,
     invert: bool,
     include: Arc<Vec<Pattern>>,
@@ -178,6 +182,32 @@ impl Request {
         if include.1 + exclude.1 > MAX_GLOB_TOTAL_BYTES {
             return Err(invalid_args("'include' and 'exclude' globs exceed 4 KiB."));
         }
+        // Inline mode searches one buffer, so file-scoped arguments make no sense.
+        let input = match args.get("input") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => {
+                if text.len() > MAX_INPUT_BYTES {
+                    return Err(invalid_args("'input' exceeds 10 MiB."));
+                }
+                Some(text.clone())
+            }
+            Some(_) => return Err(invalid_args("'input' must be a string.")),
+        };
+        if input.is_some() {
+            for key in [
+                "path",
+                "include",
+                "exclude",
+                "include_hidden",
+                "files_with_matches",
+            ] {
+                if args.get(key).is_some_and(|value| !value.is_null()) {
+                    return Err(invalid_args(&format!(
+                        "'{key}' cannot be combined with 'input'."
+                    )));
+                }
+            }
+        }
         let context = opt_usize(args, "context")?.unwrap_or(0);
         if context > MAX_CONTEXT {
             return Err(invalid_args("'context' must be between 0 and 10."));
@@ -193,6 +223,7 @@ impl Request {
         Ok(Self {
             regex: compile_pattern(query, fixed, case_sensitive)?,
             path,
+            input,
             files_with_matches: opt_bool(args, "files_with_matches", false)?,
             invert: opt_bool(args, "invert", false)?,
             include: Arc::new(include.0),
@@ -332,6 +363,14 @@ pub(crate) async fn execute_grep_search(args: &serde_json::Value) -> Result<Valu
 }
 
 fn run(request: Request, deadline: Option<Instant>, max_output: usize) -> Result<Value> {
+    let mut state = SearchState::default();
+    // Inline mode: one buffer, no workspace walk.
+    if let Some(text) = &request.input {
+        let lines = split_lines(text.as_bytes());
+        return Ok(scan_input(
+            &request, &lines, &mut state, deadline, max_output,
+        ));
+    }
     let root = workspace_abs();
     if has_git_component(&request.path) {
         return Err(security_violation());
@@ -345,7 +384,6 @@ fn run(request: Request, deadline: Option<Instant>, max_output: usize) -> Result
         return Err(security_violation());
     }
     let meta = fs::metadata(&search).map_err(|_| grep_failed())?;
-    let mut state = SearchState::default();
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
 
     if meta.is_dir() {
@@ -501,6 +539,48 @@ fn scan_matches(
         }
     }
 
+    Ok(finish_match_page(page, request, state, max_output, more))
+}
+
+/// Inline (`input`) variant: the same paging as [`scan_matches`] over one buffer.
+fn scan_input(
+    request: &Request,
+    lines: &[&[u8]],
+    state: &mut SearchState,
+    deadline: Option<Instant>,
+    max_output: usize,
+) -> Value {
+    let mut page: Vec<Value> = Vec::new();
+    let mut hit_index = 0usize;
+    let mut more = false;
+    for (idx, line) in lines.iter().enumerate() {
+        if idx & 0xfff == 0 && timed_out(deadline) {
+            state.timed_out = true;
+            break;
+        }
+        if request.regex.is_match(line) == request.invert {
+            continue;
+        }
+        if hit_index >= request.offset {
+            if page.len() == request.limit {
+                more = true;
+                break;
+            }
+            page.push(make_match("input", idx, lines, request.context));
+        }
+        hit_index += 1;
+    }
+    finish_match_page(page, request, state, max_output, more)
+}
+
+/// Budget the page against `max_output` and build the `matches` result object.
+fn finish_match_page(
+    mut page: Vec<Value>,
+    request: &Request,
+    state: &SearchState,
+    max_output: usize,
+    more: bool,
+) -> Value {
     let mut byte_limit = false;
     let mut omitted = 0usize;
     if max_output > 0 {
@@ -542,7 +622,7 @@ fn scan_matches(
             json!("No matches; skipped binary or oversized files."),
         );
     }
-    Ok(Value::Object(map))
+    Value::Object(map)
 }
 
 fn scan_files(

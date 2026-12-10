@@ -775,14 +775,13 @@ fn value_enum_str<T: ValueEnum>(raw: &str, key: &str) -> Result<T> {
 /// Built-in names are reserved; their config entries are ignored with a
 /// warning. Unselected profiles are never validated.
 pub(crate) fn validate_dev_profile(store: &Store, profile: &str) -> Result<()> {
-    const BUILTIN: &[&str] = &["rust", "go", "c"];
     const MAX_ACTIONS: usize = 32;
     const MAX_ARGV: usize = 64;
     const MAX_ARG_BYTES: usize = 256;
 
     let path = format!("dev_commands.{profile}");
     let Some(item) = lookup(&store.doc, &path) else {
-        if BUILTIN.contains(&profile) {
+        if crate::tools_dev::BUILTIN_PROFILES.contains(&profile) {
             return Ok(());
         }
         let available: Vec<String> = lookup(&store.doc, "dev_commands")
@@ -797,7 +796,7 @@ pub(crate) fn validate_dev_profile(store: &Store, profile: &str) -> Result<()> {
         bail!("[DEV_CONFIG_ERROR] profile '{profile}' is not defined (available: {available})");
     };
 
-    if BUILTIN.contains(&profile) {
+    if crate::tools_dev::BUILTIN_PROFILES.contains(&profile) {
         return Ok(());
     }
 
@@ -847,17 +846,40 @@ pub(crate) fn validate_dev_profile(store: &Store, profile: &str) -> Result<()> {
 /// Warn once for config-defined profiles whose names are reserved for the
 /// built-in presets (they are ignored, matching the spec).
 pub(crate) fn warn_reserved_dev_profiles(store: &Store) {
-    const BUILTIN: &[&str] = &["rust", "go", "c"];
     let Some(table) = lookup(&store.doc, "dev_commands").and_then(Item::as_table_like) else {
         return;
     };
     for (name, _) in table.iter() {
-        if BUILTIN.contains(&name) {
+        if crate::tools_dev::BUILTIN_PROFILES.contains(&name) {
             eprintln!(
                 "{C_YELLOW}[Warning] [dev_commands.{name}] is ignored: the name is reserved for the built-in profile{RESET}"
             );
         }
     }
+}
+
+/// Raw action list of one selected profile as `(action, argv)` in file order.
+/// Returns `None` when the profile is not defined.
+pub(crate) fn dev_profile_actions(
+    store: &Store,
+    profile: &str,
+) -> Option<Vec<(String, Vec<String>)>> {
+    let path = format!("dev_commands.{profile}");
+    let table = lookup(&store.doc, &path)?.as_table_like()?;
+    Some(
+        table
+            .iter()
+            .filter_map(|(action, argv)| {
+                let argv = argv
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                Some((action.to_string(), argv))
+            })
+            .collect(),
+    )
 }
 
 fn valid_action_name(name: &str) -> bool {
