@@ -1812,9 +1812,10 @@ fn policy(general: &str, kb: &str, python: &str, git: &str) -> crate::runtime::P
 }
 
 fn policy_bash(bash: &str) -> crate::runtime::Policy {
-    let mut policy = crate::runtime::Policy::default();
-    policy.bash = mask(bash);
-    policy
+    crate::runtime::Policy {
+        bash: mask(bash),
+        ..Default::default()
+    }
 }
 
 #[test]

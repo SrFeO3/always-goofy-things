@@ -550,16 +550,15 @@ fn validate(doc: &DocumentMut) -> Result<()> {
     }
 
     for key in KEYS {
-        if key.toml == "llm.url" || key.toml == "db.url" {
-            if let Some(value) = lookup(doc, key.toml).and_then(Item::as_str) {
-                if crate::secret::url_has_userinfo(value) {
-                    bail!(
-                        "[CONFIG_ERROR] {} must not contain credentials (userinfo); supply them \
-                         through the environment instead",
-                        key.toml
-                    );
-                }
-            }
+        if (key.toml == "llm.url" || key.toml == "db.url")
+            && let Some(value) = lookup(doc, key.toml).and_then(Item::as_str)
+            && crate::secret::url_has_userinfo(value)
+        {
+            bail!(
+                "[CONFIG_ERROR] {} must not contain credentials (userinfo); supply them \
+                 through the environment instead",
+                key.toml
+            );
         }
     }
 

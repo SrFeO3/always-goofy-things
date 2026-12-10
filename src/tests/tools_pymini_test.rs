@@ -562,9 +562,10 @@ fn description_matches_capability_and_lists_the_subset() {
 }
 
 fn python_policy(python: &str) -> crate::runtime::Policy {
-    let mut policy = crate::runtime::Policy::default();
-    policy.python = crate::grant::Mask::parse(python).unwrap();
-    policy
+    crate::runtime::Policy {
+        python: crate::grant::Mask::parse(python).unwrap(),
+        ..Default::default()
+    }
 }
 
 #[test]
