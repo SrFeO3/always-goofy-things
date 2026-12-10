@@ -48,15 +48,14 @@ pub(crate) struct ExtractChunk {
     pub unit_ids: Vec<String>,
 }
 
-/// Refuse to run extract/analyze writes without `--kb-auto-confirm rw`.
-pub(crate) fn require_write_approval(config: &startup::Config) -> Result<()> {
-    if matches!(config.kb_auto_confirm, startup::KbAutoConfirm::Rw) {
+/// Refuse to run extract/analyze writes unless KB writes are automatic.
+pub(crate) fn require_write_approval(mask: crate::grant::Mask) -> Result<()> {
+    if mask.state(crate::grant::Class::Write) == crate::grant::Level::Auto {
         return Ok(());
     }
     anyhow::bail!(
         "[KB_CONFIG_ERROR] Extract jobs write knowledge rows: rerun with \
-         `--kb-auto-confirm rw` (current: {}). Reads stay available under `ro`.",
-        config.kb_auto_confirm
+         `--unsafe-grant-kb RW-` (current: {mask}). Reads stay available under `R--`."
     )
 }
 
@@ -898,7 +897,7 @@ pub(crate) async fn run_extract(
     source: Option<&str>,
     options: &ExtractOptions,
 ) -> Result<String> {
-    require_write_approval(ctx.config)?;
+    require_write_approval(crate::runtime::get().kb)?;
     let kb: &KbContext = ctx.kb_ctx.ok_or_else(|| {
         anyhow::anyhow!("[KB_CONFIG_ERROR] The knowledge base is not initialized.")
     })?;
@@ -1055,7 +1054,7 @@ pub(crate) async fn run_kb_analyze(
     options: &AnalyzeOptions,
 ) -> Result<String> {
     use crate::todo_job::{TodoMode, TodoOptions, run_todo};
-    require_write_approval(ctx.config)?;
+    require_write_approval(crate::runtime::get().kb)?;
     if goal.trim().is_empty() {
         anyhow::bail!("[KB_CONFIG_ERROR] /kb analyze needs a goal.");
     }

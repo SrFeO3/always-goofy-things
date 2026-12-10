@@ -10,18 +10,22 @@
 //! - `/history [-a]`: Show a summary of the conversation history.
 //! - `/model [name]`: Switch the active LLM on the fly.
 //! - `/config [k] [v]`: Show or change app configuration (no arg: list all, -s/--short for aliases)
+//!   Subcommands: `save <k> [<v>]`, `unset <k>`, `reset`, `path`.
 //! - `/restore [label]`: Restore the previous session, optionally for a specific label.
 //! - `/stats`: Show LLM resource usage (per-model and session totals).
 //! - `/kb add|list|delete|sync|backup|restore`: Knowledge Base commands (kb feature).
 //! - `/exit`, `/quit`, `exit`, `quit`: Exit the application.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use anyhow::{Context, Result, anyhow, bail};
+use clap::ValueEnum;
 
+use crate::config::{self, Origin};
 use crate::llm_stats::{Metrics, ModelTotals, fmt_ms};
 use crate::model::{Message, Session, Settings};
-use crate::startup::{C_DIM_GRAY, C_DIM_GREEN, C_GREEN, C_MAGENTA, C_RED, C_YELLOW, RESET};
+use crate::startup::{C_DIM_GRAY, C_DIM_GREEN, C_GREEN, C_MAGENTA, C_RED, C_YELLOW, Config, RESET};
 
 /// A parsed long-job request. Pure data; the caller (`main`) executes it
 /// so parsing stays synchronous and unit-testable.
@@ -349,6 +353,15 @@ pub enum SlashCmdResult {
     Exit,
 }
 
+/// Config state the `/config` subcommands need (persistence + provenance).
+pub(crate) struct ConfigCtx<'a> {
+    pub(crate) store: &'a mut config::Store,
+    pub(crate) config: &'a mut Config,
+    pub(crate) origins: &'a BTreeMap<String, Origin>,
+    #[cfg(feature = "kb")]
+    pub(crate) kb_ctx: Option<&'a crate::kb::KbContext>,
+}
+
 /// Check if the input starts with a slash command, and handle it if so.
 ///
 /// Returns:
@@ -363,6 +376,7 @@ pub fn try_handle_slash_command(
     settings: &mut Settings,
     metrics: &Metrics,
     kb_ctx: crate::tools::KbCtxOpt<'_>,
+    config_ctx: &mut ConfigCtx<'_>,
 ) -> Option<SlashCmdResult> {
     let trimmed = input.trim();
     // Termination aliases (bare or `/`-prefixed). Centralised here so the
@@ -385,7 +399,7 @@ pub fn try_handle_slash_command(
             if !line.starts_with('/') {
                 continue;
             }
-            match try_handle_slash_command(line, session, settings, metrics, kb_ctx) {
+            match try_handle_slash_command(line, session, settings, metrics, kb_ctx, config_ctx) {
                 Some(SlashCmdResult::Exit) => return Some(SlashCmdResult::Exit),
                 Some(SlashCmdResult::NoAdvance) => {}
                 Some(r) => result = r,
@@ -407,7 +421,11 @@ pub fn try_handle_slash_command(
             match handle_rewind(arg, &session.label, &mut session.messages, session.turn) {
                 Ok(target) => Some(SlashCmdResult::RewoundTo(target)),
                 Err(e) => {
-                    eprintln!("\x1b[91mSlash command error: {}\x1b[0m", e);
+                    crate::applog::error("slash_command", &e.to_string());
+                    eprintln!(
+                        "\x1b[91mSlash command error: {}\x1b[0m",
+                        crate::secret::mask(&e.to_string())
+                    );
                     Some(SlashCmdResult::NoAdvance)
                 }
             }
@@ -420,10 +438,14 @@ pub fn try_handle_slash_command(
             handle_model(arg, &mut settings.llm_model);
             Some(SlashCmdResult::NoAdvance)
         }
-        "/config" => match handle_config(arg, settings) {
+        "/config" => match handle_config(arg, settings, config_ctx) {
             Ok(()) => Some(SlashCmdResult::NoAdvance),
             Err(e) => {
-                eprintln!("\x1b[91mSlash command error: {}\x1b[0m", e);
+                crate::applog::error("slash_command", &e.to_string());
+                eprintln!(
+                    "\x1b[91mSlash command error: {}\x1b[0m",
+                    crate::secret::mask(&e.to_string())
+                );
                 Some(SlashCmdResult::NoAdvance)
             }
         },
@@ -433,7 +455,11 @@ pub fn try_handle_slash_command(
                 label: used_label,
             }),
             Err(e) => {
-                eprintln!("\x1b[91mSlash command error: {}\x1b[0m", e);
+                crate::applog::error("slash_command", &e.to_string());
+                eprintln!(
+                    "\x1b[91mSlash command error: {}\x1b[0m",
+                    crate::secret::mask(&e.to_string())
+                );
                 Some(SlashCmdResult::NoAdvance)
             }
         },
@@ -444,7 +470,11 @@ pub fn try_handle_slash_command(
         "/kb" => match handle_kb(arg, kb_ctx) {
             Ok(()) => Some(SlashCmdResult::NoAdvance),
             Err(e) => {
-                eprintln!("\x1b[91mSlash command error: {}\x1b[0m", e);
+                crate::applog::error("slash_command", &e.to_string());
+                eprintln!(
+                    "\x1b[91mSlash command error: {}\x1b[0m",
+                    crate::secret::mask(&e.to_string())
+                );
                 Some(SlashCmdResult::NoAdvance)
             }
         },
@@ -463,9 +493,9 @@ pub fn try_handle_slash_command(
 // ---------------------------------------------------------------------------
 
 /// Handle `/kb <subcommand>`: add / list / delete / sync / backup / restore.
-/// With the `kb` feature on, a KB directory is always resolved (explicit
-/// `--kb-dir` / `KB_DIR`, or the app-data default), so the guidance branches
-/// below are defensive only. All DB/file work is delegated to `kb.rs`.
+/// With the `kb` feature on, a KB directory is always resolved (the
+/// per-workspace default), so the guidance branches below are defensive only.
+/// All DB/file work is delegated to `kb.rs`.
 fn handle_kb(arg: Option<&str>, kb_ctx: crate::tools::KbCtxOpt<'_>) -> Result<()> {
     #[cfg(not(feature = "kb"))]
     {
@@ -572,47 +602,317 @@ fn parse_config_kv(input: &str) -> Option<(String, String)> {
     }
 }
 
-/// Handle `/config [k] [v]`.
+/// Handle `/config`.
 ///
-/// - No arg: list all config values.
+/// - No arg: list runtime values with their origin.
 /// - `-s` / `--short`: show short aliases for quick reference.
-/// - `key value`: set the config value (e.g. `v 3`, `pretty-level 2`, `llm-rpm 30`).
-fn handle_config(arg: Option<&str>, settings: &mut Settings) -> Result<()> {
+/// - `path`: show the config file in use.
+/// - `save <key> [<value>]`: persist to the config file (no value: current).
+/// - `unset <key>`: remove a key from the config file.
+/// - `reset`: reload the file and drop runtime changes.
+/// - `key value`: change a runtime value without touching the file.
+fn handle_config(
+    arg: Option<&str>,
+    settings: &mut Settings,
+    ctx: &mut ConfigCtx<'_>,
+) -> Result<()> {
     let arg_str = arg.unwrap_or("").trim();
 
-    // No argument - list all config values
     if arg_str.is_empty() {
-        println!("  \x1b[1mCurrent configuration:\x1b[0m");
-        println!("    verbose-level     : {}", settings.verbose_level);
-        println!("    pretty-level      : {}", settings.pretty_level);
-        println!("    llm-rpm           : {}", settings.llm_rpm);
-        println!("    max-output-tokens : {}", settings.max_output_tokens);
-        println!(
-            "    max-reasoning-empty-responses: {}",
-            settings.max_reasoning_empty_responses
-        );
-        println!(
-            "    max-reasoning-llm-errors: {}",
-            settings.max_reasoning_llm_errors
-        );
-        return Ok(());
+        return list_config(settings, ctx);
     }
 
     // `-s` or `--short`: show short aliases
     if arg_str == "-s" || arg_str == "--short" {
         println!("  \x1b[1mConfig aliases:\x1b[0m (use these with /config)");
         println!("    \x1b[36mv\x1b[0m   - verbose-level     (0-4)");
-        println!("    \x1b[36mp\x1b[0m   - pretty-level       (0-2)");
+        println!("    \x1b[36mp\x1b[0m   - pretty-level       (0-1)");
         println!("    \x1b[36mr\x1b[0m   - llm-rpm            (0 = unlimited)");
         println!("    \x1b[36mt\x1b[0m   - max-output-tokens  (default: 32768)");
         println!(
             "    \x1b[36me\x1b[0m   - max-reasoning-empty-responses (default: 2, 0 = unlimited)"
         );
         println!("    \x1b[36mle\x1b[0m  - max-reasoning-llm-errors (default: 5, 0 = unlimited)");
+        println!("    \x1b[36mmodel\x1b[0m - llm-model");
+        println!("  \x1b[1mGrants (runtime only, never saved):\x1b[0m");
+        println!("    \x1b[36mgeneral|data|kb|python|git|bash\x1b[0m  MASK");
+        println!(
+            "    \x1b[90mMASK = r/w/x; '-' denied, lowercase confirmed, UPPERCASE automatic\x1b[0m"
+        );
         return Ok(());
     }
 
-    // Parse "key value"
+    let (sub, rest) = match arg_str.split_once(char::is_whitespace) {
+        Some((head, tail)) => (head, tail.trim()),
+        None => (arg_str, ""),
+    };
+
+    match sub {
+        "path" => {
+            println!("  config-file: {}", config_path_display(ctx.store));
+            Ok(())
+        }
+        "save" => save_config(rest, settings, ctx),
+        "unset" => unset_config(rest, settings, ctx),
+        "reset" => reset_config(settings, ctx),
+        _ => apply_runtime(arg_str, settings),
+    }
+}
+
+fn config_path_display(store: &config::Store) -> String {
+    match store.path.as_deref() {
+        Some(path) if store.exists => path.display().to_string(),
+        Some(path) => format!("{} (not found)", path.display()),
+        None => "(disabled)".to_string(),
+    }
+}
+
+fn origin_note(origins: &BTreeMap<String, Origin>, arg: &str) -> String {
+    match origins.get(arg) {
+        Some(origin) => format!(" ({})", origin.label()),
+        None => String::new(),
+    }
+}
+
+fn list_config(settings: &Settings, ctx: &ConfigCtx<'_>) -> Result<()> {
+    println!("  \x1b[1mCurrent configuration:\x1b[0m");
+    let config = &*ctx.config;
+    for spec in config::KEYS {
+        let value = show_value(spec.toml, settings, config);
+        let note = origin_note(ctx.origins, spec.arg);
+        println!("    {:<34}: {}{}", spec.toml, value, note);
+    }
+    let policy = crate::runtime::get();
+    println!("    {:<34}: {}", "grant-general", policy.general);
+    println!("    {:<34}: {}", "grant-data", policy.data);
+    println!("    {:<34}: {}", "grant-kb", policy.kb);
+    println!("    {:<34}: {}", "grant-python", policy.python);
+    println!("    {:<34}: {}", "grant-git", policy.git);
+    println!("    {:<34}: {}", "grant-bash", policy.bash);
+    println!(
+        "    {:<34}: {}",
+        "config-file",
+        config_path_display(ctx.store)
+    );
+    Ok(())
+}
+
+fn save_config(rest: &str, settings: &mut Settings, ctx: &mut ConfigCtx<'_>) -> Result<()> {
+    if rest.is_empty() {
+        return Err(anyhow!(
+            "Usage: /config save <key> [<value>]  (e.g. /config save v 3)"
+        ));
+    }
+    let (raw_key, explicit_value) = match parse_config_kv(rest) {
+        Some((key, value)) => (key, Some(value)),
+        None => (rest.to_ascii_lowercase(), None),
+    };
+    let key = config::canonical_key(&raw_key);
+    if !config::is_configurable(&key) {
+        bail!(
+            "[CONFIG_ERROR] '{raw_key}' cannot be saved: only user settings are persisted \
+             (secrets, dangerous options and per-run options are excluded)."
+        );
+    }
+    let value = match explicit_value {
+        Some(value) if !value.is_empty() => value,
+        _ => raw_value(&key, settings, ctx.config).ok_or_else(|| {
+            anyhow!("[CONFIG_ERROR] No current value for '{key}'; provide one explicitly.")
+        })?,
+    };
+    ctx.store.save(&key, &value)?;
+    // Apply at runtime too, unless a CLI/env value outranks the file.
+    apply_keys(&[key.as_str()], settings, ctx)?;
+    println!(
+        "  \x1b[32m✓ Saved {key} = {value} to {}\x1b[0m",
+        config_path_display(ctx.store)
+    );
+    Ok(())
+}
+
+fn unset_config(rest: &str, settings: &mut Settings, ctx: &mut ConfigCtx<'_>) -> Result<()> {
+    let raw_key = rest.trim();
+    if raw_key.is_empty() {
+        return Err(anyhow!("Usage: /config unset <key>"));
+    }
+    let key = config::canonical_key(raw_key);
+    if !config::is_configurable(&key) {
+        bail!("[CONFIG_ERROR] '{raw_key}' is not a persisted user setting.");
+    }
+    ctx.store.unset(&key)?;
+    // Removing a setting restores its built-in default.
+    apply_keys(&[key.as_str()], settings, ctx)?;
+    println!(
+        "  \x1b[32m✓ Removed {key} from {}\x1b[0m",
+        config_path_display(ctx.store)
+    );
+    Ok(())
+}
+
+/// Apply the config layer to the live config and runtime settings for `keys`,
+/// respecting CLI/env overrides.
+fn apply_keys(keys: &[&str], settings: &mut Settings, ctx: &mut ConfigCtx<'_>) -> Result<()> {
+    let mut fresh = config::defaults()?;
+    config::apply_all(&mut fresh, ctx.store)?;
+    for key in keys {
+        let Some(spec) = config::KEYS.iter().find(|spec| spec.toml == *key) else {
+            continue;
+        };
+        if matches!(
+            ctx.origins.get(spec.arg).copied(),
+            Some(Origin::Cli) | Some(Origin::Env)
+        ) {
+            continue;
+        }
+        copy_key(key, &fresh, ctx.config, settings);
+    }
+    refresh_tool_limits(ctx.config);
+    #[cfg(feature = "kb")]
+    if let Some(kb) = ctx.kb_ctx {
+        kb.set_max_bytes(ctx.config.kb_max_bytes);
+    }
+    Ok(())
+}
+
+/// Copy one effective value into the live config and runtime settings.
+fn copy_key(key: &str, source: &Config, target: &mut Config, settings: &mut Settings) {
+    match key {
+        "llm.url" => target.llm_url = source.llm_url.clone(),
+        "llm.model" => {
+            target.llm_model = source.llm_model.clone();
+            settings.llm_model = source.llm_model.clone();
+        }
+        "llm.provider" => target.provider = source.provider,
+        "llm.provider-extras" => target.provider_extras = source.provider_extras.clone(),
+        "llm.tool-result-format" => target.tool_result_format = source.tool_result_format,
+        "ui.verbose-level" => {
+            target.verbose_level = source.verbose_level;
+            settings.verbose_level = source.verbose_level;
+        }
+        "ui.pretty-level" => {
+            target.pretty_level = source.pretty_level;
+            settings.pretty_level = source.pretty_level;
+        }
+        "limits.llm-rpm" => {
+            target.llm_rpm = source.llm_rpm;
+            settings.llm_rpm = source.llm_rpm;
+        }
+        "limits.max-output-tokens" => {
+            target.max_output_tokens = source.max_output_tokens;
+            settings.max_output_tokens = source.max_output_tokens;
+        }
+        "limits.max-reasoning-turns" => target.max_reasoning_turns = source.max_reasoning_turns,
+        "limits.max-reasoning-empty-responses" => {
+            target.max_reasoning_empty_responses = source.max_reasoning_empty_responses;
+            settings.max_reasoning_empty_responses = source.max_reasoning_empty_responses;
+        }
+        "limits.max-reasoning-llm-errors" => {
+            target.max_reasoning_llm_errors = source.max_reasoning_llm_errors;
+            settings.max_reasoning_llm_errors = source.max_reasoning_llm_errors;
+        }
+        "limits.max-replan-attempts" => target.max_replan_attempts = source.max_replan_attempts,
+        "limits.max-tool-result-bytes" => {
+            target.max_tool_result_bytes = source.max_tool_result_bytes
+        }
+        "limits.max-bash-output-bytes" => {
+            target.max_bash_output_bytes = source.max_bash_output_bytes
+        }
+        "limits.tool-timeout-secs" => target.tool_timeout_secs = source.tool_timeout_secs,
+        "tools.only-tools" => target.only_tools = source.only_tools.clone(),
+        "db.type" => target.db_type = source.db_type.clone(),
+        "db.url" => target.db_url = source.db_url.clone(),
+        "db.timeout" => target.db_timeout = source.db_timeout,
+        "db.max-bytes" => target.db_max_bytes = source.db_max_bytes,
+        "kb.max-bytes" => target.kb_max_bytes = source.kb_max_bytes,
+        _ => {}
+    }
+}
+
+/// Re-apply the process-wide tool limits after a config change.
+fn refresh_tool_limits(config: &Config) {
+    crate::tools_process::set_tool_limits(crate::tools_process::ToolLimits {
+        max_output_bytes: config.max_tool_result_bytes,
+        bash_visible_bytes: config.max_bash_output_bytes,
+        tool_timeout_secs: config.tool_timeout_secs,
+    });
+}
+
+fn reset_config(settings: &mut Settings, ctx: &mut ConfigCtx<'_>) -> Result<()> {
+    ctx.store.reload()?;
+    let keys: Vec<&str> = config::KEYS.iter().map(|spec| spec.toml).collect();
+    apply_keys(&keys, settings, ctx)?;
+    crate::runtime::init(crate::runtime::Policy::from_config(ctx.config));
+    println!(
+        "  \x1b[32m✓ Reloaded {} (config values re-applied)\x1b[0m",
+        config_path_display(ctx.store)
+    );
+    Ok(())
+}
+
+/// The raw (unmasked) current value of `key`, when it has one.
+fn raw_value(key: &str, settings: &Settings, config: &Config) -> Option<String> {
+    let value = match key {
+        "llm.url" => config.llm_url.clone(),
+        "llm.model" => settings.llm_model.clone(),
+        "llm.provider" => config.provider.map(|p| p.to_string()).unwrap_or_default(),
+        "llm.provider-extras" => config
+            .provider_extras
+            .iter()
+            .filter_map(|p| p.to_possible_value())
+            .map(|v| v.get_name().to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+        "llm.tool-result-format" => config.tool_result_format.to_string(),
+        "ui.verbose-level" => settings.verbose_level.to_string(),
+        "ui.pretty-level" => settings.pretty_level.to_string(),
+        "limits.llm-rpm" => settings.llm_rpm.to_string(),
+        "limits.max-output-tokens" => settings.max_output_tokens.to_string(),
+        "limits.max-reasoning-turns" => config.max_reasoning_turns.to_string(),
+        "limits.max-reasoning-empty-responses" => {
+            settings.max_reasoning_empty_responses.to_string()
+        }
+        "limits.max-reasoning-llm-errors" => settings.max_reasoning_llm_errors.to_string(),
+        "limits.max-replan-attempts" => config.max_replan_attempts.to_string(),
+        "limits.max-tool-result-bytes" => config.max_tool_result_bytes.to_string(),
+        "limits.max-bash-output-bytes" => config.max_bash_output_bytes.to_string(),
+        "limits.tool-timeout-secs" => config.tool_timeout_secs.to_string(),
+        "tools.only-tools" => config
+            .only_tools
+            .iter()
+            .map(|t| t.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+        "db.type" => config.db_type.clone().unwrap_or_default(),
+        "db.url" => config.db_url.clone().unwrap_or_default(),
+        "db.timeout" => config.db_timeout.to_string(),
+        "db.max-bytes" => config.db_max_bytes.to_string(),
+        "kb.max-bytes" => config.kb_max_bytes.to_string(),
+        _ => return None,
+    };
+    (!value.is_empty()).then_some(value)
+}
+
+/// The display value of `key` (secrets masked; unset values labelled).
+fn show_value(key: &str, settings: &Settings, config: &Config) -> String {
+    match key {
+        "llm.url" => crate::secret::mask(&config.llm_url),
+        "llm.provider" => config
+            .provider
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "(auto)".to_string()),
+        "llm.provider-extras" if config.provider_extras.is_empty() => "(none)".to_string(),
+        "tools.only-tools" if config.only_tools.is_empty() => "all".to_string(),
+        "db.type" if config.db_type.is_none() => "(none)".to_string(),
+        "db.url" => match config.db_url.as_deref() {
+            Some(url) => crate::secret::mask(url),
+            None => "(none)".to_string(),
+        },
+        _ => raw_value(key, settings, config).unwrap_or_else(|| "(none)".to_string()),
+    }
+}
+
+/// Change one runtime value (never touches the file).
+fn apply_runtime(arg_str: &str, settings: &mut Settings) -> Result<()> {
     let kv = match parse_config_kv(arg_str) {
         Some(kv) => kv,
         None => return Err(anyhow!("Usage: /config <key> <value>  (e.g. /config v 3)")),
@@ -632,9 +932,9 @@ fn handle_config(arg: Option<&str>, settings: &mut Settings) -> Result<()> {
             let val: u8 = kv
                 .1
                 .parse()
-                .map_err(|_| anyhow!("Invalid value for pretty-level: '{}'. Must be 0-2.", kv.1))?;
-            if val > 2 {
-                return Err(anyhow!("pretty-level must be 0-2, got {}", val));
+                .map_err(|_| anyhow!("Invalid value for pretty-level: '{}'. Must be 0-1.", kv.1))?;
+            if val > 1 {
+                return Err(anyhow!("pretty-level must be 0-1, got {}", val));
             }
             settings.pretty_level = val;
         }
@@ -659,6 +959,12 @@ fn handle_config(arg: Option<&str>, settings: &mut Settings) -> Result<()> {
             }
             settings.max_output_tokens = val;
         }
+        "model" | "llm-model" | "llm_model" => {
+            if kv.1.trim().is_empty() {
+                return Err(anyhow!("llm-model must not be empty"));
+            }
+            settings.llm_model = kv.1.trim().to_string();
+        }
         "e"
         | "max-reasoning-empty-responses"
         | "max_reasoning_empty_responses"
@@ -680,6 +986,19 @@ fn handle_config(arg: Option<&str>, settings: &mut Settings) -> Result<()> {
             })?;
             settings.max_reasoning_llm_errors = val;
         }
+        "general" | "data" | "kb" | "python" | "git" | "bash" => {
+            let mask = crate::grant::Mask::parse(&kv.1).map_err(|e| anyhow!(e))?;
+            let family = kv.0.clone();
+            crate::runtime::update(|policy| match family.as_str() {
+                "general" => policy.general = mask,
+                "data" => policy.data = mask,
+                "kb" => policy.kb = mask,
+                "python" => policy.python = mask,
+                "git" => policy.git = mask,
+                _ => policy.bash = mask,
+            });
+            log_policy_change(&family, &mask.to_string());
+        }
         _ => {
             return Err(anyhow!(
                 "Unknown config key '{}'. Use /config -s for a list of keys.",
@@ -690,6 +1009,17 @@ fn handle_config(arg: Option<&str>, settings: &mut Settings) -> Result<()> {
 
     println!("  \x1b[32m✓ Changed {} to {}\x1b[0m", kv.0, kv.1);
     Ok(())
+}
+
+fn log_policy_change(flag: &str, value: &str) {
+    crate::applog::event(
+        "warn",
+        "dangerous_flag",
+        &[
+            ("flag", serde_json::json!(flag)),
+            ("value", serde_json::json!(value)),
+        ],
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -739,6 +1069,10 @@ fn print_help() {
    /history [-a]    Print conversation history summary (-a, --all for raw payload)
    /model [name]    Switch the active LLM on the fly (no arg: show current)
    /config [k] [v]  Show or change app configuration (no arg: list all, -s for aliases)
+   /config save <k> [<v>]  Persist a setting to config.toml (no value: current value)
+   /config unset <k>       Remove a setting from config.toml
+   /config reset           Reload config.toml and discard runtime changes
+   /config path            Show the config file in use
    /restore [label] Restore the previous session (optionally specifying a label to switch to)
    /stats           Show LLM resource usage (per-model and session totals)
    /kb <sub>        Knowledge Base commands: add <path> / list / delete <path> [--all-versions] / sync / backup [path] / restore <snapshot> (requires --features kb)
@@ -753,10 +1087,15 @@ fn print_help() {
    \x1b[90m/config       - List all current config values\x1b[0m
    \x1b[90m/config -s    - Show config key aliases (e.g. v, p, r)\x1b[0m
    \x1b[90m/config v 3   - Set verbose-level to 3\x1b[0m
-   \x1b[90m/config p 2   - Set pretty-level to 2\x1b[0m
+   \x1b[90m/config p 0   - Set pretty-level to 0\x1b[0m
    \x1b[90m/config r 30  - Set llm-rpm to 30\x1b[0m
    \x1b[90m/config t 4096 - Set max-output-tokens to 4096\x1b[0m
    \x1b[90m/config e 3   - Set max-reasoning-empty-responses to 3 (0 = unlimited)\x1b[0m
+   \x1b[90m/config save v 3 - Persist verbose-level 3 to config.toml\x1b[0m
+   \x1b[90m/config save model - Persist the current model to config.toml\x1b[0m
+   \x1b[90m/config general Rw- - Auto-approve reads; writes still ask (this run only)\x1b[0m
+   \x1b[90m/config kb RW- - Auto-approve KB reads and writes (this run only)\x1b[0m
+   \x1b[90m/config path  - Show the config file in use\x1b[0m
    \x1b[90m/rewind 1     - Discard everything after Turn 1 and continue from there\x1b[0m
    \x1b[90m/history -a   - Print raw JSON payload of conversation history\x1b[0m
    \x1b[90m/restore      - Restore the latest session for current label\x1b[0m
@@ -1200,3 +1539,7 @@ mod tests;
 #[cfg(test)]
 #[path = "tests/cmd_job_test.rs"]
 mod job_tests;
+
+#[cfg(test)]
+#[path = "tests/cmd_config_test.rs"]
+mod config_tests;

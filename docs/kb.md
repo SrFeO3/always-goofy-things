@@ -15,15 +15,16 @@ back to the source - into the knowledge database. The AI accesses the database w
 `kb_*` tools, following your investigation instructions.
 
 The feature is optional: build with `--features kb`. It creates a KB folder in the app's data
-directory - app-managed, like session/cache data, and **it can grow large**. The location can
-be changed: `--kb-dir <dir>` (or `KB_DIR`).
+directory - app-managed, like session/cache data, and **it can grow large**. The location is fixed:
+one library per workspace.
 
 ## Feature at a Glance
 
 ### How it works
 
-- **`<kb>`** - the KB folder: `<app data>/kb/kb-<workdir>-<hash>/` by default (one per
-  working directory).
+- **`<kb>`** - the KB folder: `<data dir>/kb/kb-<workdir>-<hash>/` (one per working
+  directory; `<data dir>` is `~/.local/share/always-goofy-things` on Linux/macOS and
+  `%LOCALAPPDATA%\always-goofy-things\data` on Windows).
 - **`<kb>/data/`** - your source documents.
 - **`<kb>/db/library.sqlite`** - the knowledge database the AI builds (one SQLite file).
 - **`kb_*` tools** - the AI's interface: `kb_search` / `kb_schema` / `kb_read` (read),
@@ -41,11 +42,11 @@ be changed: `--kb-dir <dir>` (or `KB_DIR`).
   so the DB also grows over time - compact it with `/kb backup` (see Backup & restore).
 - **Cost**: analyzing a document re-reads its text and emits structured rows, so large corpora
   consume a lot of tokens. Watch `--max-reasoning-turns` and your API budget.
-- **Moving the project orphans the library**: the default folder is keyed by the working
-  directory's absolute path, so moving or renaming the project starts a fresh empty library and
-  leaves the old one on disk (point `--kb-dir` at it to reuse).
+- **Moving the project orphans the library**: the folder is keyed by the working directory's
+  canonical absolute path, so moving or renaming the project starts a fresh empty library and
+  leaves the old one on disk (copy it into the new `<kb>` folder to reuse it).
 - **Cloud sync**: don't put `db/library.sqlite` in a cloud-sync folder (Dropbox / OneDrive, ...)
-  - WAL files can get corrupted. Only relevant when you relocate the folder with `--kb-dir`.
+  - WAL files can get corrupted.
 
 ### Startup options
 
@@ -53,26 +54,26 @@ All optional - the KB works with none of them:
 
 | Option | Env var | What it does |
 |---|---|---|
-| `--kb-dir <dir>` | `KB_DIR` | Custom KB folder; unset -> `<app data>/kb/kb-<workdir>-<hash>/`. |
-| `--kb-auto-confirm <ro\|rw>` | `KB_AUTO_CONFIRM` | Auto-approve the KB tools: `ro` = reads (`kb_search` / `kb_schema` / `kb_read`), `rw` = all five. Independent of `--unsafe-reflex`. |
+| `--unsafe-grant-kb <MASK>` | `AGT_GRANT_KB` | Grant for the five KB tools, ordered `r`/`w`/`x` (`x` is unused). `-` denies, lowercase asks, uppercase is automatic: `Rw-` = reads automatic and writes still ask, `RW-` = both automatic, `r--` = reads ask and writes denied. |
 | `--kb-max-bytes <num>` | `KB_MAX_BYTES` | Maximum bytes of a `kb_search` / `kb_read` result before truncation (default: 65536 = 64KB). |
 
-### `--kb-dir` vs `-w, --working-dir`
+### The KB folder and `-w, --working-dir`
 
 - `-w <dir>` (env `WORKING_DIR`, default `.`) = the **workspace**: where the ordinary tools
   (`read_file`, ...) operate.
-- `--kb-dir <dir>` = the **library folder**: only `kb_*` / `/kb` touch it, and only
-  `<dir>/db/library.sqlite` - never workspace files.
-- Independent: the KB may live inside or outside the workspace
-  (`--kb-dir /path/to/my-doc-library`).
+- The **library folder** is derived from the workspace's canonical path and lives under the app
+  data directory (`<data dir>/kb/kb-<workdir>-<hash8>/`); only `kb_*` / `/kb` touch it, and only
+  `<kb>/db/library.sqlite` - never workspace files.
+- The library is never inside the workspace, so the LLM cannot edit it with ordinary tools.
 
 ### Tool confirmation (`kb_*`)
 
-- Reads (`kb_search` / `kb_schema` / `kb_read`) ask `y/N`; auto-approve with `--kb-auto-confirm ro`.
-- Writes (`kb_insert` / `kb_update`) too, with `--kb-auto-confirm rw`.
-- `/kb extract` and `/kb analyze` write knowledge rows, so they require `--kb-auto-confirm rw`
-  up front and refuse to start otherwise.
-- The KB gate is independent: the global `--unsafe-reflex` never applies to the KB tools.
+- Reads (`kb_search` / `kb_schema` / `kb_read`) ask `y/N`; make them automatic with `--unsafe-grant-kb Rw-` (or `RW-`).
+- Writes (`kb_insert` / `kb_update`) ask too; `--unsafe-grant-kb RW-` runs them automatically.
+- To make writes impossible, deny `w`: `--unsafe-grant-kb r--` (or `R--`).
+- `/kb extract` and `/kb analyze` write knowledge rows, so they require KB writes to be automatic
+  (`--unsafe-grant-kb RW-`) up front and refuse to start otherwise.
+- The KB grant is independent: the `general` grant never applies to the KB tools.
 - `--only-tools` treats them like any other tool: omitted names are hidden from the LLM and
   refused. `/kb` is a CLI command, not a tool - `--only-tools` does not disable it.
 
@@ -112,7 +113,7 @@ Manual restore (e.g. the app is not running):
 
 1. Stop the app.
 2. Replace `<kb>/db/library.sqlite` with the snapshot (delete any `-wal` / `-shm` files first).
-3. Restart with the same `--kb-dir`; re-run `/kb sync` if the `data/` files changed.
+3. Restart the app and re-run `/kb sync` if the `data/` files changed since the snapshot.
 
 The app never `VACUUM`s the live DB, so `/kb backup` is also how you compact a bloated library (the
 snapshot is smaller than the live DB, which still holds all the `obsolete` rows).
@@ -128,12 +129,12 @@ LLM setup: the app's usual (default Ollama at `http://localhost:11434`). Start w
 enabled:
 
 ```bash
-cargo run --features kb -- --kb-dir my-doc-library
+cargo run --features kb
 ```
 
 You should see the `kb-feature : enabled (run_id: ...)` row in the configuration block, with
-`kb-dir` showing the KB folder - `<app data>/kb/kb-<workdir>-<hash>/` unless `--kb-dir` (or
-`KB_DIR`) overrides it. Without the feature, the `kb_*` tools and `/kb` are unavailable.
+`kb-dir` showing the KB folder - `<data dir>/kb/kb-<workdir>-<hash>/`. Without the feature, the
+`kb_*` tools and `/kb` are unavailable.
 
 > Tip: write tools ask `y/N` before running - press `y`.
 
@@ -201,7 +202,7 @@ path inside `data/`, e.g. `rfc9110.txt`); use that value verbatim in commands. C
 #### 1-3. Analyze it
 
 Extract the document with the job (it writes knowledge rows, so start the app with
-`--kb-auto-confirm rw`):
+`--unsafe-grant-kb RW-`):
 
 ```text
 /kb extract rfc9110.txt
@@ -308,10 +309,10 @@ near-duplicates.
 
 | Symptom | Fix |
 |---|---|
-| `/kb` or `kb_*` are missing | Build with `--features kb` (the KB then lives in the app data dir by default; `--kb-dir <dir>` / `KB_DIR` to choose a location) |
+| `/kb` or `kb_*` are missing | Build with `--features kb` (the KB then lives under the app data directory: `<data dir>/kb/`) |
 | `/kb list` still shows `pending` | Expected: run `/kb extract` (How analysis works). Questions don't change the status |
 | Extract stops with `(MaxTurns); rerun to resume` | Rerun: finished chunks are skipped. Each chunk gets a turn budget scaled to its unit count; if it recurs, lower `--chunk-units` |
-| Writes keep pausing | Press `y` in interactive mode, or approve the KB calls with `--kb-auto-confirm ro` (reads) or `rw` (reads + writes); the global `--unsafe-reflex` does not apply to KB tools |
+| Writes keep pausing | Press `y` in interactive mode, or make the KB calls automatic with `--unsafe-grant-kb Rw-` (reads) or `RW-` (reads + writes); the `general` grant does not apply to KB tools |
 | You changed a document | Replace the file and run `/kb sync` (same content -> skipped; changes -> a new version, old ones kept as history) |
 | Remove a document | `/kb delete rfc9110.txt` (current version) or `/kb delete rfc9110.txt --all-versions` |
 | Make a backup | `/kb backup` (writes `my-doc-library/db/backup/library-<timestamp>.sqlite` via `VACUUM INTO`) |

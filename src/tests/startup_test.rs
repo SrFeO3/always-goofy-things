@@ -8,7 +8,6 @@ fn cfg(only_tools: Vec<ToolName>) -> Config {
         llm_url: "http://localhost:11434/api/chat".to_string(),
         llm_model: "test-model".to_string(),
         llm_api_key: None,
-        unsafe_reflex: false,
         verbose_level: 1,
         pretty_level: 1,
         llm_rpm: 0,
@@ -30,12 +29,17 @@ fn cfg(only_tools: Vec<ToolName>) -> Config {
         db_auth_key: None,
         db_timeout: 30,
         db_max_bytes: 65536,
-        db_unsafe_reflex: false,
-        kb_dir: None,
-        kb_auto_confirm: KbAutoConfirm::Ask,
+        config_path: None,
+        no_config: false,
+        no_log: false,
         kb_max_bytes: 65536,
-        mini_python_auto_confirm: MiniPythonAutoConfirm::Ask,
-        git_auto_confirm: crate::startup::GitAutoConfirm::Ro,
+        grant_general: crate::grant::Mask::parse("rwx").unwrap(),
+        grant_data: crate::grant::Mask::parse("r--").unwrap(),
+        grant_kb: crate::grant::Mask::parse("rw-").unwrap(),
+        grant_python: crate::grant::Mask::parse("-wx").unwrap(),
+        grant_git: crate::grant::Mask::parse("r--").unwrap(),
+        grant_bash: crate::grant::Mask::parse("rwx").unwrap(),
+        grant_dev: Vec::new(),
         git_available: false,
         only_tools,
         command: None,
@@ -54,9 +58,12 @@ fn git_tools_require_available_repo() {
     let msg = system_message(&config);
     assert!(msg.content.contains("## 2-6. Version Control"));
 
-    let defs = crate::tools::get_tool_definitions(None, None, MiniPythonAutoConfirm::Ask, |name| {
-        config.is_tool_enabled(name)
-    });
+    let defs = crate::tools::get_tool_definitions(
+        None,
+        false,
+        &crate::runtime::Policy::default(),
+        |name| config.is_tool_enabled(name),
+    );
     let names: Vec<&str> = defs
         .iter()
         .filter_map(|def| def.get("function")?.get("name")?.as_str())
@@ -69,9 +76,12 @@ fn git_tools_require_available_repo() {
 #[test]
 fn git_tools_are_hidden_without_a_repo() {
     let config = cfg(vec![]);
-    let defs = crate::tools::get_tool_definitions(None, None, MiniPythonAutoConfirm::Ask, |name| {
-        config.is_tool_enabled(name)
-    });
+    let defs = crate::tools::get_tool_definitions(
+        None,
+        false,
+        &crate::runtime::Policy::default(),
+        |name| config.is_tool_enabled(name),
+    );
     let names: Vec<&str> = defs
         .iter()
         .filter_map(|def| def.get("function")?.get("name")?.as_str())

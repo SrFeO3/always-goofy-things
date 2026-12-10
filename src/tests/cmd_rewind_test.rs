@@ -49,7 +49,7 @@ fn user_count(msgs: &[Message]) -> usize {
 }
 
 /// Point persistence at a unique temp dir so a subprocess test's session
-/// rewrite can't clobber the real session files. `SESSION_DATA_DIR` is
+/// rewrite can't clobber the real session files. `AGT_TEST_ROOT` is
 /// process-global, so this is only called inside a `#[ignore]`d helper that
 /// runs alone (guarded by `AGT_REWIND_CHILD`). Returns the dir to clean up.
 fn setup_temp_session_dir() -> PathBuf {
@@ -62,14 +62,14 @@ fn setup_temp_session_dir() -> PathBuf {
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    unsafe { std::env::set_var("SESSION_DATA_DIR", &dir) };
+    unsafe { std::env::set_var("AGT_TEST_ROOT", &dir) };
     dir
 }
 
 fn load_current_session(label: &str) -> Vec<Message> {
-    let path = persistence::data_dir()
-        .expect("test session data directory should be configured")
-        .join(format!("last_session_{label}.jsonl"));
+    let path = persistence::sessions_dir()
+        .expect("test session directory should be configured")
+        .join(format!("{label}.last.jsonl"));
     std::fs::read_to_string(path)
         .expect("rewritten session file should exist")
         .lines()
@@ -142,7 +142,7 @@ fn helper_rewind_discard_broken_in_progress_turn() {
     // NEW user message (user_msg_count 2 < turn 3) rather than reusing the last.
     assert!(user_count(&msgs) < 3);
 
-    unsafe { std::env::remove_var("SESSION_DATA_DIR") };
+    unsafe { std::env::remove_var("AGT_TEST_ROOT") };
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -228,7 +228,7 @@ fn helper_rewind_then_resume_keeps_turn_counter_in_sync() {
         ]
     );
 
-    unsafe { std::env::remove_var("SESSION_DATA_DIR") };
+    unsafe { std::env::remove_var("AGT_TEST_ROOT") };
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -253,7 +253,7 @@ fn helper_slash_dispatch_rewind_truncates_session() {
     let dir = setup_temp_session_dir();
     use clap::Parser;
 
-    let config = crate::startup::Config::try_parse_from(["agt"]).unwrap();
+    let mut config = crate::startup::Config::try_parse_from(["agt"]).unwrap();
     let mut session = Session {
         id: "dispatch-session".to_string(),
         label: "dispatch".to_string(),
@@ -267,12 +267,23 @@ fn helper_slash_dispatch_rewind_truncates_session() {
     };
     let mut settings = Settings::from_config(&config);
 
+    let mut store = crate::config::Store::open(None, false).unwrap();
+    let origins = std::collections::BTreeMap::new();
+    let mut cmd_ctx = ConfigCtx {
+        store: &mut store,
+        config: &mut config,
+        origins: &origins,
+        #[cfg(feature = "kb")]
+        kb_ctx: None,
+    };
+
     let result = try_handle_slash_command(
         "/rewind 3",
         &mut session,
         &mut settings,
         &Metrics::default(),
         None,
+        &mut cmd_ctx,
     )
     .expect("valid rewind must dispatch");
 
@@ -283,7 +294,7 @@ fn helper_slash_dispatch_rewind_truncates_session() {
     assert_eq!(session.turn, 4);
     assert_eq!(user_count(&session.messages), 3);
 
-    unsafe { std::env::remove_var("SESSION_DATA_DIR") };
+    unsafe { std::env::remove_var("AGT_TEST_ROOT") };
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -298,7 +309,7 @@ fn slash_dispatch_maps_rewind_to_rewoundto_and_truncates_session() {
 fn slash_dispatch_multiline_runs_each_line() {
     use clap::Parser;
 
-    let config = crate::startup::Config::try_parse_from(["agt"]).unwrap();
+    let mut config = crate::startup::Config::try_parse_from(["agt"]).unwrap();
     let mut session = Session {
         id: "ml-session".to_string(),
         label: "ml".to_string(),
@@ -307,12 +318,23 @@ fn slash_dispatch_multiline_runs_each_line() {
     };
     let mut settings = Settings::from_config(&config);
 
+    let mut store = crate::config::Store::open(None, false).unwrap();
+    let origins = std::collections::BTreeMap::new();
+    let mut cmd_ctx = ConfigCtx {
+        store: &mut store,
+        config: &mut config,
+        origins: &origins,
+        #[cfg(feature = "kb")]
+        kb_ctx: None,
+    };
+
     let result = try_handle_slash_command(
         "/model foo\n/config v 3",
         &mut session,
         &mut settings,
         &Metrics::default(),
         None,
+        &mut cmd_ctx,
     )
     .expect("multi-line slash input must dispatch");
 
@@ -371,7 +393,7 @@ fn helper_rewind_discard_completed_turns() {
     assert_eq!(pair(&msgs), pair(&history(1)));
     assert_eq!(user_count(&msgs), 1);
 
-    unsafe { std::env::remove_var("SESSION_DATA_DIR") };
+    unsafe { std::env::remove_var("AGT_TEST_ROOT") };
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -399,7 +421,7 @@ fn helper_rewind_cancel_keeps_history() {
     );
     assert_eq!(pair(&msgs), before);
 
-    unsafe { std::env::remove_var("SESSION_DATA_DIR") };
+    unsafe { std::env::remove_var("AGT_TEST_ROOT") };
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -420,7 +442,7 @@ fn helper_rewind_restore_flow_gap() {
     if std::env::var("AGT_REWIND_CHILD").as_deref() != Ok("1") {
         return; // only meaningful when spawned by its parent test
     }
-    // The child runs alone, so a process-global SESSION_DATA_DIR override is safe.
+    // The child runs alone, so a process-global AGT_TEST_ROOT override is safe.
     let dir = std::env::temp_dir().join(format!(
         "agt_rewind_restore_{}_{}",
         std::process::id(),
@@ -430,10 +452,10 @@ fn helper_rewind_restore_flow_gap() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    unsafe { std::env::set_var("SESSION_DATA_DIR", &dir) };
+    unsafe { std::env::set_var("AGT_TEST_ROOT", &dir) };
 
     fn cleanup(dir: &PathBuf) {
-        unsafe { std::env::remove_var("SESSION_DATA_DIR") };
+        unsafe { std::env::remove_var("AGT_TEST_ROOT") };
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -534,7 +556,7 @@ fn helper_rewind_persists_to_disk() {
         "rewind must rewrite the file to match the in-memory conversation"
     );
 
-    unsafe { std::env::remove_var("SESSION_DATA_DIR") };
+    unsafe { std::env::remove_var("AGT_TEST_ROOT") };
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -585,7 +607,7 @@ fn helper_restore_interrupted_turn_counts_one_fewer() {
     assert_eq!(user_count(&session.messages), 2);
     assert_eq!(session.messages.len(), 4);
 
-    unsafe { std::env::remove_var("SESSION_DATA_DIR") };
+    unsafe { std::env::remove_var("AGT_TEST_ROOT") };
     let _ = std::fs::remove_dir_all(&dir);
 }
 

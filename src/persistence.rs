@@ -1,119 +1,103 @@
-//! Session persistence for conversation history.
+//! Session, statistics and archive persistence.
 //!
-//! Saves and restores conversation logs in JSON Lines (JSONL) format
-//! within platform-specific application data directories.
+//! ```text
+//! sessions/<label>.last.jsonl        active session
+//! sessions/<label>.previous.jsonl    previous completed session
+//! stats/<label>.<YYYYMMDD>.jsonl     one LLM call per line, per day
+//! archives/todo_<i>_<label>.<ts>.jsonl
+//! ```
 //!
-//! # Persistence Files
-//!
-//! - `last_session_{label}.jsonl`: Active session log, appended during conversation.
-//! - `previous_session_{label}.jsonl`: Prior completed session, moved on startup.
+//! Session files are append-only JSON Lines; `last` rotates to `previous` at
+//! startup when it holds at least one user turn.
 
-use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, Result, anyhow};
-use directories::ProjectDirs;
+use anyhow::{Context, Result};
 
 use crate::attach::AttachedFile;
 use crate::model::Message;
 
-/// Project directories singleton.
-fn project_dirs() -> Option<ProjectDirs> {
-    ProjectDirs::from("com", "SrFeO3", "always-goofy-things")
+/// `<state>/sessions`.
+pub(crate) fn sessions_dir() -> Result<PathBuf> {
+    Ok(crate::paths::get()?.sessions_dir())
 }
 
-/// Root directory for session + stats JSONL files.
-///
-/// The `SESSION_DATA_DIR` environment variable (companion of `SESSION_LABEL`)
-/// overrides the platform-specific application data directory (see README).
-/// Files land directly in this root.
-pub(crate) fn data_dir() -> Option<PathBuf> {
-    std::env::var_os("SESSION_DATA_DIR")
-        .map(PathBuf::from)
-        .or_else(|| project_dirs().map(|d| d.data_local_dir().to_path_buf()))
+/// `<state>/stats`.
+fn stats_dir() -> Result<PathBuf> {
+    Ok(crate::paths::get()?.stats_dir())
 }
 
-/// Path to the current session file (`last_session_{label}.jsonl`).
-fn last_session_path(label: &str) -> Option<PathBuf> {
-    data_dir().map(|dir| dir.join(format!("last_session_{}.jsonl", label)))
+/// `<state>/archives`.
+fn archives_dir() -> Result<PathBuf> {
+    Ok(crate::paths::get()?.archives_dir())
 }
 
-/// Path to the previous session file (`previous_session_{label}.jsonl`).
-fn previous_session_path(label: &str) -> Option<PathBuf> {
-    data_dir().map(|dir| dir.join(format!("previous_session_{}.jsonl", label)))
+/// Path to the current session file.
+fn last_session_path(label: &str) -> Result<PathBuf> {
+    Ok(sessions_dir()?.join(format!("{label}.last.jsonl")))
 }
 
-/// Path to the resource-stats log (`llm_stats_{label}.jsonl`).
-///
-/// Separate from the conversation JSONL so a recoverable stats write can never
-/// corrupt (or be mistaken for) conversation history.
-fn stats_path(label: &str) -> Option<PathBuf> {
-    data_dir().map(|dir| dir.join(format!("llm_stats_{}.jsonl", label)))
+/// Path to the previous session file.
+fn previous_session_path(label: &str) -> Result<PathBuf> {
+    Ok(sessions_dir()?.join(format!("{label}.previous.jsonl")))
+}
+
+/// Path to the stats file for one day (`<label>.<YYYYMMDD>.jsonl`).
+fn stats_path(label: &str, day: &str) -> Result<PathBuf> {
+    Ok(stats_dir()?.join(format!("{label}.{day}.jsonl")))
+}
+
+/// Kick off the todo-archive file for one task.
+fn archive_path(label: &str, task_index: usize, ts: &str) -> Result<PathBuf> {
+    Ok(archives_dir()?.join(format!("todo_{task_index}_{label}.{ts}.jsonl")))
 }
 
 /// Called once at startup.
 ///
-/// - Read `last_session_{label}.jsonl`. If it contains meaningful conversation (>= 1 user turn),
-///   move it to `previous_session_{label}.jsonl` and start fresh.
-/// - If empty or only system prompt, just clean it up (truncate).
+/// - Read `<label>.last.jsonl`. If it contains meaningful conversation (>= 1
+///   user turn), move it to `<label>.previous.jsonl` and start fresh.
+/// - If empty or only the system prompt, just truncate it.
 pub fn init_session(label: &str) -> Result<()> {
-    let last_path =
-        last_session_path(label).ok_or_else(|| anyhow!("Could not determine session path"))?;
+    let last_path = last_session_path(label)?;
+    crate::paths::ensure_parent(&last_path)?;
 
-    // Ensure parent dir exists
-    if let Some(parent) = last_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create directory {:?}", parent))?;
-    }
-
-    // If no previous file exists yet, just touch the last file
     if !last_path.exists() {
-        std::fs::File::create(&last_path)?;
+        crate::paths::create_file(&last_path)?;
         return Ok(());
     }
 
     let restored = read_messages_from(&last_path)?;
-
-    // "valid" = has at least one user turn (system + user = >= 2 messages)
     let has_user_turn = restored.iter().any(|m| m.role == "user");
 
     if has_user_turn {
-        // Move last -> previous
-        let prev_path = previous_session_path(label)
-            .ok_or_else(|| anyhow!("Could not determine previous session path"))?;
-        if let Some(parent) = prev_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let prev_path = previous_session_path(label)?;
         std::fs::rename(&last_path, &prev_path).with_context(|| {
             format!(
-                "Failed to move last_session_{}.jsonl to previous_session_{}.jsonl",
-                label, label
+                "Failed to move {} to {}",
+                last_path.display(),
+                prev_path.display()
             )
         })?;
-        // Create fresh empty last_session
-        std::fs::File::create(&last_path)?;
+        crate::paths::create_file(&last_path)?;
     } else {
-        // Just truncate - only system message or empty
-        std::fs::write(&last_path, "")?;
+        crate::paths::create_file(&last_path)?;
     }
 
     Ok(())
 }
 
-/// Serialize one `Message` to its JSONL line, the exact wire format that both
-/// `append_message_to_session` (append one) and `rewrite_session` (overwrite all)
-/// write.
-///
-/// `attached_files` and `session_id` are `#[serde(skip)]` on `Message` (kept out
-/// of LLM payloads), so both are injected manually here.
+/// Serialize one `Message` to its JSONL line (the shared wire format for
+/// append and rewrite). Registered secrets and URL credentials are masked
+/// before the line is written.
 fn serialize_message(message: &Message) -> Result<String> {
     let mut json_val = serde_json::to_value(message)
         .with_context(|| format!("Failed to serialize message: role={}", message.role))?;
 
-    // Inject local-only (#[serde(skip)]) fields manually: attached_files metadata
-    // (path + attach_type; content stays out) and the session ID (empty = legacy
-    // line, omitted so it stays byte-identical).
+    // Inject local-only (#[serde(skip)]) fields manually: attached_files
+    // metadata (path + attach_type; content stays out) and the session ID
+    // (empty = legacy line, omitted so it stays byte-identical).
     if !message.session_id.is_empty() {
         json_val["session_id"] = serde_json::Value::String(message.session_id.clone());
     }
@@ -126,133 +110,119 @@ fn serialize_message(message: &Message) -> Result<String> {
         json_val["attached_files"] = serde_json::Value::Array(files);
     }
 
+    crate::secret::mask_json(&mut json_val);
+
     serde_json::to_string(&json_val)
         .with_context(|| format!("Failed to serialize message: role={}", message.role))
 }
 
-/// Append one `Message` as a JSON line to `last_session_{label}.jsonl`.
-///
-/// Serialization, including the `attached_files` injection, is delegated to
-/// `serialize_message` (the shared wire format for the session file).
+/// Append one `Message` as a JSON line to `<label>.last.jsonl`.
 pub fn append_message_to_session(label: &str, message: &Message) -> Result<()> {
-    let path =
-        last_session_path(label).ok_or_else(|| anyhow!("Could not determine session file path"))?;
+    let path = last_session_path(label)?;
+    crate::paths::ensure_parent(&path)?;
     let json = serialize_message(message)?;
 
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("Failed to open session file {:?}", path))?;
-
+    let mut file = crate::paths::open_append(&path)?;
     writeln!(file, "{}", json)
-        .with_context(|| format!("Failed to write to session file {:?}", path))?;
+        .with_context(|| format!("Failed to write to session file {}", path.display()))?;
     Ok(())
 }
 
-/// Overwrite `last_session_{label}.jsonl` with exactly `messages`, one JSON
-/// line per message, via the same `serialize_message` wire format as
-/// `append_message_to_session`.
-///
-/// Writes to a sibling temp file then `rename`s it into place so a crash
-/// mid-write cannot leave the session file half-written (rename is atomic
-/// within the same directory).
+/// Overwrite `<label>.last.jsonl` with exactly `messages`, atomically.
 pub fn rewrite_session(label: &str, messages: &[Message]) -> Result<()> {
-    let path =
-        last_session_path(label).ok_or_else(|| anyhow!("Could not determine session file path"))?;
+    let path = last_session_path(label)?;
+    crate::paths::ensure_parent(&path)?;
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create directory {:?}", parent))?;
-    }
-
-    // Build the full file content first (one line per message).
     let mut content = String::new();
     for m in messages {
         content.push_str(&serialize_message(m)?);
         content.push('\n');
     }
 
-    // Write to a sibling temp file, then rename atomically over the target.
-    let tmp = path.with_extension(format!("jsonl.tmp.{}", std::process::id()));
+    let tmp = path.with_file_name(format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("session"),
+        std::process::id()
+    ));
     std::fs::write(&tmp, content)
-        .with_context(|| format!("Failed to write temp session file {:?}", tmp))?;
-    std::fs::rename(&tmp, &path)
-        .with_context(|| format!("Failed to replace session file {:?} with {:?}", tmp, path))?;
-
-    Ok(())
-}
-
-/// Restore (copy) messages from `previous_session_{label}.jsonl` into `last_session_{label}.jsonl`
-/// and return the messages.
-pub fn restore_previous_session(label: &str) -> Result<Vec<Message>> {
-    let prev_path = previous_session_path(label)
-        .ok_or_else(|| anyhow!("Could not determine previous session path"))?;
-
-    if !prev_path.exists() {
-        return Ok(Vec::new());
-    }
-
-    let messages = read_messages_from(&prev_path)?;
-
-    // Copy previous -> last (so the restored session also becomes the new working session)
-    let last_path =
-        last_session_path(label).ok_or_else(|| anyhow!("Could not determine last session path"))?;
-    std::fs::copy(&prev_path, &last_path)?;
-
-    Ok(messages)
-}
-
-/// Archive a todo task's session: rename `last_session_{label}.jsonl` -> `todo_loop_{task_index}_{label}.jsonl`.
-///
-/// Called after a todo task completes to preserve its conversation history
-/// separately from the current session file.
-pub fn archive_todo_session(label: &str, task_index: usize) -> Result<()> {
-    let last_path =
-        last_session_path(label).ok_or_else(|| anyhow!("Could not determine last session path"))?;
-
-    if !last_path.exists() {
-        return Ok(());
-    }
-
-    // Resolve the archive path from the same data root as the session file so
-    // a `SESSION_DATA_DIR` override relocates everything together and the
-    // rename below never crosses filesystems (EXDEV).
-    let data_dir = data_dir().ok_or_else(|| anyhow!("Could not determine data dir"))?;
-    let archive_path = data_dir.join(format!("todo_loop_{}_{}.jsonl", task_index, label));
-
-    if let Some(parent) = archive_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    // Move a pre-existing archive to a timestamped name instead of
-    // overwriting the earlier run's history.
-    if archive_path.exists() {
-        let ts = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S").to_string();
-        let backup = data_dir.join(format!("todo_loop_{}_{}_{}.jsonl", task_index, label, ts));
-        std::fs::rename(&archive_path, &backup).with_context(|| {
-            format!(
-                "Failed to move existing archive {:?} -> {:?}",
-                archive_path, backup
-            )
-        })?;
-    }
-    std::fs::rename(&last_path, &archive_path).with_context(|| {
+        .with_context(|| format!("Failed to write temp session file {}", tmp.display()))?;
+    crate::paths::set_mode(&tmp, 0o600)?;
+    std::fs::rename(&tmp, &path).with_context(|| {
         format!(
-            "Failed to archive session {:?} -> {:?}",
-            last_path, archive_path
+            "Failed to replace {} with {}",
+            path.display(),
+            tmp.display()
         )
     })?;
 
     Ok(())
 }
 
-/// Read messages from any given jsonl file path.
+/// Restore (copy) `<label>.previous.jsonl` into `<label>.last.jsonl` and
+/// return the messages.
+pub fn restore_previous_session(label: &str) -> Result<Vec<Message>> {
+    let prev_path = previous_session_path(label)?;
+
+    if !prev_path.exists() {
+        return Ok(Vec::new());
+    }
+
+    let messages = read_messages_from(&prev_path)?;
+    let last_path = last_session_path(label)?;
+    crate::paths::ensure_parent(&last_path)?;
+    let mut source = std::fs::File::open(&prev_path)
+        .with_context(|| format!("Failed to open {}", prev_path.display()))?;
+    let mut destination = crate::paths::create_file(&last_path)?;
+    std::io::copy(&mut source, &mut destination)
+        .with_context(|| format!("Failed to restore {}", last_path.display()))?;
+    Ok(messages)
+}
+
+/// Archive a todo task's session to
+/// `archives/todo_<i>_<label>.<YYYYMMDD-HHMMSS>.jsonl`.
+pub fn archive_todo_session(label: &str, task_index: usize) -> Result<()> {
+    let last_path = last_session_path(label)?;
+    if !last_path.exists() {
+        return Ok(());
+    }
+
+    let ts = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S").to_string();
+    let archive_path = archive_path(label, task_index, &ts)?;
+    crate::paths::ensure_parent(&archive_path)?;
+    // Keep an existing archive from the same second instead of overwriting it.
+    if archive_path.exists() {
+        let backup = archive_path.with_file_name(format!(
+            "todo_{task_index}_{label}.{ts}-{}.jsonl",
+            std::process::id()
+        ));
+        std::fs::rename(&archive_path, &backup).with_context(|| {
+            format!(
+                "Failed to move existing archive {} -> {}",
+                archive_path.display(),
+                backup.display()
+            )
+        })?;
+    }
+    std::fs::rename(&last_path, &archive_path).with_context(|| {
+        format!(
+            "Failed to archive session {} -> {}",
+            last_path.display(),
+            archive_path.display()
+        )
+    })?;
+
+    Ok(())
+}
+
+/// Read messages from a JSONL file.
 ///
-/// Because `attached_files` is `#[serde(skip)]` on `Message`, the raw JSON is
-/// parsed first so that attached file paths can be extracted manually.
-fn read_messages_from(path: &std::path::Path) -> Result<Vec<Message>> {
+/// `attached_files` and `session_id` are `#[serde(skip)]`, so the raw JSON is
+/// parsed first to restore them.
+fn read_messages_from(path: &Path) -> Result<Vec<Message>> {
     let file = std::fs::File::open(path)
-        .with_context(|| format!("Failed to open session file {:?}", path))?;
+        .with_context(|| format!("Failed to open session file {}", path.display()))?;
 
     let reader = BufReader::new(file);
     let mut messages = Vec::new();
@@ -264,13 +234,11 @@ fn read_messages_from(path: &std::path::Path) -> Result<Vec<Message>> {
             continue;
         }
 
-        // Parse as raw Value first to extract attached_files before serde strips them
         match serde_json::from_str::<serde_json::Value>(&line) {
             Ok(val) => {
                 let mut msg: Message = serde_json::from_value(val.clone())
                     .with_context(|| format!("Failed to parse message at line {}", idx + 1))?;
 
-                // Manually restore attached_files (skipped by #[serde(skip)] on the field)
                 if let Some(files) = val.get("attached_files").and_then(|v| v.as_array()) {
                     for f_val in files {
                         if let Ok(attached) = serde_json::from_value::<AttachedFile>(f_val.clone())
@@ -280,7 +248,6 @@ fn read_messages_from(path: &std::path::Path) -> Result<Vec<Message>> {
                     }
                 }
 
-                // Restore the session ID (serde-skipped; legacy lines stay empty).
                 if let Some(sid) = val.get("session_id").and_then(|v| v.as_str()) {
                     msg.session_id = sid.to_string();
                 }
@@ -300,57 +267,120 @@ fn read_messages_from(path: &std::path::Path) -> Result<Vec<Message>> {
     Ok(messages)
 }
 
-/// Append one LLM call record as a JSON line to `llm_stats_{label}.jsonl`.
+/// Append one LLM call record to `stats/<label>.<YYYYMMDD>.jsonl`.
 pub fn save_call_record(label: &str, rec: &crate::llm_stats::LlmCallRecord) -> Result<()> {
-    let path = stats_path(label).ok_or_else(|| anyhow!("Could not determine stats path"))?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create directory {:?}", parent))?;
-    }
+    let day = rec.timestamp.strftime("%Y%m%d").to_string();
+    let path = stats_path(label, &day)?;
+    crate::paths::ensure_parent(&path)?;
     let json = serde_json::to_string(rec).context("Failed to serialize LLM call record")?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("Failed to open stats file {:?}", path))?;
+    let mut file = crate::paths::open_append(&path)?;
     writeln!(file, "{}", json)
-        .with_context(|| format!("Failed to write to stats file {:?}", path))?;
+        .with_context(|| format!("Failed to write to stats file {}", path.display()))?;
     Ok(())
 }
 
-/// Read all LLM call records from `llm_stats_{label}.jsonl`.
+/// Read every daily stats file for `label`, oldest day first.
 ///
-/// A missing file yields an empty list; malformed lines are skipped with a
+/// Missing files yield an empty list; malformed lines are skipped with a
 /// warning (matching `read_messages_from` behaviour).
 pub fn load_stats(label: &str) -> Result<Vec<crate::llm_stats::LlmCallRecord>> {
-    let Some(path) = stats_path(label) else {
-        return Ok(Vec::new());
+    let dir = stats_dir()?;
+    let prefix = format!("{label}.");
+    let mut files: Vec<PathBuf> = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                if name.starts_with(&prefix) && name.ends_with(".jsonl") {
+                    Some(entry.path())
+                } else {
+                    None
+                }
+            })
+            .collect(),
+        Err(_) => return Ok(Vec::new()),
     };
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let file = std::fs::File::open(&path)
-        .with_context(|| format!("Failed to open stats file {:?}", path))?;
-    let reader = BufReader::new(file);
+    files.sort();
+
     let mut records = Vec::new();
-    for (idx, line) in reader.lines().enumerate() {
-        let line = line.with_context(|| format!("Failed to read stats line {}", idx + 1))?;
-        let line = line.trim().to_string();
-        if line.is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<crate::llm_stats::LlmCallRecord>(&line) {
-            Ok(rec) => records.push(rec),
-            Err(e) => {
-                eprintln!(
-                    "\x1b[93mWarning: Skipping malformed stats line {}: {} \x1b[0m",
-                    idx + 1,
-                    e
-                );
+    for path in files {
+        let file = std::fs::File::open(&path)
+            .with_context(|| format!("Failed to open stats file {}", path.display()))?;
+        let reader = BufReader::new(file);
+        for (idx, line) in reader.lines().enumerate() {
+            let line = line.with_context(|| format!("Failed to read stats line {}", idx + 1))?;
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<crate::llm_stats::LlmCallRecord>(line) {
+                Ok(rec) => records.push(rec),
+                Err(e) => {
+                    eprintln!(
+                        "\x1b[93mWarning: Skipping malformed stats line {}: {} \x1b[0m",
+                        idx + 1,
+                        e
+                    );
+                }
             }
         }
     }
     Ok(records)
+}
+
+/// Apply retention to the state directory. Called once at startup.
+pub(crate) fn prune_state() {
+    let Ok(paths) = crate::paths::get() else {
+        return;
+    };
+    prune_dir(&paths.logs_dir(), 30, 100);
+    prune_dir(&paths.stats_dir(), 90, 0);
+    prune_dir(&paths.archives_dir(), 90, 200);
+}
+
+/// Delete `*.jsonl` files beyond `max_files` or older than `max_age_days`
+/// (0 = no count limit). Best-effort: failures are ignored.
+fn prune_dir(dir: &Path, max_age_days: u64, max_files: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let max_age = Duration::from_secs(max_age_days.saturating_mul(24 * 60 * 60));
+
+    let mut files: Vec<(String, PathBuf, SystemTime)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            if !name.ends_with(".jsonl") {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            Some((
+                name,
+                entry.path(),
+                meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            ))
+        })
+        .collect();
+
+    // Dated names sort chronologically.
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let excess = if max_files == 0 {
+        0
+    } else {
+        files.len().saturating_sub(max_files)
+    };
+    for (index, (_, path, modified)) in files.iter().enumerate() {
+        let over_cap = index < excess;
+        let too_old = now.duration_since(*modified).is_ok_and(|age| age > max_age);
+        if over_cap || too_old {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 #[cfg(test)]

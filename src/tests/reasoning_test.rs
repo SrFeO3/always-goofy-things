@@ -29,12 +29,10 @@ async fn test_tool_smoke_read_file_and_grep() {
     std::fs::write(&probe, "unique_probe_token_42\n").unwrap();
 
     // get_tool_definitions exposes the standard toolset.
-    let defs = crate::tools::get_tool_definitions(
-        None,
-        None,
-        crate::startup::MiniPythonAutoConfirm::Ask,
-        |_| true,
-    );
+    let defs =
+        crate::tools::get_tool_definitions(None, false, &crate::runtime::Policy::default(), |_| {
+            true
+        });
     assert!(!defs.is_empty());
     let names = defs
         .iter()

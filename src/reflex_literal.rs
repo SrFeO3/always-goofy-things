@@ -1,187 +1,144 @@
-//! Shallow literal-matching command filter.
+//! Best-effort classification of a shell command as read / write / execute.
 //!
-//! Provides an explainability-focused command filter based on literal string comparisons.
-//! By restricting verification to exact string matching instead of full Abstract Syntax
-//! Tree (AST) parsing, the logic guarantees predictable, human-auditable execution paths.
-//!
-//! # Limitations
-//!
-//! This filter serves as a preliminary heuristic check and does not constitute a robust,
-//! standalone security boundary.
+//! This is an approval heuristic, not a sandbox: wrappers, scripts, and
+//! pipelines can defeat it. Denial is enforced by not granting `x`, never by
+//! trusting this classification.
 
-/// Validates a safe url string
-pub fn is_safe_url(url: &str) -> bool {
-    const ALLOWED_PREFIXES: &[&str] = &[
-        // Core / Async / Error handling
-        "https://docs.rs/anyhow/",
-        "https://docs.rs/arc-swap/",
-        "https://docs.rs/async-trait/",
-        "https://docs.rs/clap/",
-        "https://docs.rs/directories/",
-        "https://docs.rs/futures/",
-        "https://docs.rs/futures-util/",
-        "https://docs.rs/jiff/",
-        "https://docs.rs/lazy_static/",
-        "https://docs.rs/log/",
-        "https://docs.rs/once_cell/",
-        "https://docs.rs/pollster/",
-        "https://docs.rs/regex/",
-        "https://docs.rs/thiserror/",
-        "https://docs.rs/tokio/",
-        "https://docs.rs/tracing/",
-        "https://docs.rs/tracing-subscriber/",
-        // Networking / Web / Serialization
-        "https://docs.rs/bytes/",
-        "https://docs.rs/http/",
-        "https://docs.rs/hyper/",
-        "https://docs.rs/postcard/",
-        "https://docs.rs/quinn/",
-        "https://docs.rs/reqwest/",
-        "https://docs.rs/serde/",
-        "https://docs.rs/serde_json/",
-        "https://docs.rs/serde_yaml/",
-        "https://docs.rs/url/",
-        // Security / TLS / Certificates
-        "https://docs.rs/rustls/",
-        "https://docs.rs/webpki-roots/",
-        "https://docs.rs/x509-parser/",
-        // Containers / Kubernetes
-        "https://docs.rs/bollard/",
-        "https://docs.rs/k8s-openapi/",
-        "https://docs.rs/kube/",
-        // GUI / Windowing / OS integration
-        "https://docs.rs/arboard/",
-        "https://docs.rs/cursor-icon/",
-        "https://docs.rs/eframe/",
-        "https://docs.rs/egui/",
-        "https://docs.rs/muda/",
-        "https://docs.rs/rfd/",
-        "https://docs.rs/rustyline/",
-        "https://docs.rs/winit/",
-        // Graphics / WGPU
-        "https://docs.rs/bytemuck/",
-        "https://docs.rs/glyphon/",
-        "https://docs.rs/wgpu/",
-        // Text rendering / Manipulation
-        "https://docs.rs/cosmic-text/",
-        "https://docs.rs/ropey/",
-        "https://docs.rs/unicode-segmentation/",
-        "https://docs.rs/unicode-width/",
-        // Data structures
-        "https://docs.rs/fixedbitset/",
-        "https://docs.rs/lru/",
-        "https://docs.rs/petgraph/",
-        "https://docs.rs/slotmap/",
-    ];
+use crate::grant::Class;
 
-    if url.contains("..") {
-        return false;
-    }
-
-    ALLOWED_PREFIXES.iter().any(|prefix| {
-        if let Some(remaining) = url.strip_prefix(prefix) {
-            remaining
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
-        } else {
-            false
-        }
-    })
-}
-
-/// Shared byte cap for grep patterns (auto-confirm and execution gates).
+/// Shared byte cap for grep patterns.
 pub(crate) const MAX_GREP_PATTERN_BYTES: usize = 1024;
 
-/// Validates a grep query for auto-confirmation. Shares the execution
-/// validator, so a query accepted here is also accepted by `grep_search`
-/// (in-process matching; no shell is involved).
-pub fn is_safe_grep_query(query: &str) -> bool {
-    crate::tools_search::validate_query(query, false).is_ok()
-}
-
-/// Validates a safe subpath by restricting input to ASCII alphanumerics, `_`, `-`, `/`, `.`, and an optional leading `./`.
-/// This is a basic, restrictive heuristic to prevent directory traversal by explicitly disallowing `..` and certain segment patterns.
-pub fn is_safe_subpath(mut path_str: &str) -> bool {
-    if path_str == "." || path_str == "./" {
-        return true;
-    }
-
-    if path_str.starts_with("./") {
-        path_str = &path_str[2..];
-    }
-
-    if path_str.ends_with("\\\\(") {
-        path_str = &path_str[..3];
-    }
-
-    if path_str.is_empty()
-        || path_str.starts_with('/')
-        || path_str.ends_with('/')
-        || path_str.contains("//")
-        || path_str.contains("..")
-    {
-        return false;
-    }
-
-    path_str
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '/' || c == '.')
-}
-
-const REDIRECT_SUFFIXES: &[&str] = &[
-    " > /dev/null 2>&1",
-    " 2>&1",
-    " > /dev/null",
-    " 2> /dev/null",
-    " >/dev/null",
+/// Commands whose primary effect is reading.
+const READ_COMMANDS: &[&str] = &[
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "pwd",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "find",
+    "file",
+    "stat",
+    "du",
+    "df",
+    "tree",
+    "echo",
+    "printf",
+    "printenv",
+    "env",
+    "uname",
+    "whoami",
+    "id",
+    "date",
+    "which",
+    "type",
+    "jq",
+    "sort",
+    "uniq",
+    "cut",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "diff",
+    "cmp",
+    "sha256sum",
+    "md5sum",
 ];
 
-/// Check if the input is an exactly-matched command allowed to bypass.
-pub fn is_exact_matched_command(cmd: &str) -> bool {
-    // Strip a safe redirect suffix from the end of the command if present.
-    let mut input = cmd.trim_end();
-    if let Some(stripped) = REDIRECT_SUFFIXES.iter().find_map(|s| input.strip_suffix(s)) {
-        input = stripped;
+/// Commands whose primary effect is writing.
+const WRITE_COMMANDS: &[&str] = &[
+    "rm", "rmdir", "mv", "cp", "mkdir", "touch", "chmod", "chown", "chgrp", "ln", "tee",
+    "truncate", "dd", "install", "patch", "unzip", "tar", "rsync",
+];
+
+/// Git subcommands that only read.
+const GIT_READ_SUBCOMMANDS: &[&str] = &[
+    "status",
+    "log",
+    "diff",
+    "show",
+    "branch",
+    "remote",
+    "rev-parse",
+    "describe",
+    "ls-files",
+    "blame",
+    "cat-file",
+    "show-ref",
+    "for-each-ref",
+];
+
+/// Classify `command` from its first word, redirections, and known subcommands.
+pub(crate) fn classify_command(command: &str) -> Class {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Class::Exec;
     }
 
-    // Exact check-only forms auto-confirm too; anything else with arguments
-    // falls through to the interactive prompt.
-    const STRICT_COMMAND_LIST: &[&str] = &[
-        "cargo check",
-        "cargo fmt",
-        "cargo fmt --check",
-        "cargo fmt -- --check",
-        "cargo clippy",
-    ];
-
-    STRICT_COMMAND_LIST.contains(&input)
-}
-
-/// Check if the input is a literal-matched command allowed to bypass.
-pub fn is_shallow_matched_command(cmd: &str) -> bool {
-    // Strip a safe redirect suffix from the end of the command if present.
-    let mut input = cmd.trim_end();
-    if let Some(stripped) = REDIRECT_SUFFIXES.iter().find_map(|s| input.strip_suffix(s)) {
-        input = stripped;
+    // A file redirection writes, unless it targets /dev/null.
+    if redirects_to_file(trimmed) {
+        return Class::Write;
     }
 
-    is_basic_read_command(input)
-}
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    // Skip leading `NAME=value` assignments.
+    let Some(first) = words.iter().find(|word| !word.contains('=')) else {
+        return Class::Read;
+    };
+    let base = first.rsplit('/').next().unwrap_or(first);
 
-/// A single-path read command (e.g., "file path", "stat path").
-fn is_basic_read_command(input: &str) -> bool {
-    const READ_CMD: &[&str] = &["file ", "stat "];
-
-    for cmd in READ_CMD {
-        if let Some(remaining) = input.strip_prefix(cmd) {
-            let path = remaining.trim();
-            if path.is_empty() {
-                return false;
+    match base {
+        "git" => match words.get(1) {
+            Some(sub) if GIT_READ_SUBCOMMANDS.contains(sub) => Class::Read,
+            _ => Class::Write,
+        },
+        "cargo" => match words.get(1) {
+            Some(sub) if matches!(*sub, "metadata" | "tree") => Class::Read,
+            Some(sub) if matches!(*sub, "--version" | "-V") => Class::Read,
+            None => Class::Read,
+            _ => Class::Exec,
+        },
+        "sed" => {
+            if words
+                .iter()
+                .any(|word| word.starts_with("-i") || *word == "--in-place")
+            {
+                Class::Write
+            } else {
+                Class::Read
             }
-            return is_safe_subpath(path);
         }
+        _ if WRITE_COMMANDS.contains(&base) => Class::Write,
+        _ if READ_COMMANDS.contains(&base) => Class::Read,
+        _ => Class::Exec,
     }
+}
 
+/// Whether the command redirects output to a real file.
+fn redirects_to_file(command: &str) -> bool {
+    let mut rest = command;
+    while let Some(index) = rest.find('>') {
+        let after = &rest[index + 1..];
+        // `>>` is still a write; `2>&1` duplicates a descriptor, skip it.
+        let after = after.trim_start_matches('>').trim_start();
+        if after.starts_with('&') {
+            rest = after;
+            continue;
+        }
+        let target = after.split_whitespace().next().unwrap_or("");
+        let target = target.trim_start_matches('>');
+        if target.is_empty() || target == "/dev/null" {
+            rest = after;
+            continue;
+        }
+        return true;
+    }
     false
 }
 

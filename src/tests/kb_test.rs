@@ -19,7 +19,7 @@ fn mem_ctx() -> KbContext {
             .join(format!("kb-mem-test-{}", run_id))
             .to_string_lossy()
             .to_string(),
-        max_bytes: KB_DEFAULT_MAX_BYTES,
+        max_bytes: std::sync::atomic::AtomicUsize::new(KB_DEFAULT_MAX_BYTES),
         conn: Arc::new(Mutex::new(conn)),
         run_id,
     }
@@ -38,7 +38,7 @@ fn file_ctx() -> KbContext {
     create_run(&conn, &run_id);
     KbContext {
         kb_dir: dir.to_string_lossy().to_string(),
-        max_bytes: KB_DEFAULT_MAX_BYTES,
+        max_bytes: std::sync::atomic::AtomicUsize::new(KB_DEFAULT_MAX_BYTES),
         conn: Arc::new(Mutex::new(conn)),
         run_id,
     }
@@ -1668,7 +1668,7 @@ fn kb_add_sync_versions_missing_and_orphans() {
     create_run(&conn, &run_id);
     let ctx = KbContext {
         kb_dir: tmp.to_string_lossy().to_string(),
-        max_bytes: KB_DEFAULT_MAX_BYTES,
+        max_bytes: std::sync::atomic::AtomicUsize::new(KB_DEFAULT_MAX_BYTES),
         conn: Arc::new(Mutex::new(conn)),
         run_id,
     };

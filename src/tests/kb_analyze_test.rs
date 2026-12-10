@@ -17,7 +17,7 @@ fn mem_ctx() -> KbContext {
     .unwrap();
     KbContext {
         kb_dir: "mem".to_string(),
-        max_bytes: 65536,
+        max_bytes: std::sync::atomic::AtomicUsize::new(65536),
         conn: Arc::new(Mutex::new(conn)),
         run_id,
     }
@@ -544,13 +544,10 @@ fn extract_system_forbids_self_declared_analyzed() {
 
 #[test]
 fn write_approval_requires_rw() {
-    let mut config = test_cli_config();
-    config.kb_auto_confirm = crate::startup::KbAutoConfirm::Rw;
-    assert!(require_write_approval(&config).is_ok());
-    config.kb_auto_confirm = crate::startup::KbAutoConfirm::Ro;
-    assert!(require_write_approval(&config).is_err());
-    config.kb_auto_confirm = crate::startup::KbAutoConfirm::Ask;
-    assert!(require_write_approval(&config).is_err());
+    use crate::grant::Mask;
+    assert!(require_write_approval(Mask::parse("RW-").unwrap()).is_ok());
+    assert!(require_write_approval(Mask::parse("Rw-").unwrap()).is_err());
+    assert!(require_write_approval(Mask::parse("---").unwrap()).is_err());
 }
 
 fn test_cli_config() -> crate::startup::Config {

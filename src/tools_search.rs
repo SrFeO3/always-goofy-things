@@ -58,15 +58,6 @@ fn timed_out(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|d| Instant::now() >= d)
 }
 
-/// Validates a query for the auto-confirm predicate and for execution.
-///
-/// Rejects empty/oversized input, control characters, `\n`/`\r` escapes, and
-/// inline `s` flags (single-line mode); the pattern must also compile within
-/// the size limit. `fixed` treats the query as literal text.
-pub(crate) fn validate_query(query: &str, fixed: bool) -> Result<()> {
-    compile_pattern(query, fixed, true).map(|_| ())
-}
-
 fn compile_pattern(query: &str, fixed: bool, case_sensitive: bool) -> Result<Regex> {
     validate_shape(query, fixed)?;
     let pattern = if fixed {

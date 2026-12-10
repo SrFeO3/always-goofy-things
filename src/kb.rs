@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Result, anyhow, bail};
@@ -108,20 +109,40 @@ pub(crate) fn lock_conn(ctx: &KbContext) -> Result<ConnGuard<'_>> {
 /// process (run granularity = one process start, per spec).
 pub(crate) struct KbContext {
     pub kb_dir: String,
-    pub max_bytes: usize,
+    pub max_bytes: AtomicUsize,
     pub conn: Arc<Mutex<Connection>>,
     pub run_id: Uuid,
 }
 
-/// Default KB root when `--kb-dir` / `KB_DIR` is unset: the app data
-/// directory (`SESSION_DATA_DIR` or platform app-data), under `kb/`, one
-/// library per working directory (`kb-<sanitized cwd>-<hash8>`), so the
-/// library stays outside the workspace and the name stays unique. Call after
-/// the working directory is canonicalized (chdir).
+impl KbContext {
+    /// Effective result byte cap (0 is normalised at construction).
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.max_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Apply a new `--kb-max-bytes` value to the live context.
+    pub(crate) fn set_max_bytes(&self, configured: usize) {
+        self.max_bytes
+            .store(raw_max_bytes(configured), Ordering::Relaxed);
+    }
+}
+
+/// Default KB root: `<data dir>/kb/kb-<sanitized cwd>-<hash8>`, one library
+/// per working directory. The name is derived from the canonical working
+/// directory (symlinks resolved, lowercased on Windows) so the same workspace
+/// always maps to the same library. Call after the `-w` chdir.
 pub(crate) fn default_kb_dir() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
-    let cwd_str = cwd.to_string_lossy();
-    let sanitized: String = cwd_str
+    let canonical = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+    let name_source = {
+        let raw = canonical.to_string_lossy();
+        if cfg!(windows) {
+            raw.to_ascii_lowercase()
+        } else {
+            raw.into_owned()
+        }
+    };
+    let sanitized: String = name_source
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
@@ -134,31 +155,29 @@ pub(crate) fn default_kb_dir() -> Option<PathBuf> {
         .collect();
     let hash = {
         let mut hasher = Sha256::new();
-        hasher.update(cwd_str.as_bytes());
+        hasher.update(name_source.as_bytes());
         let digest = hasher.finalize();
         digest[..8]
             .iter()
             .map(|b| format!("{:02x}", b))
             .collect::<String>()
     };
-    crate::persistence::data_dir().map(|d| d.join("kb").join(format!("kb-{}-{}", sanitized, hash)))
+    crate::paths::get()
+        .ok()
+        .map(|paths| paths.kb_root().join(format!("kb-{}-{}", sanitized, hash)))
 }
 
-/// Build a `KbContext` from CLI config. The KB directory is `--kb-dir` /
-/// `KB_DIR` when set; otherwise it defaults to the app data directory
-/// (`kb/kb-<workdir>-<hash>`, one library per working directory). If neither
-/// a configured directory nor a resolvable app data directory exists, fails
-/// with `[KB_CONFIG_ERROR]`; so does directory / DB / migration failure.
+/// Build a `KbContext` from CLI config. The KB directory is always the
+/// per-workspace default under the data directory (`kb/kb-<workdir>-<hash>`).
+/// If the directory cannot be resolved or created, fails with
+/// `[KB_CONFIG_ERROR]`; so does directory / DB / migration failure.
 pub(crate) fn kb_context_from_config(config: &startup::Config) -> Result<Option<KbContext>> {
-    let kb_dir = match config.kb_dir.as_deref() {
-        Some(d) => d.to_string(),
-        None => match default_kb_dir() {
-            Some(d) => d.to_string_lossy().into_owned(),
-            None => bail!(
-                "[KB_CONFIG_ERROR] No KB directory configured (--kb-dir / KB_DIR) and the app \
-                 data directory could not be resolved."
-            ),
-        },
+    let kb_dir = match default_kb_dir() {
+        Some(d) => d.to_string_lossy().into_owned(),
+        None => bail!(
+            "[KB_CONFIG_ERROR] The application data directory could not be resolved; the KB \
+             library cannot be located."
+        ),
     };
     let db_dir = Path::new(&kb_dir).join("db");
     fs::create_dir_all(&db_dir).map_err(|e| {
@@ -197,7 +216,7 @@ pub(crate) fn kb_context_from_config(config: &startup::Config) -> Result<Option<
 
     Ok(Some(KbContext {
         kb_dir: kb_dir.to_string(),
-        max_bytes: raw_max_bytes(config.kb_max_bytes),
+        max_bytes: AtomicUsize::new(raw_max_bytes(config.kb_max_bytes)),
         conn: Arc::new(Mutex::new(conn)),
         run_id,
     }))
@@ -430,7 +449,7 @@ pub(crate) fn execute_kb_search(ctx: &KbContext, query: &str) -> Result<Value> {
             e
         )
     })?;
-    let truncated = truncate_body(&csv, ctx.max_bytes);
+    let truncated = truncate_body(&csv, ctx.max_bytes());
     Ok(json!({ "content": truncated }))
 }
 
@@ -633,7 +652,7 @@ pub(crate) fn execute_kb_read(ctx: &KbContext, args: &Value) -> Result<Value> {
     loop {
         let body = json!({ "status": "ok", "units": units.clone(), "total": total, "truncated": truncated });
         if units.is_empty()
-            || serde_json::to_string(&body).map(|s| s.len()).unwrap_or(0) <= ctx.max_bytes
+            || serde_json::to_string(&body).map(|s| s.len()).unwrap_or(0) <= ctx.max_bytes()
         {
             return Ok(body);
         }

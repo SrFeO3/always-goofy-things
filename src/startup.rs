@@ -3,106 +3,63 @@
 //! Parses command-line arguments, renders the startup banner,
 //! and defines global configuration constants for the application.
 
+use std::collections::BTreeMap;
 use std::env;
 
 use anyhow::{Result, anyhow};
-use clap::{Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use crate::compat_provider::{LlmProvider, ProviderExtra};
 use crate::compat_resilience::ToolResultFormat;
+use crate::config::{self, Origin};
+use crate::grant::Mask;
+use crate::secret;
 use crate::tools::ToolName;
 
-/// Auto-approval level for the KB tools (global --unsafe-reflex does not
-/// apply to them).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, clap::ValueEnum)]
-pub(crate) enum KbAutoConfirm {
-    /// Always ask `y/N` (interactive).
-    #[default]
-    Ask,
-    /// Auto-approve only the read-only tools (kb_search / kb_schema / kb_read).
-    Ro,
-    /// Auto-approve all five KB tools (reads and writes).
-    Rw,
+/// One `--unsafe-grant-dev` value: a profile name and its mask.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DevGrant {
+    pub(crate) profile: String,
+    pub(crate) mask: Mask,
 }
 
-impl std::fmt::Display for KbAutoConfirm {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            KbAutoConfirm::Ask => "ask",
-            KbAutoConfirm::Ro => "ro",
-            KbAutoConfirm::Rw => "rw",
+impl DevGrant {
+    fn parse(text: &str) -> Result<Self, String> {
+        let (profile, mask) = match text.split_once(':') {
+            Some((profile, mask)) => (profile.trim(), mask.trim()),
+            None => (text.trim(), "rwx"),
+        };
+        validate_profile(profile)?;
+        Ok(Self {
+            profile: profile.to_string(),
+            mask: Mask::parse(mask)?,
         })
     }
 }
 
-/// Auto-approval level for `mini_python_interpreter` (the global
-/// `--unsafe-reflex` never applies to it: it runs arbitrary code).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, clap::ValueEnum)]
-pub(crate) enum MiniPythonAutoConfirm {
-    /// Always ask `y/N` (interactive).
-    #[default]
-    Ask,
-    /// Auto-approve with a read-only workspace mount (writes fail structurally).
-    Ro,
-    /// Auto-approve with a read-write workspace mount.
-    Rw,
-}
-
-impl std::fmt::Display for MiniPythonAutoConfirm {
+impl std::fmt::Display for DevGrant {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            MiniPythonAutoConfirm::Ask => "ask",
-            MiniPythonAutoConfirm::Ro => "ro",
-            MiniPythonAutoConfirm::Rw => "rw",
-        })
+        write!(f, "{}:{}", self.profile, self.mask)
     }
 }
 
-impl MiniPythonAutoConfirm {
-    /// The write permission this gate auto-approves, or `None` when it asks
-    /// (interactive y/N).
-    pub(crate) fn auto_approve(self) -> Option<bool> {
-        match self {
-            MiniPythonAutoConfirm::Rw => Some(true),
-            MiniPythonAutoConfirm::Ro => Some(false),
-            MiniPythonAutoConfirm::Ask => None,
-        }
-    }
-}
-
-/// Auto-approval level for the read-only `repo_*` tools. `rw` is accepted by
-/// the parser but rejected at startup until write tools exist.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, clap::ValueEnum)]
-pub(crate) enum GitAutoConfirm {
-    /// Always ask `y/N` (interactive).
-    Ask,
-    /// Auto-approve the read-only git tools (default).
-    #[default]
-    Ro,
-    /// Auto-approve reads and writes (rejected at startup until writes exist).
-    Rw,
-}
-
-impl std::fmt::Display for GitAutoConfirm {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            GitAutoConfirm::Ask => "ask",
-            GitAutoConfirm::Ro => "ro",
-            GitAutoConfirm::Rw => "rw",
-        })
-    }
-}
-
-impl GitAutoConfirm {
-    /// Whether a read-only git tool is auto-approved.
-    pub(crate) fn auto_approve_read(self) -> bool {
-        matches!(self, GitAutoConfirm::Ro | GitAutoConfirm::Rw)
-    }
-
-    /// Whether a write git tool is auto-approved (not used until writes exist).
-    #[allow(dead_code)]
-    pub(crate) fn auto_approve_write(self) -> bool {
-        matches!(self, GitAutoConfirm::Rw)
+/// Profile names: lowercase letter, then `[a-z0-9_-]` (max 32 bytes).
+fn validate_profile(name: &str) -> Result<(), String> {
+    let valid = name.len() <= 32
+        && name.bytes().enumerate().all(|(i, b)| {
+            if i == 0 {
+                b.is_ascii_lowercase()
+            } else {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+            }
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "profile name must match ^[a-z][a-z0-9_-]{{0,31}}$ (got '{name}')"
+        ))
     }
 }
 
@@ -165,6 +122,66 @@ pub enum Command {
     License,
 }
 
+/// Explicit config inside the workspace is allowed but editable by the agent.
+fn warn_if_config_inside_workspace(config: &Config, store: &config::Store) {
+    let Some(path) = store.path.as_deref() else {
+        return;
+    };
+    let Ok(workspace) = std::fs::canonicalize(&config.working_dir) else {
+        return;
+    };
+    let config_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if config_path.starts_with(&workspace) {
+        eprintln!(
+            "{C_YELLOW}[CONFIG_WARN] {} is inside the workspace; the agent's tools can modify it.{RESET}",
+            config_path.display()
+        );
+    }
+}
+
+/// Resolve against the initial cwd (before `-w`), normalizing `.` and `..`.
+fn absolutize(path: std::path::PathBuf) -> Result<std::path::PathBuf> {
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|e| anyhow!("[PATH_ERROR] Cannot determine the current directory: {e}"))?;
+        cwd.join(path)
+    };
+    Ok(normalize_lexical(&absolute))
+}
+
+fn normalize_lexical(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// What the config layer resolved at startup.
+pub struct Resolution {
+    pub(crate) store: config::Store,
+    pub(crate) origins: BTreeMap<String, Origin>,
+}
+
+impl Resolution {
+    /// `" (config)"` / `" (env)"` / `" (cli)"`, empty for built-in defaults.
+    pub(crate) fn note(&self, arg: &str) -> String {
+        match self.origins.get(arg) {
+            Some(origin) => format!(" ({})", origin.label()),
+            None => String::new(),
+        }
+    }
+}
+
 /// The Always-Goofy-Things CLI configuration
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -189,6 +206,22 @@ pub struct Config {
     #[arg(short = 'w', long, env = "WORKING_DIR", default_value = ".")]
     pub working_dir: String,
 
+    /// Config file to load (default: platform config directory)
+    #[arg(long = "config", value_name = "PATH")]
+    pub config_path: Option<String>,
+
+    /// Ignore the config file; use built-in defaults, CLI and env only
+    #[arg(
+        long = "no-config",
+        conflicts_with = "config_path",
+        default_value_t = false
+    )]
+    pub no_config: bool,
+
+    /// Disable the application log (decisions and errors)
+    #[arg(long = "no-log", env = "AGT_NO_LOG", default_value_t = false)]
+    pub no_log: bool,
+
     /// Endpoint for the Chat API
     #[arg(
         short = 'u',
@@ -202,13 +235,87 @@ pub struct Config {
     #[arg(short = 'm', long, env = "LLM_MODEL", default_value = "gemma4:12b")]
     pub llm_model: String,
 
-    /// API key for authentication
-    #[arg(short = 'k', long, env = "LLM_API_KEY")]
+    /// API key for authentication (no value: prompt; `-`: read stdin)
+    #[arg(
+        short = 'k',
+        long,
+        env = "LLM_API_KEY",
+        value_name = "KEY",
+        num_args = 0..=1,
+        default_missing_value = ""
+    )]
     pub llm_api_key: Option<String>,
 
-    /// Reflex mode
-    #[arg(long, env = "UNSAFE_REFLEX_MODE", default_value_t = false)]
-    pub unsafe_reflex: bool,
+    /// Capability mask for the general tools: r/w/x, each `-`, lowercase
+    /// (confirm) or uppercase (automatic)
+    #[arg(
+        long = "unsafe-grant-general",
+        value_name = "MASK",
+        env = "AGT_GRANT_GENERAL",
+        default_value = "rwx",
+        value_parser = Mask::parse
+    )]
+    pub grant_general: Mask,
+
+    /// Capability mask for data_search / data_schema
+    #[arg(
+        long = "unsafe-grant-data",
+        value_name = "MASK",
+        env = "AGT_GRANT_DATA",
+        default_value = "r--",
+        value_parser = Mask::parse
+    )]
+    pub grant_data: Mask,
+
+    /// Capability mask for the KB tools (reads and writes)
+    #[arg(
+        long = "unsafe-grant-kb",
+        value_name = "MASK",
+        env = "AGT_GRANT_KB",
+        default_value = "rw-",
+        value_parser = Mask::parse
+    )]
+    pub grant_kb: Mask,
+
+    /// Capability mask for mini_python_interpreter (`w` selects the mount)
+    #[arg(
+        long = "unsafe-grant-python",
+        value_name = "MASK",
+        env = "AGT_GRANT_PYTHON",
+        default_value = "-wx",
+        value_parser = Mask::parse
+    )]
+    pub grant_python: Mask,
+
+    /// Capability mask for the read-only repo_* tools
+    #[arg(
+        long = "unsafe-grant-git",
+        value_name = "MASK",
+        env = "AGT_GRANT_GIT",
+        default_value = "r--",
+        value_parser = Mask::parse
+    )]
+    pub grant_git: Mask,
+
+    /// Capability mask for execute_bash (commands are classified r/w/x)
+    #[arg(
+        long = "unsafe-grant-bash",
+        value_name = "MASK",
+        env = "AGT_GRANT_BASH",
+        default_value = "rwx",
+        value_parser = Mask::parse
+    )]
+    pub grant_bash: Mask,
+
+    /// Development command profiles to allow (PROFILE[:MASK]); repeatable
+    #[arg(
+        long = "unsafe-grant-dev",
+        value_name = "PROFILE[:MASK]",
+        env = "AGT_GRANT_DEV",
+        value_delimiter = ',',
+        value_parser = DevGrant::parse
+    )]
+    pub(crate) grant_dev: Vec<DevGrant>,
 
     /// UI verbosity for LLM conversation display
     #[arg(
@@ -336,10 +443,16 @@ pub struct Config {
     #[arg(long, env = "DB_URL")]
     pub db_url: Option<String>,
 
-    /// Authentication key/token for the database.
+    /// Authentication key/token for the database (no value: prompt; `-`: stdin).
     /// GreptimeDB/ClickHouse: user:password (Basic auth).
     /// InfluxDB: API token (Bearer auth).
-    #[arg(long, env = "DB_AUTH_KEY")]
+    #[arg(
+        long,
+        env = "DB_AUTH_KEY",
+        value_name = "KEY",
+        num_args = 0..=1,
+        default_missing_value = ""
+    )]
     pub db_auth_key: Option<String>,
 
     /// Query timeout in seconds (default: 30).
@@ -349,32 +462,6 @@ pub struct Config {
     /// Maximum response size in bytes before truncation (default: 65536 = 64KB).
     #[arg(long, env = "DB_MAX_BYTES", default_value_t = 65536)]
     pub db_max_bytes: usize,
-
-    /// Auto-confirm data_search / data_schema tools without user prompt.
-    /// Data tools are read-only and safe to auto-execute.
-    #[arg(long, env = "DB_UNSAFE_REFLEX", default_value_t = false)]
-    pub db_unsafe_reflex: bool,
-
-    /// KB root directory; optional (unset -> app-data default
-    /// `kb/kb-<workdir>-<hash>`). Holds the knowledge database at
-    /// `<dir>/db/library.sqlite`.
-    #[arg(long, env = "KB_DIR")]
-    pub kb_dir: Option<String>,
-
-    /// Auto-approve the KB tools without confirmation: `ro` = reads only,
-    /// `rw` = all five (writes too). Independent of --unsafe-reflex.
-    #[arg(long, env = "KB_AUTO_CONFIRM", value_enum, default_value_t = KbAutoConfirm::Ask)]
-    pub kb_auto_confirm: KbAutoConfirm,
-
-    /// Auto-approve mini_python_interpreter: `ro` = read-only mount (writes denied),
-    /// `rw` = read-write, `ask` (default) = y/N. --unsafe-reflex never applies.
-    #[arg(long, env = "MINI_PYTHON_AUTO_CONFIRM", value_enum, default_value_t = MiniPythonAutoConfirm::Ask)]
-    pub mini_python_auto_confirm: MiniPythonAutoConfirm,
-
-    /// Auto-approve the read-only git tools: `ro` (default) or `ask`.
-    /// `rw` is reserved for write tools and is rejected at startup.
-    #[arg(long, env = "GIT_AUTO_CONFIRM", value_enum, default_value_t = GitAutoConfirm::Ro)]
-    pub git_auto_confirm: GitAutoConfirm,
 
     /// Runtime flag set at startup: the workspace root is inside a supported
     /// git worktree. Not a CLI option.
@@ -393,12 +480,73 @@ pub struct Config {
 }
 
 impl Config {
-    /// Whether a tool (by its canonical name) is enabled.
-    /// `--only-tools` unset means all tools are enabled (previous behavior).
+    /// Parse the CLI, resolve secrets and apply the config file.
+    ///
+    /// Precedence is `CLI > env > config.toml > built-in default`; values are
+    /// taken from the file only for options clap left at `DefaultValue`.
+    pub(crate) fn resolve() -> Result<(Config, Resolution)> {
+        let matches = Self::command().get_matches();
+        let mut config = Self::from_arg_matches(&matches).map_err(|e| anyhow!(e.to_string()))?;
+
+        config.llm_api_key = secret::resolve(
+            config.llm_api_key.take(),
+            matches.value_source("llm_api_key"),
+            "LLM API key",
+        )?;
+        config.db_auth_key = secret::resolve(
+            config.db_auth_key.take(),
+            matches.value_source("db_auth_key"),
+            "database auth key",
+        )?;
+
+        // `--config` beats `AGT_CONFIG`; `--no-config` disables both. The env
+        // is read manually so an exported AGT_CONFIG cannot conflict with
+        // `--no-config` (clap only sees the CLI flag).
+        let env_config = std::env::var_os("AGT_CONFIG").map(std::path::PathBuf::from);
+        let explicit_path = config.config_path.clone().map(std::path::PathBuf::from);
+        let (path, explicit) = if config.no_config {
+            (None, false)
+        } else if let Some(path) = explicit_path {
+            (Some(absolutize(path)?), true)
+        } else if let Some(path) = env_config {
+            (Some(absolutize(path)?), true)
+        } else {
+            (Some(crate::paths::get()?.config_file()), false)
+        };
+        let store = config::Store::open(path, explicit)?;
+        if explicit {
+            warn_if_config_inside_workspace(&config, &store);
+        }
+        let applied = config::apply(&mut config, &store, &matches)?;
+        config::warn_reserved_dev_profiles(&store);
+        for grant in &config.grant_dev {
+            config::validate_dev_profile(&store, &grant.profile)?;
+        }
+
+        let mut origins = BTreeMap::new();
+        for spec in config::KEYS {
+            let origin = match matches.value_source(spec.arg) {
+                Some(ValueSource::CommandLine) => Some(Origin::Cli),
+                Some(ValueSource::EnvVariable) => Some(Origin::Env),
+                _ if applied.contains(&spec.arg) => Some(Origin::Config),
+                _ => None,
+            };
+            if let Some(origin) = origin {
+                origins.insert(spec.arg.to_string(), origin);
+            }
+        }
+
+        Ok((config, Resolution { store, origins }))
+    }
+    /// Whether a tool (by its canonical name) is enabled: not filtered by
+    /// `--only-tools`, available in this workspace, and not denied by the
+    /// current capability mask.
     pub fn is_tool_enabled(&self, name: &str) -> bool {
         let selected =
             self.only_tools.is_empty() || self.only_tools.iter().any(|t| t.as_str() == name);
-        selected && (self.git_available || !crate::tools_git::is_git_tool(name))
+        selected
+            && (self.git_available || !crate::tools_git::is_git_tool(name))
+            && crate::tools::tool_allowed(&crate::runtime::get(), name)
     }
 
     /// Whether an extra provider behavior ("dialect") is enabled.
@@ -735,16 +883,12 @@ pub fn system_message_todo_planner(config: &Config) -> crate::model::Message {
 pub fn print_startup_info(
     config: &mut Config,
     provider: &LlmProvider,
+    resolution: &Resolution,
 ) -> Result<std::path::PathBuf> {
     let current_dir = std::fs::canonicalize(&config.working_dir)
         .map_err(|e| anyhow!("Invalid working directory '{}': {}", config.working_dir, e))?;
     env::set_current_dir(&current_dir)?;
 
-    if matches!(config.git_auto_confirm, GitAutoConfirm::Rw) {
-        anyhow::bail!(
-            "[GIT_CONFIG_ERROR] --git-auto-confirm rw is reserved for write tools (not implemented yet); use ask or ro."
-        );
-    }
     let git_info = crate::tools_git::probe(&current_dir);
     config.git_available = git_info.is_some();
 
@@ -764,37 +908,131 @@ pub fn print_startup_info(
     );
     println!("CONFIGURATION:");
     println!("  working-dir        : {}", current_dir.display());
-    println!("  unsafe-reflex      : {}", config.unsafe_reflex);
-    println!("  llm-url            : {}", config.llm_url);
+    let config_line = match resolution.store.path.as_deref() {
+        Some(path) if resolution.store.exists => crate::paths::describe_config_file(Some(path)),
+        Some(path) => format!("{} (not found)", path.display()),
+        None => crate::paths::describe_config_file(None),
+    };
+    println!("  config-file        : {}", config_line);
+    println!(
+        "  app-log            : {}",
+        crate::applog::current_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(disabled)".to_string())
+    );
+    println!("  grant-general      : {}", config.grant_general);
+    println!("  grant-data         : {}", config.grant_data);
+    println!("  grant-kb           : {}", config.grant_kb);
+    println!("  grant-python       : {}", config.grant_python);
+    println!("  grant-git          : {}", config.grant_git);
+    println!("  grant-bash         : {}", config.grant_bash);
+    if !config.grant_dev.is_empty() {
+        println!(
+            "  grant-dev          : {}",
+            config
+                .grant_dev
+                .iter()
+                .map(|grant| grant.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    let automatic: Vec<String> = [
+        ("general", config.grant_general),
+        ("data", config.grant_data),
+        ("kb", config.grant_kb),
+        ("python", config.grant_python),
+        ("git", config.grant_git),
+        ("bash", config.grant_bash),
+    ]
+    .into_iter()
+    .flat_map(|(family, mask)| {
+        mask.auto_classes()
+            .into_iter()
+            .map(move |class| format!("{family}:{}", class.label()))
+    })
+    .collect();
+    if !automatic.is_empty() {
+        println!(
+            "{C_YELLOW}[Warning] no confirmation for: {}{RESET}",
+            automatic.join(", ")
+        );
+    }
+    println!(
+        "  llm-url            : {}{}",
+        crate::secret::mask(&config.llm_url),
+        resolution.note("llm_url")
+    );
     println!("  llm-provider       : {}", provider);
-    println!("  llm-model          : {}", config.llm_model);
+    println!(
+        "  llm-model          : {}{}",
+        config.llm_model,
+        resolution.note("llm_model")
+    );
     println!(
         "  llm-api-key        : {}",
         config.llm_api_key.as_ref().map_or("(none)", |_| "(set)")
     );
-    println!("  tool-result-format : {}", config.tool_result_format);
-    println!("  llm-rpm            : {}", config.llm_rpm);
-    println!("  verbose-level      : {}", config.verbose_level);
-    println!("  pretty-level       : {}", config.pretty_level);
-    println!("  max-output-tokens  : {}", config.max_output_tokens);
     println!(
-        "  max-reasoning-empty-responses: {}",
-        config.max_reasoning_empty_responses
+        "  tool-result-format : {}{}",
+        config.tool_result_format,
+        resolution.note("tool_result_format")
     );
     println!(
-        "  max-reasoning-llm-errors: {}",
-        config.max_reasoning_llm_errors
+        "  llm-rpm            : {}{}",
+        config.llm_rpm,
+        resolution.note("llm_rpm")
     );
-    println!("  max-reasoning-turns: {}", config.max_reasoning_turns);
-    println!("  max-replan-attempts: {}", config.max_replan_attempts);
-    println!("  max-tool-result-bytes: {}", config.max_tool_result_bytes);
-    println!("  max-bash-output-bytes: {}", config.max_bash_output_bytes);
-    println!("  tool-timeout-secs   : {}", config.tool_timeout_secs);
     println!(
-        "  mini-python-auto-confirm: {}",
-        config.mini_python_auto_confirm
+        "  verbose-level      : {}{}",
+        config.verbose_level,
+        resolution.note("verbose_level")
     );
-    println!("  git-auto-confirm   : {}", config.git_auto_confirm);
+    println!(
+        "  pretty-level       : {}{}",
+        config.pretty_level,
+        resolution.note("pretty_level")
+    );
+    println!(
+        "  max-output-tokens  : {}{}",
+        config.max_output_tokens,
+        resolution.note("max_output_tokens")
+    );
+    println!(
+        "  max-reasoning-empty-responses: {}{}",
+        config.max_reasoning_empty_responses,
+        resolution.note("max_reasoning_empty_responses")
+    );
+    println!(
+        "  max-reasoning-llm-errors: {}{}",
+        config.max_reasoning_llm_errors,
+        resolution.note("max_reasoning_llm_errors")
+    );
+    println!(
+        "  max-reasoning-turns: {}{}",
+        config.max_reasoning_turns,
+        resolution.note("max_reasoning_turns")
+    );
+    println!(
+        "  max-replan-attempts: {}{}",
+        config.max_replan_attempts,
+        resolution.note("max_replan_attempts")
+    );
+    println!(
+        "  max-tool-result-bytes: {}{}",
+        config.max_tool_result_bytes,
+        resolution.note("max_tool_result_bytes")
+    );
+    println!(
+        "  max-bash-output-bytes: {}{}",
+        config.max_bash_output_bytes,
+        resolution.note("max_bash_output_bytes")
+    );
+    println!(
+        "  tool-timeout-secs   : {}{}",
+        config.tool_timeout_secs,
+        resolution.note("tool_timeout_secs")
+    );
     match &git_info {
         Some(info) => {
             println!("  git-worktree       : {}", info.worktree.display());
@@ -811,13 +1049,14 @@ pub fn print_startup_info(
         println!("  only-tools         : all (default)");
     } else {
         println!(
-            "  only-tools         : {}",
+            "  only-tools         : {}{}",
             config
                 .only_tools
                 .iter()
                 .map(|t| t.as_str())
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            resolution.note("only_tools")
         );
         if config
             .only_tools
@@ -886,48 +1125,59 @@ pub fn print_startup_info(
             );
         }
 
-        println!("  db-type            : {}", db_type);
-        println!("  db-url             : {}", db_url);
+        println!(
+            "  db-type            : {}{}",
+            db_type,
+            resolution.note("db_type")
+        );
+        println!(
+            "  db-url             : {}{}",
+            crate::secret::mask(db_url),
+            resolution.note("db_url")
+        );
         println!(
             "  db-auth-key        : {}",
             config.db_auth_key.as_ref().map_or("(none)", |_| "(set)")
         );
-        println!("  db-timeout         : {}s", config.db_timeout);
-        println!("  db-max-bytes       : {}", config.db_max_bytes);
-        println!("  db-unsafe-reflex   : {}", config.db_unsafe_reflex);
+        println!(
+            "  db-timeout         : {}s{}",
+            config.db_timeout,
+            resolution.note("db_timeout")
+        );
+        println!(
+            "  db-max-bytes       : {}{}",
+            config.db_max_bytes,
+            resolution.note("db_max_bytes")
+        );
     }
 
     // --- Knowledge Base configuration ---
-    // The directory shown is --kb-dir / KB_DIR, or (with the kb feature) the
-    // app-data default kb/kb-<workdir>-<hash>, one library per working dir.
+    // With the kb feature the library lives under the data directory, one
+    // library per working directory (`kb/kb-<workdir>-<hash>`).
     if let Some(kb_dir) = kb_dir_for_display(config) {
         let db_path = kb_dir.join("db").join("library.sqlite");
         println!("  kb-dir             : {}", kb_dir.display());
         println!("  kb-db              : {}", db_path.display());
-        println!("  kb-max-bytes       : {}", config.kb_max_bytes);
-        println!("  kb-auto-confirm    : {}", config.kb_auto_confirm);
-        #[cfg(not(feature = "kb"))]
         println!(
-            "{C_YELLOW}[Warning] --kb-dir requires a binary built with --features kb; the KB feature stays disabled.{RESET}"
+            "  kb-max-bytes       : {}{}",
+            config.kb_max_bytes,
+            resolution.note("kb_max_bytes")
         );
     }
 
     Ok(current_dir)
 }
 
-/// KB root for the banner: `--kb-dir` / `KB_DIR`, or the app-data default
-/// (`kb/kb-<workdir>-<hash>`). Call after the cwd is canonicalized (chdir).
+/// KB root for the banner: the per-workspace library under the app data
+/// directory (`kb/kb-<workdir>-<hash>`). Call after the cwd is canonicalized
+/// (chdir).
 #[cfg(feature = "kb")]
-fn kb_dir_for_display(config: &Config) -> Option<std::path::PathBuf> {
-    config
-        .kb_dir
-        .as_deref()
-        .map(std::path::PathBuf::from)
-        .or_else(crate::kb::default_kb_dir)
+fn kb_dir_for_display(_config: &Config) -> Option<std::path::PathBuf> {
+    crate::kb::default_kb_dir()
 }
 #[cfg(not(feature = "kb"))]
-fn kb_dir_for_display(config: &Config) -> Option<std::path::PathBuf> {
-    config.kb_dir.as_deref().map(std::path::PathBuf::from)
+fn kb_dir_for_display(_config: &Config) -> Option<std::path::PathBuf> {
+    None
 }
 
 #[cfg(test)]

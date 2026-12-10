@@ -50,7 +50,7 @@ Options can be set via environment variables or command-line flags (flags take p
 | `-P, --llm-provider <PROVIDER>` | `LLM_PROVIDER` | LLM API provider (auto-detected from URL if not specified). | (auto) |
 | `--provider-extras <EXTRAS>` | `PROVIDER_EXTRAS` | Extra provider behaviors ("dialects") for gateways (comma-separated or repeated). `opencode` = OpenCode Go session header. | (none) |
 | `-m, --llm-model <MODEL>` | `LLM_MODEL` | LLM model name to use. | `gemma4:12b` |
-| `-k, --llm-api-key <KEY>` | `LLM_API_KEY` | API key for authentication. | (none) |
+| `-k, --llm-api-key [<KEY>]` | `LLM_API_KEY` | API key. Omit the value to be prompted (hidden); `-` reads stdin. Literal values are rejected (argv/history leak). | (none) |
 | `-r, --llm-rpm <NUM>` | `LLM_RPM` | Maximum requests per minute for the LLM API. | `0` (unlimited) |
 | `-T, --max-output-tokens <NUM>` | `MAX_OUTPUT_TOKENS` | Maximum output tokens per LLM request. | `32768` |
 | `-E, --max-reasoning-empty-responses <NUM>` | `MAX_REASONING_EMPTY_RESPONSES` | Stop after N consecutive empty LLM responses in the reasoning loop (`0` = unlimited). | `2` |
@@ -65,12 +65,63 @@ Options can be set via environment variables or command-line flags (flags take p
 | `-v, --verbose-level <LEVEL>` | `VERBOSE_LEVEL` | LLM API traffic verbosity (`0`-`4`). | `1` |
 | `-p, --pretty-level <LEVEL>` | `PRETTY_LEVEL` | UI decoration level (`0`-`1`). | `1` |
 | `-s, --session-label <LABEL>` | `SESSION_LABEL` | Label for session persistence files (enables running multiple sessions). Allowed: ASCII letters, digits, `-` and `_` (1-64 bytes). | `default` |
-| (none) | `SESSION_DATA_DIR` | Root directory where session, todo-archive and resource-statistics JSONL files are stored; overrides the platform app-data directory. | (platform default) |
+| `--config <PATH>` | `AGT_CONFIG` | Config file to load (default: platform config directory). A relative path is resolved against the initial working directory, before `-w` changes it. | (platform default) |
+| `--no-config` | (none) | Ignore the config file entirely (built-in defaults, CLI and env only). Mutually exclusive with `--config`. | false |
+| `--no-log` | `AGT_NO_LOG` | Disable the application log. | false |
 | `-o, --output <FILE>` | `OUTPUT_FILE` | Write each turn's final LLM response to a file. | (none) |
-| `--unsafe-reflex` | `UNSAFE_REFLEX_MODE` | Bypasses manual confirmation for tool-execution safety checkpoints. Never applies to `mini_python_interpreter` (it runs arbitrary code) or the `repo_*` git tools. | false |
-| `--mini-python-auto-confirm <MODE>` | `MINI_PYTHON_AUTO_CONFIRM` | Auto-approve `mini_python_interpreter` without confirmation: `ro` = read-only workspace mount (writes fail inside the sandbox), `rw` = read-write workspace mount. `ask` (default) prompts `y/N`. Independent of `--unsafe-reflex`. | `ask` |
-| `--git-auto-confirm <MODE>` | `GIT_AUTO_CONFIRM` | Auto-approve the read-only `repo_*` git tools: `ro` (default) or `ask`. `rw` is reserved for future write tools and is rejected at startup. Independent of `--unsafe-reflex`. | `ro` |
+| `--unsafe-grant-general <MASK>` | `AGT_GRANT_GENERAL` | Grant for the general tools (`read_file`, `write_file`, `grep_search`, `fetch_web`, `calc`, …). | `rwx` |
+| `--unsafe-grant-data <MASK>` | `AGT_GRANT_DATA` | Grant for `data_search` / `data_schema` (read-only). | `r--` |
+| `--unsafe-grant-kb <MASK>` | `AGT_GRANT_KB` | Grant for the KB tools (reads and writes). | `rw-` |
+| `--unsafe-grant-python <MASK>` | `AGT_GRANT_PYTHON` | Grant for `mini_python_interpreter`; `w` selects the read-only / read-write workspace mount. | `-wx` |
+| `--unsafe-grant-git <MASK>` | `AGT_GRANT_GIT` | Grant for the read-only `repo_*` tools. | `r--` |
+| `--unsafe-grant-bash <MASK>` | `AGT_GRANT_BASH` | Grant for `execute_bash`; every command is classified as `r`, `w`, or `x` first. | `rwx` |
+| `--unsafe-grant-dev <PROFILE[:MASK]>` | `AGT_GRANT_DEV` | Development command profiles to allow (repeatable or comma-separated). The tool itself is not implemented yet. | (none) |
 | `license` | (none) | Subcommand: print the third-party license notices bundled into this binary and exit. | (none) |
+
+### Unsafe Autonomy
+
+By default the agent asks `y/N` before executing a tool. The `--unsafe-grant-*` options
+hand that decision to a policy — convenient, and dangerous if you grant too much. Each
+grant covers one tool family and is written as a mask of three capabilities, ordered
+`r` `w` `x`:
+
+| Character | Meaning |
+| :-- | :-- |
+| `-` | Denied: the capability is unavailable and the tool is hidden |
+| `r` `w` `x` | Permitted, but each call asks `y/N` |
+| `R` `W` `X` | Permitted without confirmation (automatic) |
+
+Examples: `rwx` asks for everything; `Rw-` runs reads automatically and still asks for
+writes; `RW-` runs reads and writes automatically; `--X` runs execution automatically with
+writes denied (mini-python then gets a read-only mount).
+
+When something is automatic, startup prints `[Warning] no confirmation for: …`, and every
+change is logged. Bash commands are classified `r` / `w` / `x` before the grant applies;
+that classification is an approval heuristic, not a sandbox.
+
+### Config File
+
+Options can also be given defaults in a TOML file. The file only fills options that were **not** set by the command line or the environment (`CLI > env > config > built-in default`).
+
+- Linux / macOS: `~/.config/always-goofy-things/config.toml` (respects `XDG_CONFIG_HOME`)
+- Windows: `%APPDATA%\always-goofy-things\config.toml`
+
+```toml
+schema_version = 1
+[llm]
+model = "gemini-3.5-flash-lite"
+url = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+[ui]
+verbose-level = 2
+[tools]
+only-tools = ["read_file", "grep_search"]
+```
+
+Secrets, the `--unsafe-grant-*` settings and per-run options (`-w`, `-o`, `--session-label`) cannot be stored there. Unknown keys and tables are warned about (except `[dev_commands.*]`); invalid values abort startup.
+
+Unsafe autonomy can still be changed **for the current run** with `/config <family> <MASK>` (e.g. `/config kb Rw-`, `/config general RWX`); those changes are never written to the file and are logged to the application log.
+
+Inside the app, `/config` lists the effective values with their origin (`cli` / `env` / `config`), `/config save <key> [<value>]` persists a setting, `/config unset <key>` removes one, `/config reset` reloads the file, and `/config path` prints the file in use. `--config <PATH>` (or `AGT_CONFIG`) selects another file; `--no-config` disables configuration.
 
 ### LLM Provider (`LLM_PROVIDER`)
 
@@ -123,6 +174,22 @@ Controls how much LLM API traffic is displayed on the terminal.
 Controls the visual styling and decorations applied to the terminal output.
 - `0`: Plain - no colors or visual decorations
 - `1`: Standard - colored text with structured sections and separators
+
+## Configuration and Log Files
+
+| Purpose | Linux / macOS (XDG) | Windows |
+| :-- | :-- | :-- |
+| Settings | `~/.config/always-goofy-things/config.toml` | `%APPDATA%\always-goofy-things\config.toml` |
+| Sessions, stats, archives, app log | `~/.local/state/always-goofy-things/` | `%LOCALAPPDATA%\always-goofy-things\state\` |
+| Knowledge base | `~/.local/share/always-goofy-things/kb/` | `%LOCALAPPDATA%\always-goofy-things\data\kb\` |
+
+- `sessions/<label>.last.jsonl` / `sessions/<label>.previous.jsonl` - conversation history
+- `stats/<label>.<YYYYMMDD>.jsonl` - one LLM-call record per line, per day
+- `archives/todo_<i>_<label>.<timestamp>.jsonl` - per-task todo session archives
+- `logs/agent.<YYYYMMDD>.jsonl` - decisions and errors (tool approvals, dangerous flags, LLM/tool/config errors, panics). Conversation bodies and secrets are never written. `--no-log` disables it.
+- The knowledge base is one library per workspace: `kb/kb-<sanitized-workdir>-<hash8>/`.
+
+Retention is applied at startup: logs 30 days or 100 files, stats 90 days, archives 90 days or 200 files. Older files can simply be deleted.
 
 ### Todo Jobs (`/job`)
 

@@ -1398,14 +1398,15 @@ pub(crate) struct CalcLedger {
 
 impl CalcLedger {
     /// Ledger destination: job sessions append under `<workspace>/artifacts/`
-    /// (citable `[C-XXXX]`); dialogue sessions append to the session data dir.
+    /// (citable `[C-XXXX]`); dialogue sessions append under `<state>/sessions/`.
     pub(crate) fn new(session_label: &str, job_scoped: bool) -> Self {
+        let ledger_dir = persistence::sessions_dir().ok();
         Self {
             path: resolve_ledger_path(
                 session_label,
                 job_scoped,
                 tools::workspace_root(),
-                persistence::data_dir().as_deref(),
+                ledger_dir.as_deref(),
             ),
         }
     }

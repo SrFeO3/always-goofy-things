@@ -12,14 +12,14 @@ use crate::model::{FunctionCall, ToolCall, Usage};
 
 fn load_current_session(label: &str) -> anyhow::Result<Vec<crate::model::Message>> {
     let path = super::last_session_path(label)
-        .ok_or_else(|| anyhow::anyhow!("Could not determine session file path"))?;
+        .map_err(|e| anyhow::anyhow!("Could not determine session file path: {e}"))?;
     super::read_messages_from(&path)
 }
 
-/// Serializes persistence tests (`SESSION_DATA_DIR` is process-global).
+/// Serializes persistence tests (`AGT_TEST_ROOT` is process-global).
 static PERSIST_LOCK: Mutex<()> = Mutex::new(());
 
-/// Points persistence at a unique temp dir, cleaned up on drop.
+/// Points the layout at a unique temp root, cleaned up on drop.
 struct TestDir(PathBuf);
 
 impl TestDir {
@@ -34,15 +34,16 @@ impl TestDir {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         // Rust 2024 marks `set_var` unsafe; `PERSIST_LOCK` serializes tests so
-        // no other thread observes the override mid-window.
-        unsafe { std::env::set_var("SESSION_DATA_DIR", &dir) };
+        // no other thread observes the override mid-window. The override is
+        // honoured in debug builds only (`AGT_TEST_ROOT`).
+        unsafe { std::env::set_var("AGT_TEST_ROOT", &dir) };
         Self(dir)
     }
 }
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        unsafe { std::env::remove_var("SESSION_DATA_DIR") };
+        unsafe { std::env::remove_var("AGT_TEST_ROOT") };
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -309,18 +310,15 @@ fn test_stats_do_not_mix_into_conversation() {
     assert!(restore_previous_session(label).unwrap().is_empty());
 }
 
-/// Re-archiving a task keeps the previous archive under a timestamped name.
+/// Each archive run gets its own timestamped file; nothing is overwritten.
 #[test]
-fn test_todo_archive_preserves_existing_archive() {
+fn test_todo_archive_keeps_each_run() {
     let _g = PERSIST_LOCK.lock().unwrap();
     let _d = TestDir::new();
     let label = "archive_keep";
     let task_index = 3usize;
-    let data_dir = std::env::var("SESSION_DATA_DIR").unwrap();
-    let archive =
-        std::path::Path::new(&data_dir).join(format!("todo_loop_{}_{}.jsonl", task_index, label));
+    let archives_dir = crate::paths::get().unwrap().archives_dir();
 
-    // Archive, then re-archive the same task (resume).
     append_message_to_session(
         label,
         &Message {
@@ -331,7 +329,10 @@ fn test_todo_archive_preserves_existing_archive() {
     )
     .unwrap();
     archive_todo_session(label, task_index).unwrap();
-    assert!(archive.exists(), "first archive must exist");
+
+    // Sleep a second so the two timestamped names cannot collide on file
+    // systems with second resolution.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
 
     append_message_to_session(
         label,
@@ -344,33 +345,32 @@ fn test_todo_archive_preserves_existing_archive() {
     .unwrap();
     archive_todo_session(label, task_index).unwrap();
 
-    // The canonical archive holds the new session; the old one is kept
-    // under a timestamped name.
-    let archived = read_messages_from(&archive).unwrap();
-    assert!(
-        archived.iter().any(|m| m.content == "second"),
-        "canonical archive must hold the newest session"
-    );
-    let backups: Vec<_> = std::fs::read_dir(&data_dir)
+    let mut files: Vec<_> = std::fs::read_dir(&archives_dir)
         .unwrap()
         .filter_map(|e| e.ok())
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            name.starts_with(&format!("todo_loop_{}_{}_", task_index, label))
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&format!("todo_{task_index}_{label}.")))
         })
         .collect();
-    assert_eq!(
-        backups.len(),
-        1,
-        "previous archive must be preserved with a timestamp suffix"
-    );
+    files.sort();
+    assert_eq!(files.len(), 2, "one archive per run: {files:?}");
+
+    let contents: Vec<String> = files
+        .iter()
+        .flat_map(|p| read_messages_from(p).unwrap())
+        .map(|m| m.content)
+        .collect();
+    assert!(contents.iter().any(|c| c == "first"));
+    assert!(contents.iter().any(|c| c == "second"));
 }
 
-/// Todo archives must land in the same data root as the session files, so a
-/// `SESSION_DATA_DIR` override relocates everything together and `rename` never
-/// crosses filesystems.
+/// Archives land under the state directory (so a test/root override relocates
+/// sessions, stats and archives together and `rename` never crosses devices).
 #[test]
-fn test_todo_archive_uses_data_dir_override() {
+fn test_todo_archive_uses_state_override() {
     let _g = PERSIST_LOCK.lock().unwrap();
     let _d = TestDir::new();
     let label = "archive_test";
@@ -387,23 +387,24 @@ fn test_todo_archive_uses_data_dir_override() {
     )
     .unwrap();
     let last = last_session_path(label).unwrap();
-    assert!(last.exists(), "last_session must exist before archiving");
+    assert!(last.exists(), "last session must exist before archiving");
 
     archive_todo_session(label, task_index).unwrap();
 
-    // The archive must live under the SESSION_DATA_DIR override.
-    let data_dir = std::env::var("SESSION_DATA_DIR").unwrap();
-    let archive =
-        std::path::Path::new(&data_dir).join(format!("todo_loop_{}_{}.jsonl", task_index, label));
-    assert!(
-        archive.exists(),
-        "todo archive must live under SESSION_DATA_DIR: {}",
-        archive.display()
+    let archives_dir = crate::paths::get().unwrap().archives_dir();
+    let archived: Vec<_> = std::fs::read_dir(&archives_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert_eq!(
+        archived.len(),
+        1,
+        "archive must live under the state directory"
     );
     // And the original session file must be renamed away.
     assert!(
         !last.exists(),
-        "last_session should be renamed to the archive"
+        "session file should be renamed to the archive"
     );
 }
 
@@ -500,6 +501,7 @@ fn test_legacy_lines_without_session_id_still_load() {
     let legacy =
         "{\"role\":\"system\",\"content\":\"sys\"}\n{\"role\":\"user\",\"content\":\"q1\"}\n";
     let path = last_session_path(label).unwrap();
+    crate::paths::ensure_parent(&path).unwrap();
     std::fs::write(&path, legacy).unwrap();
 
     let loaded = load_current_session(label).unwrap();
@@ -545,10 +547,37 @@ fn test_legacy_lines_without_content_blocks_still_load() {
 
     let legacy = "{\"role\":\"assistant\",\"content\":\"old answer\"}\n";
     let path = last_session_path(label).unwrap();
+    crate::paths::ensure_parent(&path).unwrap();
     std::fs::write(&path, legacy).unwrap();
 
     let loaded = load_current_session(label).unwrap();
     assert_eq!(loaded.len(), 1);
     assert!(loaded[0].content_blocks.is_empty());
     assert_eq!(loaded[0].content, "old answer");
+}
+
+/// Count-based retention keeps the newest dated files; `max_files = 0` keeps
+/// all of them.
+#[test]
+fn test_prune_dir_enforces_file_count() {
+    let _g = PERSIST_LOCK.lock().unwrap();
+    let _d = TestDir::new();
+    let dir = crate::paths::get().unwrap().logs_dir();
+    crate::paths::ensure_dir(&dir).unwrap();
+
+    for day in 0..5 {
+        std::fs::write(dir.join(format!("agent.2026010{day}.jsonl")), "").unwrap();
+    }
+
+    super::prune_dir(&dir, 30, 0);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5, "0 = no cap");
+
+    super::prune_dir(&dir, 30, 2);
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["agent.20260103.jsonl", "agent.20260104.jsonl"]);
 }

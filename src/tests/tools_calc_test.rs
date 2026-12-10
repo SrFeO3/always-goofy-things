@@ -618,24 +618,20 @@ fn ledger_records_success_and_error() {
 
 #[tokio::test]
 async fn tool_definition_and_dispatch() {
-    let defs = crate::tools::get_tool_definitions(
-        None,
-        None,
-        crate::startup::MiniPythonAutoConfirm::Ask,
-        |_| true,
-    );
+    let defs =
+        crate::tools::get_tool_definitions(None, false, &crate::runtime::Policy::default(), |_| {
+            true
+        });
     let names: Vec<&str> = defs
         .iter()
         .filter_map(|d| d["function"]["name"].as_str())
         .collect();
     assert!(names.contains(&"calc"), "calc must be in default tool list");
 
-    let defs = crate::tools::get_tool_definitions(
-        None,
-        None,
-        crate::startup::MiniPythonAutoConfirm::Ask,
-        |n| n != "calc",
-    );
+    let defs =
+        crate::tools::get_tool_definitions(None, false, &crate::runtime::Policy::default(), |n| {
+            n != "calc"
+        });
     let names: Vec<&str> = defs
         .iter()
         .filter_map(|d| d["function"]["name"].as_str())

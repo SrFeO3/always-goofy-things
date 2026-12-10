@@ -38,9 +38,9 @@ use reqwest::redirect;
 use serde_json::json;
 
 use crate::file::{self, FileType};
+use crate::grant::{Class, Level, Mask, decide};
 #[cfg(feature = "kb")]
 use crate::kb;
-use crate::reflex::auto_confirm;
 use crate::startup::{C_CYAN, RESET};
 use crate::tools_calc;
 use crate::tools_data;
@@ -375,8 +375,8 @@ impl ToolRunDecision {
 /// LLM never learns about (and normally never calls) disabled tools.
 pub fn get_tool_definitions(
     db_type: Option<&str>,
-    kb_dir: Option<&str>,
-    mini_python_auto_confirm: crate::startup::MiniPythonAutoConfirm,
+    kb_enabled: bool,
+    policy: &crate::runtime::Policy,
     is_enabled: impl Fn(&str) -> bool,
 ) -> Vec<serde_json::Value> {
     let mut tools = vec![
@@ -647,7 +647,7 @@ pub fn get_tool_definitions(
             "function": {
                 "name": "mini_python_interpreter",
                 "description": crate::tools_pymini::tool_description(
-                    mini_python_auto_confirm != crate::startup::MiniPythonAutoConfirm::Ro
+                    policy.python.allows(Class::Write)
                 ),
                 "parameters": {
                     "type": "object",
@@ -671,12 +671,11 @@ pub fn get_tool_definitions(
         tools.push(tools_data::build_data_schema_def());
     }
 
-    // Conditionally append KB tools when a KB directory is resolved (the
-    // app defaults it to the app-data dir at startup). KB tools are
-    // KB-dedicated: they only ever touch the single <kb>/db/library.sqlite
-    // file (never a generic SQL target). Compiled only with the `kb` feature.
+    // Conditionally append KB tools when the `kb` feature resolved a
+    // library at startup. KB tools are KB-dedicated: they only ever touch the
+    // single <kb>/db/library.sqlite file (never a generic SQL target).
     #[cfg(feature = "kb")]
-    if kb_dir.is_some() {
+    if kb_enabled {
         tools.push(kb::build_kb_search_def());
         tools.push(kb::build_kb_schema_def());
         tools.push(kb::build_kb_read_def());
@@ -684,14 +683,14 @@ pub fn get_tool_definitions(
         tools.push(kb::build_kb_update_def());
     }
     #[cfg(not(feature = "kb"))]
-    let _ = kb_dir;
+    let _ = kb_enabled;
 
-    // Hide disabled tools from the LLM.
+    // Hide disabled tools, and tools whose capability is denied by the mask.
     tools.retain(|def| {
         def.get("function")
             .and_then(|f| f.get("name"))
             .and_then(|n| n.as_str())
-            .is_some_and(&is_enabled)
+            .is_some_and(|name| is_enabled(name) && tool_allowed(policy, name))
     });
     tools
 }
@@ -896,22 +895,86 @@ fn validate_path(path: &str) -> Result<()> {
     resolve_workspace_path(workspace_root(), path).map(|_| ())
 }
 
+/// Tool family a call belongs to; selects the mask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    General,
+    Data,
+    Kb,
+    Python,
+    Git,
+    Bash,
+}
+
+impl Family {
+    fn label(self) -> &'static str {
+        match self {
+            Family::General => "general",
+            Family::Data => "data",
+            Family::Kb => "kb",
+            Family::Python => "python",
+            Family::Git => "git",
+            Family::Bash => "bash",
+        }
+    }
+}
+
+/// Family and base class of a tool. Unknown names are denied: a new tool
+/// must declare its class here before it can run.
+fn family_and_class(name: &str) -> Option<(Family, Class)> {
+    match name {
+        "read_file" | "list_directory" | "grep_search" | "fetch_web" | "json_query"
+        | "text_inspect" => Some((Family::General, Class::Read)),
+        "write_file" | "str_replace_editor" => Some((Family::General, Class::Write)),
+        "calc" => Some((Family::General, Class::Exec)),
+        "data_search" | "data_schema" => Some((Family::Data, Class::Read)),
+        "kb_search" | "kb_schema" | "kb_read" => Some((Family::Kb, Class::Read)),
+        "kb_insert" | "kb_update" => Some((Family::Kb, Class::Write)),
+        "mini_python_interpreter" => Some((Family::Python, Class::Exec)),
+        "execute_bash" => Some((Family::Bash, Class::Exec)),
+        name if crate::tools_git::is_git_tool(name) => Some((Family::Git, Class::Read)),
+        _ => None,
+    }
+}
+
+fn mask_of(policy: &crate::runtime::Policy, family: Family) -> Mask {
+    match family {
+        Family::General => policy.general,
+        Family::Data => policy.data,
+        Family::Kb => policy.kb,
+        Family::Python => policy.python,
+        Family::Git => policy.git,
+        Family::Bash => policy.bash,
+    }
+}
+
+/// Whether the policy lets this tool exist at all (registration filter).
+/// Bash is kept while any capability is allowed because its class depends on
+/// the command.
+pub(crate) fn tool_allowed(policy: &crate::runtime::Policy, name: &str) -> bool {
+    let Some((family, class)) = family_and_class(name) else {
+        return false;
+    };
+    let mask = mask_of(policy, family);
+    match family {
+        Family::Bash => {
+            mask.allows(Class::Read) || mask.allows(Class::Write) || mask.allows(Class::Exec)
+        }
+        _ => mask.allows(class),
+    }
+}
+
 /// Confirms tool execution (via user interaction or auto-rules).
 /// This function encapsulates the approval logic for tool execution.
 /// Returns `ToolRunDecision` - whether to proceed and how it was decided.
 /// I/O errors are handled internally and returned as `SystemError`.
-#[allow(clippy::too_many_arguments)]
 pub async fn confirm_execute_tool(
     name: &str,
     args: &serde_json::Value,
-    unsafe_reflex: bool,
-    db_unsafe_reflex: bool,
-    kb_auto_confirm: crate::startup::KbAutoConfirm,
-    mini_python_auto_confirm: crate::startup::MiniPythonAutoConfirm,
-    git_auto_confirm: crate::startup::GitAutoConfirm,
+    policy: &crate::runtime::Policy,
     is_enabled: impl Fn(&str) -> bool,
 ) -> ToolRunDecision {
-    // Disabled tools are rejected before any prompt or auto-confirm:
+    // Disabled tools are rejected before any prompt or confirmation:
     // no user interaction, just a system error result fed back to the LLM.
     if !is_enabled(name) {
         return ToolRunDecision::new(
@@ -924,98 +987,65 @@ pub async fn confirm_execute_tool(
         );
     }
 
-    // data_search / data_schema are read-only queries, auto-confirmed under
-    // --db-unsafe-reflex (or the global --unsafe-reflex) via auto_confirm.
-    let is_data_tool = matches!(name, "data_search" | "data_schema");
+    // json_query / text_inspect are read-only and side-effect free, so they
+    // never prompt (unless the read capability is denied).
+    let always_auto = matches!(name, "json_query" | "text_inspect");
 
-    // json_query is read-only and runs in a resource-limited child with no
-    // file or environment access, so it is approved without a prompt.
-    if name == "json_query" {
+    let Some((family, base_class)) = family_and_class(name) else {
         return ToolRunDecision::new(
-            true,
-            ToolRunDecisionKind::AutoConfirm,
-            Some("json_query: read-only JSON query in a resource-limited child".to_string()),
-        );
-    }
-
-    // text_inspect is read-only, bounded, and runs in-process (no shell or
-    // child), so it is approved without a prompt.
-    if name == "text_inspect" {
-        return ToolRunDecision::new(
-            true,
-            ToolRunDecisionKind::AutoConfirm,
-            Some("text_inspect: read-only text inspection".to_string()),
-        );
-    }
-
-    // KB tools: approved only by --kb-auto-confirm (ro / rw); the global
-    // --unsafe-reflex does not apply and they never reach auto_confirm.
-    #[cfg(feature = "kb")]
-    let is_kb_tool = {
-        let is_kb_read = matches!(name, "kb_search" | "kb_schema" | "kb_read");
-        let is_kb_tool = is_kb_read || matches!(name, "kb_insert" | "kb_update");
-        let confirmed = is_kb_tool
-            && match kb_auto_confirm {
-                crate::startup::KbAutoConfirm::Rw => true,
-                crate::startup::KbAutoConfirm::Ro => is_kb_read,
-                crate::startup::KbAutoConfirm::Ask => false,
-            };
-        if confirmed {
-            let reason = Some(
-                "KB-dedicated (single library.sqlite): approved by --kb-auto-confirm".to_string(),
-            );
-            return ToolRunDecision::new(true, ToolRunDecisionKind::AutoConfirm, reason);
-        }
-        is_kb_tool
-    };
-    #[cfg(not(feature = "kb"))]
-    let _ = kb_auto_confirm;
-
-    // mini_python_interpreter runs arbitrary code, approved ONLY by its own
-    // gate (--mini-python-auto-confirm). The global --unsafe-reflex never
-    // applies; `ask` mode falls through to the interactive y/N prompt below.
-    let is_mini_python = name == "mini_python_interpreter";
-    if is_mini_python && let Some(write) = mini_python_auto_confirm.auto_approve() {
-        let reason = Some(format!(
-            "mini_python_interpreter: approved by --mini-python-auto-confirm ({})",
-            if write { "rw" } else { "ro" }
-        ));
-        return ToolRunDecision {
-            proceed: true,
-            kind: ToolRunDecisionKind::AutoConfirm,
-            reason,
-            mini_python_write: Some(write),
-        };
-    }
-
-    // Git tools use only --git-auto-confirm. Reads are approved by ro/rw;
-    // ask falls through to the interactive y/N prompt below.
-    let is_git_tool = crate::tools_git::is_git_tool(name);
-    if is_git_tool && git_auto_confirm.auto_approve_read() {
-        return ToolRunDecision::new(
-            true,
-            ToolRunDecisionKind::AutoConfirm,
+            false,
+            ToolRunDecisionKind::SystemError,
             Some(format!(
-                "git read-only: approved by --git-auto-confirm ({})",
-                git_auto_confirm
+                "[TOOL_DENIED] '{name}' has no permission class; add it to the grant table."
             )),
         );
+    };
+    let mut classes = vec![base_class];
+    let mut python_write = None;
+    match family {
+        Family::Bash => {
+            let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            classes = vec![crate::reflex_literal::classify_command(command)];
+        }
+        Family::Python => {
+            // `w` decides the sandbox mount: read-only or read-write.
+            let write = policy.python.allows(Class::Write);
+            if write {
+                classes.push(Class::Write);
+            }
+            python_write = Some(write);
+        }
+        _ => {}
     }
 
-    #[cfg(feature = "kb")]
-    let effective_unsafe = (unsafe_reflex || (is_data_tool && db_unsafe_reflex))
-        && !is_kb_tool
-        && !is_mini_python
-        && !is_git_tool;
-    #[cfg(not(feature = "kb"))]
-    let effective_unsafe =
-        (unsafe_reflex || (is_data_tool && db_unsafe_reflex)) && !is_mini_python && !is_git_tool;
-
-    if effective_unsafe
-        && let (proceed, reason) = auto_confirm(name, args)
-        && proceed
-    {
-        return ToolRunDecision::new(true, ToolRunDecisionKind::AutoConfirm, reason);
+    let mask = mask_of(policy, family);
+    let level = match decide(mask, &classes) {
+        Level::Ask if always_auto => Level::Auto,
+        level => level,
+    };
+    match level {
+        Level::Deny => {
+            return ToolRunDecision::new(
+                false,
+                ToolRunDecisionKind::SystemError,
+                Some(format!(
+                    "[TOOL_DENIED] '{name}' is denied by the {} grant ({mask}).",
+                    family.label()
+                )),
+            );
+        }
+        Level::Auto => {
+            return ToolRunDecision {
+                proceed: true,
+                kind: ToolRunDecisionKind::AutoConfirm,
+                reason: Some(format!(
+                    "allowed automatically by the {} grant ({mask})",
+                    family.label()
+                )),
+                mini_python_write: python_write,
+            };
+        }
+        Level::Ask => {}
     }
 
     // Tool approval is read from the child's stdin. In the GUI build this is
@@ -1048,8 +1078,7 @@ pub async fn confirm_execute_tool(
             proceed: true,
             kind: ToolRunDecisionKind::UserConfirm,
             reason: None,
-            // ask-mode approval of mini python runs read-write.
-            mini_python_write: is_mini_python.then_some(true),
+            mini_python_write: python_write,
         }
     } else {
         ToolRunDecision::new(false, ToolRunDecisionKind::UserCancel, None)

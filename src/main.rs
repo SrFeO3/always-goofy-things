@@ -23,16 +23,18 @@ use std::io;
 use std::io::Write;
 
 use anyhow::{Result, anyhow};
-use clap::Parser;
 use rustyline::error::ReadlineError;
 use rustyline::{Cmd, DefaultEditor, KeyEvent};
 
+mod applog;
 mod attach;
 mod cmd;
 mod compat_provider;
 mod compat_resilience;
+mod config;
 mod file;
 mod file_pdf;
+mod grant;
 #[cfg(feature = "gui")]
 mod gui;
 mod job;
@@ -44,14 +46,16 @@ mod kb_analyze;
 mod kb_schema;
 mod llm_stats;
 mod model;
+mod paths;
 mod persistence;
 mod pretty;
 mod pretty_data;
 #[cfg(feature = "kb")]
 mod pretty_kb;
 mod reasoning;
-mod reflex;
 mod reflex_literal;
+mod runtime;
+mod secret;
 mod session;
 mod stable_hash;
 mod startup;
@@ -85,6 +89,21 @@ const THIRD_PARTY_LICENSES: &str =
 const THIRD_PARTY_LICENSES: &str =
     include_str!("../third_party_licenses/THIRD_PARTY_LICENSES-no-feature.txt");
 
+/// Whether the user disabled the app log (`--no-log` or a truthy env value).
+/// Accepts the same words as clap's bool parser.
+fn logging_disabled() -> bool {
+    if std::env::args_os().any(|arg| arg == "--no-log") {
+        return true;
+    }
+    match std::env::var("AGT_NO_LOG") {
+        Ok(value) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on" | "y" | "t"
+        ),
+        Err(_) => false,
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Hidden self-exec child for `json_query`: read the envelope from stdin and
@@ -95,13 +114,62 @@ async fn main() -> Result<()> {
         return tools_json::run_child();
     }
 
-    let mut config = startup::Config::parse();
+    let (mut config, mut resolution) = match startup::Config::resolve() {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            // The app log settings are not resolved yet; log the failure when
+            // logging is not explicitly disabled.
+            if !logging_disabled() {
+                let _ = applog::init(true);
+                applog::error("config", &error.to_string());
+            }
+            return Err(error);
+        }
+    };
 
     // `license` subcommand: show the third-party notices and exit.
     if let Some(startup::Command::License) = config.command {
         print!("{}", THIRD_PARTY_LICENSES);
         return Ok(());
     }
+
+    // Runtime policy (dangerous flags) starts from the resolved CLI/env values
+    // and can be changed later with `/config`.
+    runtime::init(runtime::Policy::from_config(&config));
+
+    // Application log and state retention (best-effort).
+    applog::init(!config.no_log)?;
+    applog::install_panic_hook();
+    persistence::prune_state();
+    applog::event(
+        "info",
+        "startup",
+        &[
+            ("version", serde_json::json!(env!("CARGO_PKG_VERSION"))),
+            ("session", serde_json::json!(config.session_label)),
+            (
+                "grant_general",
+                serde_json::json!(runtime::get().general.to_string()),
+            ),
+            (
+                "grant_data",
+                serde_json::json!(runtime::get().data.to_string()),
+            ),
+            ("grant_kb", serde_json::json!(runtime::get().kb.to_string())),
+            (
+                "grant_python",
+                serde_json::json!(runtime::get().python.to_string()),
+            ),
+            (
+                "grant_git",
+                serde_json::json!(runtime::get().git.to_string()),
+            ),
+            (
+                "grant_bash",
+                serde_json::json!(runtime::get().bash.to_string()),
+            ),
+        ],
+    );
 
     let provider: LlmProvider = config
         .provider
@@ -116,22 +184,12 @@ async fn main() -> Result<()> {
     }
 
     // Set working directory and print banner (all modes)
-    let _current_dir = startup::print_startup_info(&mut config, &provider)?;
+    let _current_dir = startup::print_startup_info(&mut config, &provider, &resolution)?;
 
-    // KB feature: resolve the directory once (--kb-dir / KB_DIR, or the
-    // app-data default, after chdir) so the whole app sees one value -
-    // including tool registration and the system prompt.
-    #[cfg(feature = "kb")]
-    let config = {
-        let mut c = config;
-        if c.kb_dir.is_none() {
-            c.kb_dir = kb::default_kb_dir().map(|d| d.to_string_lossy().into_owned());
-        }
-        c
-    };
+    // KB feature: one per-workspace library under the data directory.
 
     // KB feature: init once per process (run granularity = one process
-    // start). Dir = --kb-dir / KB_DIR or the app-data default.
+    // start). The directory is derived from the workspace.
     #[cfg(feature = "kb")]
     let kb_ctx = {
         let store = kb::kb_context_from_config(&config)?;
@@ -172,6 +230,10 @@ async fn main() -> Result<()> {
 
     // Main conversation loop
     loop {
+        // Recompute per turn so a runtime `llm.*` change takes effect.
+        let provider = config
+            .provider
+            .unwrap_or_else(|| compat_provider::detect_provider(&config.llm_url));
         let query_prompt = format!("\nUser-{} (Enter=send, Ctrl+O=newline) > ", session.turn);
         let readline = query_reader.readline(&query_prompt);
         let input = match readline {
@@ -223,12 +285,14 @@ async fn main() -> Result<()> {
                         continue;
                     }
                     Err(e) => {
-                        eprintln!("\x1b[91mJob error: {}\x1b[0m", e);
+                        applog::error("job_error", &e.to_string());
+                        eprintln!("\x1b[91mJob error: {}\x1b[0m", secret::mask(&e.to_string()));
                         continue;
                     }
                 },
                 Err(msg) => {
-                    eprintln!("\x1b[91mSlash command error: {}\x1b[0m", msg);
+                    applog::error("slash_command_error", &msg);
+                    eprintln!("\x1b[91mSlash command error: {}\x1b[0m", secret::mask(&msg));
                     continue;
                 }
             }
@@ -240,6 +304,13 @@ async fn main() -> Result<()> {
             &mut settings,
             &metrics,
             kb_ctx.as_ref(),
+            &mut cmd::ConfigCtx {
+                store: &mut resolution.store,
+                config: &mut config,
+                origins: &resolution.origins,
+                #[cfg(feature = "kb")]
+                kb_ctx: kb_ctx.as_ref(),
+            },
         ) {
             match result {
                 cmd::SlashCmdResult::NoAdvance => continue,

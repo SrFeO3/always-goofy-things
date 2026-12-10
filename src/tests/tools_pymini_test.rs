@@ -561,10 +561,15 @@ fn description_matches_capability_and_lists_the_subset() {
     }
 }
 
+fn python_policy(python: &str) -> crate::runtime::Policy {
+    let mut policy = crate::runtime::Policy::default();
+    policy.python = crate::grant::Mask::parse(python).unwrap();
+    policy
+}
+
 #[test]
 fn tool_definitions_carry_the_mini_tool() {
-    use crate::startup::MiniPythonAutoConfirm;
-    let defs = crate::tools::get_tool_definitions(None, None, MiniPythonAutoConfirm::Ask, |_| true);
+    let defs = crate::tools::get_tool_definitions(None, false, &python_policy("-wx"), |_| true);
     let mini = defs
         .iter()
         .find(|d| d["function"]["name"] == "mini_python_interpreter")
@@ -575,8 +580,8 @@ fn tool_definitions_carry_the_mini_tool() {
         serde_json::json!(["code"])
     );
 
-    // ro sessions get the read-only description (no write examples).
-    let defs = crate::tools::get_tool_definitions(None, None, MiniPythonAutoConfirm::Ro, |_| true);
+    // A mask without `w` gets the read-only description (no write examples).
+    let defs = crate::tools::get_tool_definitions(None, false, &python_policy("--X"), |_| true);
     let mini = defs
         .iter()
         .find(|d| d["function"]["name"] == "mini_python_interpreter")
@@ -584,7 +589,7 @@ fn tool_definitions_carry_the_mini_tool() {
     assert_eq!(mini["function"]["description"], TOOL_DESCRIPTION_RO);
 
     // The tool respects --only-tools filtering like every other tool.
-    let defs = crate::tools::get_tool_definitions(None, None, MiniPythonAutoConfirm::Ask, |n| {
+    let defs = crate::tools::get_tool_definitions(None, false, &python_policy("-wx"), |n| {
         n != "mini_python_interpreter"
     });
     assert!(
@@ -595,19 +600,14 @@ fn tool_definitions_carry_the_mini_tool() {
 
 #[tokio::test]
 async fn mini_python_uses_its_own_gate_only() {
-    use crate::startup::MiniPythonAutoConfirm;
     use crate::tools::{ToolRunDecisionKind, confirm_execute_tool};
     let args = &serde_json::json!({ "code": "print(1)" });
 
-    // ro: auto-approved, read-only.
+    // x without w: auto-approved, read-only mount.
     let d = confirm_execute_tool(
         "mini_python_interpreter",
         args,
-        false,
-        false,
-        crate::startup::KbAutoConfirm::Ask,
-        MiniPythonAutoConfirm::Ro,
-        crate::startup::GitAutoConfirm::Ro,
+        &python_policy("--X"),
         |_| true,
     )
     .await;
@@ -615,15 +615,11 @@ async fn mini_python_uses_its_own_gate_only() {
     assert_eq!(d.kind, ToolRunDecisionKind::AutoConfirm);
     assert_eq!(d.mini_python_write, Some(false));
 
-    // rw: auto-approved, read-write.
+    // x and w automatic: read-write mount.
     let d = confirm_execute_tool(
         "mini_python_interpreter",
         args,
-        false,
-        false,
-        crate::startup::KbAutoConfirm::Ask,
-        MiniPythonAutoConfirm::Rw,
-        crate::startup::GitAutoConfirm::Ro,
+        &python_policy("-WX"),
         |_| true,
     )
     .await;
@@ -631,14 +627,12 @@ async fn mini_python_uses_its_own_gate_only() {
     assert_eq!(d.mini_python_write, Some(true));
 
     // Non-mini tools carry no mini decision.
+    let mut policy = python_policy("-wx");
+    policy.general = crate::grant::Mask::parse("RWX").unwrap();
     let d = confirm_execute_tool(
         "calc",
         &serde_json::json!({ "expressions": ["1 + 1"] }),
-        true,
-        false,
-        crate::startup::KbAutoConfirm::Ask,
-        MiniPythonAutoConfirm::Ask,
-        crate::startup::GitAutoConfirm::Ro,
+        &policy,
         |_| true,
     )
     .await;
@@ -667,9 +661,11 @@ fn dispatch_reports_missing_decision_as_internal_error() {
 #[test]
 fn compat_infers_mini_python_from_code_arg() {
     use crate::model::{FunctionCall, ToolCall};
-    use crate::startup::MiniPythonAutoConfirm;
 
-    let defs = crate::tools::get_tool_definitions(None, None, MiniPythonAutoConfirm::Ask, |_| true);
+    let defs =
+        crate::tools::get_tool_definitions(None, false, &crate::runtime::Policy::default(), |_| {
+            true
+        });
     let mut calls = vec![ToolCall {
         id: String::new(),
         tool_type: "function".to_string(),

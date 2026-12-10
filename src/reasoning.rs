@@ -359,18 +359,39 @@ pub(crate) async fn run_reasoning_loop<'a>(
             if let Some(api_err) = e.downcast_ref::<LlmHttpError>()
                 && !api_err.is_retryable()
             {
+                crate::applog::event(
+                    "error",
+                    "llm_error",
+                    &[
+                        ("message", json!(e.to_string())),
+                        ("status", json!(api_err.status.as_u16())),
+                        ("retryable", json!(false)),
+                    ],
+                );
                 println!(
                     "\x1b[91m⚠️ LLM API Error (HTTP {}; not retried): {}\x1b[0m",
-                    api_err.status, e
+                    api_err.status,
+                    crate::secret::mask(&e.to_string())
                 );
                 println!("Conversation history preserved. Fix the request or start a new session.");
                 end_reason = EndReason::LlmError;
                 break 'reasoning_loop;
             }
             llm_error_count += 1;
+            crate::applog::event(
+                "error",
+                "llm_error",
+                &[
+                    ("message", json!(e.to_string())),
+                    ("attempt", json!(llm_error_count)),
+                ],
+            );
             let limit = settings.max_reasoning_llm_errors;
             if limit > 0 && llm_error_count >= limit {
-                println!("\x1b[91m⚠️ LLM Connection Error: {}\x1b[0m", e);
+                println!(
+                    "\x1b[91m⚠️ LLM Connection Error: {}\x1b[0m",
+                    crate::secret::mask(&e.to_string())
+                );
                 println!("Conversation history preserved. You can try again or rephrase.");
                 end_reason = EndReason::LlmError;
                 break 'reasoning_loop;
@@ -381,14 +402,14 @@ pub(crate) async fn run_reasoning_loop<'a>(
                     "\x1b[93m[retry {}/{}] LLM error: {}; retrying in {}s\x1b[0m",
                     llm_error_count,
                     limit,
-                    e,
+                    crate::secret::mask(&e.to_string()),
                     delay.as_secs()
                 );
             } else {
                 println!(
                     "\x1b[93m[retry {}] LLM error: {}; retrying in {}s\x1b[0m",
                     llm_error_count,
-                    e,
+                    crate::secret::mask(&e.to_string()),
                     delay.as_secs()
                 );
             }
@@ -558,18 +579,34 @@ pub(crate) async fn run_reasoning_loop<'a>(
                 // 3. Confirm and execute
                 let tool_result: serde_json::Value;
 
-                let tool_call_decision = tools::confirm_execute_tool(
-                    &call.function.name,
-                    &args,
-                    config.unsafe_reflex,
-                    config.db_unsafe_reflex,
-                    config.kb_auto_confirm,
-                    config.mini_python_auto_confirm,
-                    config.git_auto_confirm,
-                    |name| crate::session::tool_enabled(config, tool_policy, name),
-                )
-                .await;
+                let policy = crate::runtime::get();
+                let tool_call_decision =
+                    tools::confirm_execute_tool(&call.function.name, &args, &policy, |name| {
+                        crate::session::tool_enabled(config, tool_policy, name)
+                    })
+                    .await;
                 let tool_call_decision_reason = tool_call_decision.reason.as_deref().unwrap_or("");
+                crate::applog::event(
+                    if tool_call_decision.proceed {
+                        "info"
+                    } else {
+                        "warn"
+                    },
+                    "tool_decision",
+                    &[
+                        ("tool", json!(call.function.name)),
+                        (
+                            "decision",
+                            json!(if tool_call_decision.proceed {
+                                "allow"
+                            } else {
+                                "deny"
+                            }),
+                        ),
+                        ("kind", json!(format!("{:?}", tool_call_decision.kind))),
+                        ("reason", json!(tool_call_decision_reason)),
+                    ],
+                );
 
                 if !tool_call_decision.proceed {
                     match &tool_call_decision {
@@ -638,10 +675,39 @@ pub(crate) async fn run_reasoning_loop<'a>(
                     {
                         Ok(res) => {
                             println!("{}*{} Tool executed successfully.", C_GREEN, RESET);
+                            let failed = res.get("status").and_then(|v| v.as_str())
+                                == Some("error")
+                                || res.get("error").is_some();
+                            if failed {
+                                let message = res
+                                    .get("message")
+                                    .or_else(|| res.get("error"))
+                                    .map(|v| {
+                                        v.as_str()
+                                            .map(str::to_string)
+                                            .unwrap_or_else(|| v.to_string())
+                                    })
+                                    .unwrap_or_default();
+                                let message: String = message.chars().take(512).collect();
+                                crate::applog::event(
+                                    "error",
+                                    "tool_error",
+                                    &[
+                                        ("tool", json!(call.function.name)),
+                                        ("message", json!(message)),
+                                    ],
+                                );
+                            }
                             tool_result = res;
                         }
                         Err(e) => {
-                            println!("{}*{} Tool execution failed: {}", C_RED, RESET, e);
+                            crate::applog::error("tool_error", &e.to_string());
+                            println!(
+                                "{}*{} Tool execution failed: {}",
+                                C_RED,
+                                RESET,
+                                crate::secret::mask(&e.to_string())
+                            );
                             tool_result = json!({"error": e.to_string()});
                         }
                     }
@@ -755,8 +821,8 @@ pub(crate) async fn call_llm(
     let client = reqwest::Client::new();
     let tools = tools::get_tool_definitions(
         config.db_type.as_deref(),
-        config.kb_dir.as_deref(),
-        config.mini_python_auto_confirm,
+        cfg!(feature = "kb"),
+        &crate::runtime::get(),
         |n| crate::session::tool_enabled(config, tool_policy, n),
     );
     let messages_vec = messages.to_vec();
@@ -1081,7 +1147,10 @@ pub(crate) async fn call_llm(
                 if settings.verbose_level >= 1
                     && let Some(msg) = backend_msg
                 {
-                    println!("\x1b[91m[Backend Error] {}\x1b[0m", msg);
+                    println!(
+                        "\x1b[91m[Backend Error] {}\x1b[0m",
+                        crate::secret::mask(&msg)
+                    );
                 }
 
                 // 0.5 Verbose 3: Display raw SSE line for tool_call deltas
@@ -1187,7 +1256,10 @@ pub(crate) async fn call_llm(
                 if settings.verbose_level >= 1
                     && let Some(msg) = backend_msg
                 {
-                    println!("\x1b[91m[Backend Error] {}\x1b[0m", msg);
+                    println!(
+                        "\x1b[91m[Backend Error] {}\x1b[0m",
+                        crate::secret::mask(&msg)
+                    );
                 }
 
                 let msg_base = extract_msg_base(&json);
@@ -1231,8 +1303,8 @@ pub(crate) async fn call_llm(
             tool_calls,
             &tools::get_tool_definitions(
                 config.db_type.as_deref(),
-                config.kb_dir.as_deref(),
-                config.mini_python_auto_confirm,
+                cfg!(feature = "kb"),
+                &crate::runtime::get(),
                 |n| crate::session::tool_enabled(config, tool_policy, n),
             ),
         );

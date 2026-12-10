@@ -1,7 +1,7 @@
 use super::*;
 use std::fs;
 
-use crate::startup::{GitAutoConfirm, KbAutoConfirm, MiniPythonAutoConfirm};
+use crate::grant::Mask;
 
 fn execute_str_replace(args: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
     super::execute_str_replace(args)
@@ -1751,7 +1751,7 @@ fn test_tab_skip_blank_with_mixed_whitespace_indent() {
 
 #[test]
 fn test_get_tool_definitions_filters_disabled() {
-    let defs = get_tool_definitions(None, None, MiniPythonAutoConfirm::Ask, |n| {
+    let defs = get_tool_definitions(None, false, &crate::runtime::Policy::default(), |n| {
         n != "execute_bash" && n != "fetch_web"
     });
     let names: Vec<&str> = defs
@@ -1766,9 +1766,12 @@ fn test_get_tool_definitions_filters_disabled() {
 
 #[test]
 fn test_get_tool_definitions_only_data_tools_with_db_type() {
-    let defs = get_tool_definitions(Some("greptimedb"), None, MiniPythonAutoConfirm::Ask, |n| {
-        n == "data_search" || n == "data_schema"
-    });
+    let defs = get_tool_definitions(
+        Some("greptimedb"),
+        false,
+        &crate::runtime::Policy::default(),
+        |n| n == "data_search" || n == "data_schema",
+    );
     let names: Vec<&str> = defs
         .iter()
         .map(|d| d["function"]["name"].as_str().unwrap())
@@ -1776,17 +1779,12 @@ fn test_get_tool_definitions_only_data_tools_with_db_type() {
     assert_eq!(names, vec!["data_search", "data_schema"]);
 }
 
-/// KB tools are registered only when a KB directory is resolved (at startup
-/// the app defaults it to the app-data dir when --kb-dir / KB_DIR is unset).
+/// KB tools are registered only when the `kb` feature resolved a library at
+/// startup (the library always lives under the app data directory).
 #[cfg(feature = "kb")]
 #[test]
 fn test_get_tool_definitions_kb_tools_with_kb_dir() {
-    let defs = get_tool_definitions(
-        None,
-        Some("my-doc-library"),
-        MiniPythonAutoConfirm::Ask,
-        |_| true,
-    );
+    let defs = get_tool_definitions(None, true, &crate::runtime::Policy::default(), |_| true);
     let names: Vec<&str> = defs
         .iter()
         .map(|d| d["function"]["name"].as_str().unwrap())
@@ -1798,9 +1796,13 @@ fn test_get_tool_definitions_kb_tools_with_kb_dir() {
         "kb_insert",
         "kb_update",
     ] {
-        assert!(names.contains(&n), "{} must be registered with a KB dir", n);
+        assert!(
+            names.contains(&n),
+            "{} must be registered when the KB feature is on",
+            n
+        );
     }
-    let defs = get_tool_definitions(None, None, MiniPythonAutoConfirm::Ask, |_| true);
+    let defs = get_tool_definitions(None, false, &crate::runtime::Policy::default(), |_| true);
     let names: Vec<&str> = defs
         .iter()
         .map(|d| d["function"]["name"].as_str().unwrap())
@@ -1823,18 +1825,114 @@ async fn test_execute_tool_rejects_disabled() {
     );
 }
 
+fn mask(text: &str) -> Mask {
+    Mask::parse(text).unwrap()
+}
+
+fn policy(general: &str, kb: &str, python: &str, git: &str) -> crate::runtime::Policy {
+    crate::runtime::Policy {
+        general: mask(general),
+        data: mask("r--"),
+        kb: mask(kb),
+        python: mask(python),
+        git: mask(git),
+        bash: mask("rwx"),
+    }
+}
+
+fn policy_bash(bash: &str) -> crate::runtime::Policy {
+    let mut policy = crate::runtime::Policy::default();
+    policy.bash = mask(bash);
+    policy
+}
+
+#[test]
+fn unknown_tools_are_denied() {
+    let policy = crate::runtime::Policy::default();
+    assert!(!crate::tools::tool_allowed(&policy, "future_tool"));
+}
+
+#[tokio::test]
+async fn unknown_tool_call_is_rejected() {
+    let decision = confirm_execute_tool(
+        "future_tool",
+        &json!({}),
+        &crate::runtime::Policy::default(),
+        |_| true,
+    )
+    .await;
+    assert!(!decision.proceed);
+    assert_eq!(decision.kind, ToolRunDecisionKind::SystemError);
+}
+
+#[test]
+fn tool_registration_follows_masks() {
+    // general r--: reads exist, writes and exec do not.
+    let p = policy("r--", "rw-", "-wx", "r--");
+    assert!(crate::tools::tool_allowed(&p, "read_file"));
+    assert!(!crate::tools::tool_allowed(&p, "write_file"));
+    assert!(!crate::tools::tool_allowed(&p, "calc"));
+
+    // kb R--: reads exist, writes do not.
+    let p = policy("rwx", "R--", "-wx", "r--");
+    assert!(crate::tools::tool_allowed(&p, "kb_search"));
+    assert!(!crate::tools::tool_allowed(&p, "kb_insert"));
+
+    // bash stays registered while any class is allowed (class depends on the
+    // command).
+    assert!(crate::tools::tool_allowed(
+        &policy_bash("r--"),
+        "execute_bash"
+    ));
+    assert!(!crate::tools::tool_allowed(
+        &policy_bash("---"),
+        "execute_bash"
+    ));
+
+    // python without x is hidden.
+    let p = policy("rwx", "rw-", "---", "r--");
+    assert!(!crate::tools::tool_allowed(&p, "mini_python_interpreter"));
+}
+
+#[tokio::test]
+async fn bash_commands_are_gated_by_class() {
+    // R--: read commands auto-approve, writes are denied, exec is denied.
+    let p = policy_bash("R--");
+    let read = confirm_execute_tool("execute_bash", &json!({ "command": "ls -la" }), &p, |_| {
+        true
+    })
+    .await;
+    assert!(read.proceed);
+    assert_eq!(read.kind, ToolRunDecisionKind::AutoConfirm);
+
+    let write = confirm_execute_tool(
+        "execute_bash",
+        &json!({ "command": "rm -rf x" }),
+        &p,
+        |_| true,
+    )
+    .await;
+    assert!(!write.proceed);
+    assert_eq!(write.kind, ToolRunDecisionKind::SystemError);
+
+    let exec = confirm_execute_tool(
+        "execute_bash",
+        &json!({ "command": "cargo build" }),
+        &p,
+        |_| true,
+    )
+    .await;
+    assert!(!exec.proceed);
+    assert_eq!(exec.kind, ToolRunDecisionKind::SystemError);
+}
+
 #[tokio::test]
 async fn test_confirm_execute_tool_rejects_disabled_without_prompt() {
-    // Disabled tool: must be rejected as a system error
-    // before any stdin interaction or auto-confirm logic runs.
+    // Disabled tools are rejected before any prompt or mask rule.
     let decision = confirm_execute_tool(
         "execute_bash",
         &json!({ "command": "ls" }),
-        true, // unsafe_reflex would normally auto-confirm -- must NOT apply
-        false,
-        KbAutoConfirm::Ask,         // KB gate off (non-KB tool)
-        MiniPythonAutoConfirm::Ask, // mini gate off (non-mini tool)
-        crate::startup::GitAutoConfirm::Ro,
+        &policy("RWX", "RW-", "-WX", "R--"),
         |_| false,
     )
     .await;
@@ -1849,15 +1947,11 @@ async fn test_confirm_execute_tool_rejects_disabled_without_prompt() {
 }
 
 #[tokio::test]
-async fn test_confirm_execute_tool_git_ro_auto_approves_reads() {
+async fn test_confirm_execute_tool_git_auto_approves_reads() {
     let decision = confirm_execute_tool(
         "repo_status",
         &json!({}),
-        false,
-        false,
-        KbAutoConfirm::Ask,
-        MiniPythonAutoConfirm::Ask,
-        GitAutoConfirm::Ro,
+        &policy("rwx", "rw-", "-wx", "R--"),
         |_| true,
     )
     .await;
@@ -1866,16 +1960,11 @@ async fn test_confirm_execute_tool_git_ro_auto_approves_reads() {
 }
 
 #[tokio::test]
-async fn test_confirm_execute_tool_calc_follows_reflex_gate() {
-    // Under --unsafe-reflex calc auto-confirms (side-effect-free policy).
+async fn test_confirm_execute_tool_calc_auto_when_exec_is_automatic() {
     let decision = confirm_execute_tool(
         "calc",
         &json!({ "expressions": ["1 + 1"] }),
-        true,
-        false,
-        KbAutoConfirm::Ask, // KB gate off
-        MiniPythonAutoConfirm::Ask,
-        crate::startup::GitAutoConfirm::Ro,
+        &policy("RWX", "rw-", "-wx", "r--"),
         |_| true,
     )
     .await;
@@ -1885,16 +1974,10 @@ async fn test_confirm_execute_tool_calc_follows_reflex_gate() {
 
 #[tokio::test]
 async fn test_confirm_execute_tool_list_directory_tolerates_trailing_slash() {
-    // `list_directory` accepts the idiomatic trailing-slash spelling
-    // (`artifacts/`).
     let decision = confirm_execute_tool(
         "list_directory",
         &json!({ "path": "artifacts/" }),
-        true, // unsafe_reflex
-        false,
-        KbAutoConfirm::Ask, // KB gate off (list_directory is not a KB tool)
-        MiniPythonAutoConfirm::Ask, // mini gate off
-        crate::startup::GitAutoConfirm::Ro,
+        &policy("R--", "rw-", "-wx", "r--"),
         |_| true,
     )
     .await;
@@ -1905,40 +1988,40 @@ async fn test_confirm_execute_tool_list_directory_tolerates_trailing_slash() {
     assert_eq!(decision.kind, ToolRunDecisionKind::AutoConfirm);
 }
 
-/// KB approval gate: controlled only by --kb-auto-confirm (ro / rw), never
-/// by the global --unsafe-reflex.
+/// KB approval follows its own mask: `Rw-` approves reads only, `R--` denies
+/// writes outright, `RW-` approves both.
 #[cfg(feature = "kb")]
 #[tokio::test]
-async fn kb_approval_gate_is_independent_of_global_reflex() {
-    // ro: read tools auto-approve.
-    let read_ro = confirm_execute_tool(
+async fn kb_approval_gate_follows_its_mask() {
+    let read = confirm_execute_tool(
         "kb_search",
         &json!({ "query": "SELECT 1" }),
-        false,
-        false,
-        KbAutoConfirm::Ro,
-        MiniPythonAutoConfirm::Ask,
-        crate::startup::GitAutoConfirm::Ro,
+        &policy("rwx", "Rw-", "-wx", "r--"),
         |_| true,
     )
     .await;
-    assert!(read_ro.proceed, "ro must approve KB reads");
-    assert_eq!(read_ro.kind, ToolRunDecisionKind::AutoConfirm);
+    assert!(read.proceed, "R must approve KB reads");
+    assert_eq!(read.kind, ToolRunDecisionKind::AutoConfirm);
 
-    // rw: writes auto-approve too.
-    let write_rw = confirm_execute_tool(
+    let denied_write = confirm_execute_tool(
         "kb_update",
         &json!({ "target_type": "documents", "target_id": "x" }),
-        false,
-        false,
-        KbAutoConfirm::Rw,
-        MiniPythonAutoConfirm::Ask,
-        crate::startup::GitAutoConfirm::Ro,
+        &policy("rwx", "R--", "-wx", "r--"),
         |_| true,
     )
     .await;
-    assert!(write_rw.proceed, "rw must approve KB writes");
-    assert_eq!(write_rw.kind, ToolRunDecisionKind::AutoConfirm);
+    assert!(!denied_write.proceed, "denied write must be rejected");
+    assert_eq!(denied_write.kind, ToolRunDecisionKind::SystemError);
+
+    let write = confirm_execute_tool(
+        "kb_update",
+        &json!({ "target_type": "documents", "target_id": "x" }),
+        &policy("rwx", "RW-", "-wx", "r--"),
+        |_| true,
+    )
+    .await;
+    assert!(write.proceed, "W must approve KB writes");
+    assert_eq!(write.kind, ToolRunDecisionKind::AutoConfirm);
 }
 
 #[test]

@@ -6,7 +6,7 @@ use crate::compat_resilience::ToolResultFormat;
 use crate::llm_stats::Metrics;
 use crate::model::Settings;
 use crate::session::ToolPolicy;
-use crate::startup::{Config, KbAutoConfirm, MiniPythonAutoConfirm};
+use crate::startup::Config;
 use crate::tools::ToolName;
 use anyhow::anyhow;
 
@@ -172,7 +172,6 @@ fn test_config() -> Config {
         llm_url: "http://localhost:11434/api/chat".to_string(),
         llm_model: "test-model".to_string(),
         llm_api_key: None,
-        unsafe_reflex: false,
         verbose_level: 0,
         pretty_level: 0,
         llm_rpm: 0,
@@ -195,12 +194,17 @@ fn test_config() -> Config {
         db_auth_key: None,
         db_timeout: 30,
         db_max_bytes: 1024,
-        db_unsafe_reflex: false,
-        kb_dir: None,
-        kb_auto_confirm: KbAutoConfirm::Ask,
+        config_path: None,
+        no_config: false,
+        no_log: false,
         kb_max_bytes: 1024,
-        mini_python_auto_confirm: MiniPythonAutoConfirm::Ask,
-        git_auto_confirm: crate::startup::GitAutoConfirm::Ro,
+        grant_general: crate::grant::Mask::parse("rwx").unwrap(),
+        grant_data: crate::grant::Mask::parse("r--").unwrap(),
+        grant_kb: crate::grant::Mask::parse("rw-").unwrap(),
+        grant_python: crate::grant::Mask::parse("-wx").unwrap(),
+        grant_git: crate::grant::Mask::parse("r--").unwrap(),
+        grant_bash: crate::grant::Mask::parse("rwx").unwrap(),
+        grant_dev: Vec::new(),
         git_available: false,
         command: None,
     }
