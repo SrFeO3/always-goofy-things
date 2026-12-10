@@ -330,3 +330,56 @@ fn system_message_kb_extract_forbids_self_declared_analyzed() {
     assert!(msg.content.contains("Extraction Report"));
     assert!(!msg.content.contains("write_file"));
 }
+
+// ---------------------------------------------------------------------------
+// session label validation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn session_label_accepts_allowed_characters() {
+    for label in ["default", "a", "A-b_9", "0", "My_Session-01"] {
+        assert!(validated_session_label(label).is_ok(), "{label}");
+        let config = Config::try_parse_from(["agt", "-s", label]).unwrap();
+        assert_eq!(config.session_label, label);
+    }
+}
+
+#[test]
+fn session_label_rejects_empty() {
+    assert!(validated_session_label("").is_err());
+    assert!(Config::try_parse_from(["agt", "-s", ""]).is_err());
+}
+
+#[test]
+fn session_label_rejects_path_separators_and_dots() {
+    // `.` and `/` are excluded, so no `..`-style traversal can reach the file name.
+    for label in ["../x", "a/b", "a\\b", "..", ".", "a.b"] {
+        assert!(validated_session_label(label).is_err(), "{label:?}");
+        assert!(
+            Config::try_parse_from(["agt", "-s", label]).is_err(),
+            "{label:?} must fail at parse time"
+        );
+    }
+}
+
+#[test]
+fn session_label_rejects_non_ascii_and_symbols() {
+    for label in ["日本語", "a b", "a:b", "a@b", "a+b", "a*b"] {
+        assert!(validated_session_label(label).is_err(), "{label:?}");
+        assert!(
+            Config::try_parse_from(["agt", "-s", label]).is_err(),
+            "{label:?} must fail at parse time"
+        );
+    }
+}
+
+#[test]
+fn session_label_length_bounds() {
+    let max = "x".repeat(SESSION_LABEL_MAX_LEN);
+    assert!(validated_session_label(&max).is_ok());
+    assert!(Config::try_parse_from(["agt", "-s", max.as_str()]).is_ok());
+
+    let too_long = "x".repeat(SESSION_LABEL_MAX_LEN + 1);
+    assert!(validated_session_label(&too_long).is_err());
+    assert!(Config::try_parse_from(["agt", "-s", too_long.as_str()]).is_err());
+}

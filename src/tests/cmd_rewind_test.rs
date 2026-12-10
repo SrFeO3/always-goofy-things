@@ -613,3 +613,20 @@ fn adopt_restored_id_prefers_existing_and_generates_fresh_for_legacy() {
 fn restore_interrupted_turn_counts_one_fewer() {
     spawn_child("helper_restore_interrupted_turn_counts_one_fewer", b"y\n");
 }
+
+#[test]
+fn restore_rejects_invalid_label_before_touching_files() {
+    // `handle_restore` validates the label before any file access, so an invalid
+    // label returns immediately even without a configured session data dir.
+    let mut session = Session::new("default".to_string(), msg("system", "sys"));
+    for label in ["../escape", "a/b", "a.b", "", "日本語"] {
+        let err =
+            handle_restore(&mut session, Some(label)).expect_err("invalid label must be rejected");
+        assert!(
+            err.to_string().contains("[SESSION_LABEL_ERROR]"),
+            "unexpected error for {label:?}: {err}"
+        );
+    }
+    // A rejected restore must not replace the in-memory conversation.
+    assert_eq!(session.messages.len(), 1);
+}

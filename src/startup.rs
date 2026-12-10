@@ -139,6 +139,24 @@ pub type PrettyLevel = u8;
 /// UI verbosity for LLM conversation display
 pub type Verbosity = u8;
 
+/// Session label length limit (bytes; keeps file names within path limits).
+const SESSION_LABEL_MAX_LEN: usize = 64;
+
+/// Validate a session label (1-64 bytes of `[A-Za-z0-9_-]`) and return it owned.
+pub(crate) fn validated_session_label(s: &str) -> std::result::Result<String, String> {
+    if s.is_empty()
+        || s.len() > SESSION_LABEL_MAX_LEN
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "session label must be 1-{SESSION_LABEL_MAX_LEN} ASCII letters, digits, '-' or '_' (got {s:?})"
+        ));
+    }
+    Ok(s.to_string())
+}
+
 /// CLI subcommands. When one is given, it runs immediately and the app exits
 /// instead of starting the interactive session.
 #[derive(Subcommand, Debug, Clone)]
@@ -234,8 +252,15 @@ pub struct Config {
     #[arg(long, env = "MAX_REASONING_LLM_ERRORS", default_value_t = 5)]
     pub max_reasoning_llm_errors: u32,
 
-    /// Session label for persistence (suffix for session files)
-    #[arg(short = 's', long, env = "SESSION_LABEL", default_value = "default")]
+    /// Session label for persistence (suffix for session files).
+    /// Allowed: ASCII letters, digits, '-' and '_' (1-64 bytes).
+    #[arg(
+        short = 's',
+        long,
+        env = "SESSION_LABEL",
+        default_value = "default",
+        value_parser = validated_session_label
+    )]
     pub session_label: String,
 
     /// LLM API provider (auto-detected from URL if not specified)

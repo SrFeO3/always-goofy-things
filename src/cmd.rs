@@ -1041,7 +1041,8 @@ pub(crate) fn handle_restore(
 ) -> Result<(i32, String)> {
     use crate::persistence;
 
-    let label = arg_label.unwrap_or(&session.label).trim().to_string();
+    let label = crate::startup::validated_session_label(arg_label.unwrap_or(&session.label).trim())
+        .map_err(|e| anyhow!("[SESSION_LABEL_ERROR] {}", e))?;
     let restored = persistence::restore_previous_session(&label)?;
     if restored.is_empty() {
         println!(
