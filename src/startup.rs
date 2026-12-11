@@ -787,7 +787,7 @@ fn base_system_sections(
     };
     sections.push(format!(
         "## 3. Response Style\n\
-         - Briefly explain the purpose of a tool before calling it.\n\
+         - Briefly explain the purpose of a tool in the same message as the call.\n\
          - Maintain system rules at the top of the context for inference efficiency.{}",
         citation_rule
     ));
