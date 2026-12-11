@@ -56,7 +56,9 @@ fn secrets_and_dangerous_options_are_rejected() {
         "unsafe-reflex = true\n",
         "[kb]\nauto-confirm = \"rw\"\n",
         "grant-kb = \"RW-\"\n",
-        "[autonomy]\ngeneral = \"RWX\"\n",
+        "grant-file = \"RWX\"\n",
+        "grant-net = \"R--\"\n",
+        "[autonomy]\nfile = \"RWX\"\n",
     ] {
         let (dir, path) = write_config(text);
         let err = Store::open(Some(path), true).expect_err("must fail");

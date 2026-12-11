@@ -246,16 +246,26 @@ pub struct Config {
     )]
     pub llm_api_key: Option<String>,
 
-    /// Capability mask for the general tools: r/w/x, each `-`, lowercase
+    /// Capability mask for the file tools: r/w/x, each `-`, lowercase
     /// (confirm) or uppercase (automatic)
     #[arg(
-        long = "unsafe-grant-general",
+        long = "unsafe-grant-file",
         value_name = "MASK",
-        env = "AGT_GRANT_GENERAL",
+        env = "AGT_GRANT_FILE",
         default_value = "rwx",
         value_parser = Mask::parse
     )]
-    pub grant_general: Mask,
+    pub grant_file: Mask,
+
+    /// Capability mask for fetch_web (network reads)
+    #[arg(
+        long = "unsafe-grant-net",
+        value_name = "MASK",
+        env = "AGT_GRANT_NET",
+        default_value = "r--",
+        value_parser = Mask::parse
+    )]
+    pub grant_net: Mask,
 
     /// Capability mask for data_search / data_schema
     #[arg(
@@ -948,7 +958,8 @@ pub fn print_startup_info(
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "(disabled)".to_string())
     );
-    println!("  grant-general      : {}", config.grant_general);
+    println!("  grant-file         : {}", config.grant_file);
+    println!("  grant-net          : {}", config.grant_net);
     println!("  grant-data         : {}", config.grant_data);
     println!("  grant-kb           : {}", config.grant_kb);
     println!("  grant-python       : {}", config.grant_python);
@@ -966,7 +977,8 @@ pub fn print_startup_info(
         }
     }
     let mut automatic: Vec<String> = [
-        ("general", config.grant_general),
+        ("file", config.grant_file),
+        ("net", config.grant_net),
         ("data", config.grant_data),
         ("kb", config.grant_kb),
         ("python", config.grant_python),

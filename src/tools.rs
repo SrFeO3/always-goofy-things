@@ -859,7 +859,8 @@ fn validate_path(path: &str) -> Result<()> {
 /// Tool family a call belongs to; selects the mask.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Family {
-    General,
+    File,
+    Net,
     Data,
     Kb,
     Python,
@@ -870,7 +871,8 @@ enum Family {
 impl Family {
     fn label(self) -> &'static str {
         match self {
-            Family::General => "general",
+            Family::File => "file",
+            Family::Net => "net",
             Family::Data => "data",
             Family::Kb => "kb",
             Family::Python => "python",
@@ -884,10 +886,11 @@ impl Family {
 /// must declare its class here before it can run.
 fn family_and_class(name: &str) -> Option<(Family, Class)> {
     match name {
-        "read_file" | "list_directory" | "grep_search" | "fetch_web" | "json_query"
-        | "text_inspect" | "stat_file" | "diff_files" => Some((Family::General, Class::Read)),
-        "write_file" | "str_replace_editor" => Some((Family::General, Class::Write)),
-        "calc" => Some((Family::General, Class::Exec)),
+        "read_file" | "list_directory" | "grep_search" | "json_query" | "text_inspect"
+        | "stat_file" | "diff_files" => Some((Family::File, Class::Read)),
+        "write_file" | "str_replace_editor" => Some((Family::File, Class::Write)),
+        "calc" => Some((Family::File, Class::Exec)),
+        "fetch_web" => Some((Family::Net, Class::Read)),
         "data_search" | "data_schema" => Some((Family::Data, Class::Read)),
         "kb_search" | "kb_schema" | "kb_read" => Some((Family::Kb, Class::Read)),
         "kb_insert" | "kb_update" => Some((Family::Kb, Class::Write)),
@@ -900,7 +903,8 @@ fn family_and_class(name: &str) -> Option<(Family, Class)> {
 
 fn mask_of(policy: &crate::runtime::Policy, family: Family) -> Mask {
     match family {
-        Family::General => policy.general,
+        Family::File => policy.file,
+        Family::Net => policy.net,
         Family::Data => policy.data,
         Family::Kb => policy.kb,
         Family::Python => policy.python,

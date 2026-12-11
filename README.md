@@ -13,9 +13,12 @@ To demonstrate the core mechanics of iterative LLM function-calling, this lightw
 - **Local KB (`--features kb`)**: an optional local document library you can search and analyze with the AI. See [docs/kb.md](docs/kb.md).
 
 ## Requirements
-- **Rust**: Latest stable toolchain, plus a C compiler for the native dependencies (`aws-lc-sys`; `monty` via `psm`).
-- **Backend**: Ollama, OpenAI (Chat Completions / Responses), or Anthropic-compatible API.
-- **Execution Environment**: System tools and network capabilities required for tool execution, such as bash and web fetching.
+
+**Execution environment** (choose one):
+- **Host**: Rust (latest stable) and a C toolchain; system tools for tool execution (e.g., bash), with network access as needed.
+- **Container**: Docker. The demo image bundles the toolchain and execution environment; the guide runs the agent with automatic grants on a disposable workspace. See [docs/unsafe-autonomy-demo.md](docs/unsafe-autonomy-demo.md).
+
+**LLM API**: Ollama, OpenAI (Chat Completions / Responses), Anthropic-compatible, or OpenAI-compatible gateways such as OpenRouter, OpenCode Go, and Command Code.
 
 ## Quick Start
 
@@ -38,6 +41,8 @@ Then type a query at the prompt:
 - "Who are you and what tools can you use?"
 - "Translate this Rust project into Shakespearean English without breaking the code."
 - "@spec.md Build a CLI puzzle game in Rust based on this spec."
+
+Instead of per-call `y/N`, you can opt into automatic grants; they are powerful and dangerous. A container is not required, but [docs/unsafe-autonomy-demo.md](docs/unsafe-autonomy-demo.md) is a self-contained demo.
 
 ## Options and Settings
 
@@ -68,21 +73,24 @@ Options can be set via environment variables or command-line flags (flags take p
 | `--no-config` | (none) | Ignore the config file entirely (built-in defaults, CLI and env only). Mutually exclusive with `--config`. | false |
 | `--no-log` | `AGT_NO_LOG` | Disable the application log. | false |
 | `-o, --output <FILE>` | `OUTPUT_FILE` | Write each turn's final LLM response to a file. | (none) |
-| `--unsafe-grant-general <MASK>` | `AGT_GRANT_GENERAL` | Grant for the general tools (`read_file`, `write_file`, `grep_search`, `fetch_web`, `calc`, …). | `rwx` |
-| `--unsafe-grant-data <MASK>` | `AGT_GRANT_DATA` | Grant for `data_search` / `data_schema` (read-only). | `r--` |
-| `--unsafe-grant-kb <MASK>` | `AGT_GRANT_KB` | Grant for the KB tools (reads and writes). | `rw-` |
-| `--unsafe-grant-python <MASK>` | `AGT_GRANT_PYTHON` | Grant for `mini_python_interpreter`; `w` selects the read-only / read-write workspace mount. | `-wx` |
-| `--unsafe-grant-git <MASK>` | `AGT_GRANT_GIT` | Grant for the read-only `repo_*` tools. | `r--` |
-| `--unsafe-grant-bash <MASK>` | `AGT_GRANT_BASH` | Grant for `execute_bash`; every command is classified as `r`, `w`, or `x` first. | `rwx` |
-| `--unsafe-grant-dev <PROFILE[:MASK]>` | `AGT_GRANT_DEV` | Development command profiles exposed through `execute_dev_command` (repeatable or comma-separated). Built-in profiles: `rust`, `go`, `c`. | (none) |
 | `license` | (none) | Subcommand: print the third-party license notices bundled into this binary and exit. | (none) |
+
+**Grants** (`--unsafe-grant-*`; runtime policy, never stored in the config file):
+
+| CLI Flag | Env Var | Description | Default |
+| :--- | :--- | :--- | :--- |
+| `--unsafe-grant-file <MASK>` | `AGT_GRANT_FILE` | Grant for `list_directory`, `read_file`, `write_file`, `str_replace_editor`, `grep_search`, `json_query`, `text_inspect`, `stat_file`, `diff_files`, `calc`. | `rwx` |
+| `--unsafe-grant-net <MASK>` | `AGT_GRANT_NET` | Grant for `fetch_web` (network reads). | `r--` |
+| `--unsafe-grant-data <MASK>` | `AGT_GRANT_DATA` | Grant for `data_search` / `data_schema` (read-only). | `r--` |
+| `--unsafe-grant-kb <MASK>` | `AGT_GRANT_KB` | Grant for `kb_search`, `kb_schema`, `kb_read`, `kb_insert`, `kb_update`. | `rw-` |
+| `--unsafe-grant-python <MASK>` | `AGT_GRANT_PYTHON` | Grant for `mini_python_interpreter`; `w` selects the read-only / read-write workspace mount. | `-wx` |
+| `--unsafe-grant-git <MASK>` | `AGT_GRANT_GIT` | Grant for `repo_status`, `repo_diff`, `repo_log`, `repo_show`, `repo_list_branches`. | `r--` |
+| `--unsafe-grant-bash <MASK>` | `AGT_GRANT_BASH` | Grant for `execute_bash`; every command is classified as `r`, `w`, or `x` first. | `rwx` |
+| `--unsafe-grant-dev <PROFILE[:MASK]>` | `AGT_GRANT_DEV` | Grant for development command profiles exposed through `execute_dev_command` (repeatable or comma-separated). Built-in profiles: `rust`, `go`, `c`. | (none) |
 
 ### Unsafe Autonomy
 
-By default the agent asks `y/N` before executing a tool. The `--unsafe-grant-*` options
-hand that decision to a policy — convenient, and dangerous if you grant too much. Each
-grant covers one tool family and is written as a mask of three capabilities, ordered
-`r` `w` `x`:
+By default the agent asks `y/N` before executing a tool; a grant replaces that with a policy — convenient, and dangerous if you grant too much. Each mask covers three capabilities, ordered `r` `w` `x`:
 
 | Character | Meaning |
 | :-- | :-- |
@@ -147,7 +155,7 @@ only-tools = ["read_file", "grep_search"]
 
 Secrets, the `--unsafe-grant-*` settings and per-run options (`-w`, `-o`, `--session-label`) cannot be stored there. Unknown keys and tables are warned about (except `[dev_commands.*]`); invalid values abort startup.
 
-Unsafe autonomy can still be changed **for the current run** with `/config <family> <MASK>` (e.g. `/config kb Rw-`, `/config general RWX`); those changes are never written to the file and are logged to the application log.
+Unsafe autonomy can still be changed **for the current run** with `/config <family> <MASK>` (e.g. `/config kb Rw-`, `/config file RWX`); those changes are never written to the file and are logged to the application log.
 
 Inside the app, `/config` lists the effective values with their origin (`cli` / `env` / `config`), `/config save <key> [<value>]` persists a setting, `/config unset <key>` removes one, `/config reset` reloads the file, and `/config path` prints the file in use. `--config <PATH>` (or `AGT_CONFIG`) selects another file; `--no-config` disables configuration.
 
@@ -175,7 +183,18 @@ Controls how tool results are structured when sent back to the LLM.
 
 Restricts which AI tools the LLM can use. When unset, all tools are enabled. When set (comma-separated or repeated), **only** the listed tools are enabled; disabled tools are hidden from the LLM and refuse to execute even if called.
 
-Available names: `list_directory`, `read_file`, `write_file`, `str_replace_editor`, `grep_search`, `json_query`, `text_inspect`, `stat_file`, `diff_files`, `execute_bash`, `execute_dev_command`, `fetch_web`, `data_search`, `data_schema`, `kb_search`, `kb_schema`, `kb_read`, `kb_insert`, `kb_update`, `calc`, `mini_python_interpreter`, `repo_status`, `repo_diff`, `repo_log`, `repo_show`, `repo_list_branches`.
+`--only-tools` takes tool names. They are grouped below by the grant family that controls them (the left column is the family, not a value):
+
+| Grant family | Tool names |
+| :-- | :-- |
+| `file` | `list_directory`, `read_file`, `write_file`, `str_replace_editor`, `grep_search`, `json_query`, `text_inspect`, `stat_file`, `diff_files`, `calc` |
+| `net` | `fetch_web` |
+| `data` | `data_search`, `data_schema` |
+| `kb` | `kb_search`, `kb_schema`, `kb_read`, `kb_insert`, `kb_update` |
+| `python` | `mini_python_interpreter` |
+| `git` | `repo_status`, `repo_diff`, `repo_log`, `repo_show`, `repo_list_branches` |
+| `bash` | `execute_bash` |
+| `dev` | `execute_dev_command` |
 
 The `repo_*` tools are only available when the working directory is inside a git worktree; otherwise they are hidden and cannot be enabled.
 

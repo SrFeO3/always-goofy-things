@@ -629,7 +629,7 @@ async fn mini_python_uses_its_own_gate_only() {
 
     // Non-mini tools carry no mini decision.
     let mut policy = python_policy("-wx");
-    policy.general = crate::grant::Mask::parse("RWX").unwrap();
+    policy.file = crate::grant::Mask::parse("RWX").unwrap();
     let d = confirm_execute_tool(
         "calc",
         &serde_json::json!({ "expressions": ["1 + 1"] }),

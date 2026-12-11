@@ -635,7 +635,7 @@ fn handle_config(
         println!("    \x1b[36mle\x1b[0m  - max-reasoning-llm-errors (default: 5, 0 = unlimited)");
         println!("    \x1b[36mmodel\x1b[0m - llm-model");
         println!("  \x1b[1mGrants (runtime only, never saved):\x1b[0m");
-        println!("    \x1b[36mgeneral|data|kb|python|git|bash\x1b[0m  MASK");
+        println!("    \x1b[36mfile|net|data|kb|python|git|bash\x1b[0m  MASK");
         println!(
             "    \x1b[90mMASK = r/w/x; '-' denied, lowercase confirmed, UPPERCASE automatic\x1b[0m"
         );
@@ -683,7 +683,8 @@ fn list_config(settings: &Settings, ctx: &ConfigCtx<'_>) -> Result<()> {
         println!("    {:<34}: {}{}", spec.toml, value, note);
     }
     let policy = crate::runtime::get();
-    println!("    {:<34}: {}", "grant-general", policy.general);
+    println!("    {:<34}: {}", "grant-file", policy.file);
+    println!("    {:<34}: {}", "grant-net", policy.net);
     println!("    {:<34}: {}", "grant-data", policy.data);
     println!("    {:<34}: {}", "grant-kb", policy.kb);
     println!("    {:<34}: {}", "grant-python", policy.python);
@@ -991,16 +992,18 @@ fn apply_runtime(arg_str: &str, settings: &mut Settings) -> Result<()> {
             })?;
             settings.max_reasoning_llm_errors = val;
         }
-        "general" | "data" | "kb" | "python" | "git" | "bash" => {
+        "file" | "net" | "data" | "kb" | "python" | "git" | "bash" => {
             let mask = crate::grant::Mask::parse(&kv.1).map_err(|e| anyhow!(e))?;
             let family = kv.0.clone();
             crate::runtime::update(|policy| match family.as_str() {
-                "general" => policy.general = mask,
+                "file" => policy.file = mask,
+                "net" => policy.net = mask,
                 "data" => policy.data = mask,
                 "kb" => policy.kb = mask,
                 "python" => policy.python = mask,
                 "git" => policy.git = mask,
-                _ => policy.bash = mask,
+                "bash" => policy.bash = mask,
+                _ => unreachable!("family list and mask mapping must stay in sync"),
             });
             log_policy_change(&family, &mask.to_string());
         }
@@ -1098,7 +1101,7 @@ fn print_help() {
    \x1b[90m/config e 3   - Set max-reasoning-empty-responses to 3 (0 = unlimited)\x1b[0m
    \x1b[90m/config save v 3 - Persist verbose-level 3 to config.toml\x1b[0m
    \x1b[90m/config save model - Persist the current model to config.toml\x1b[0m
-   \x1b[90m/config general Rw- - Auto-approve reads; writes still ask (this run only)\x1b[0m
+   \x1b[90m/config file Rw- - Auto-approve reads; writes still ask (this run only)\x1b[0m
    \x1b[90m/config kb RW- - Auto-approve KB reads and writes (this run only)\x1b[0m
    \x1b[90m/config path  - Show the config file in use\x1b[0m
    \x1b[90m/rewind 1     - Discard everything after Turn 1 and continue from there\x1b[0m

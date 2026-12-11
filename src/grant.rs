@@ -130,7 +130,8 @@ impl FromStr for Mask {
 }
 
 /// Default masks (CLI defaults).
-pub(crate) const GENERAL_DEFAULT: Mask = Mask::new([Level::Ask, Level::Ask, Level::Ask]);
+pub(crate) const FILE_DEFAULT: Mask = Mask::new([Level::Ask, Level::Ask, Level::Ask]);
+pub(crate) const NET_DEFAULT: Mask = Mask::new([Level::Ask, Level::Deny, Level::Deny]);
 pub(crate) const DATA_DEFAULT: Mask = Mask::new([Level::Ask, Level::Deny, Level::Deny]);
 pub(crate) const KB_DEFAULT: Mask = Mask::new([Level::Ask, Level::Ask, Level::Deny]);
 pub(crate) const PYTHON_DEFAULT: Mask = Mask::new([Level::Deny, Level::Ask, Level::Ask]);

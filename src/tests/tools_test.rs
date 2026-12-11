@@ -1670,9 +1670,10 @@ fn mask(text: &str) -> Mask {
     Mask::parse(text).unwrap()
 }
 
-fn policy(general: &str, kb: &str, python: &str, git: &str) -> crate::runtime::Policy {
+fn policy(file: &str, kb: &str, python: &str, git: &str) -> crate::runtime::Policy {
     crate::runtime::Policy {
-        general: mask(general),
+        file: mask(file),
+        net: mask("r--"),
         data: mask("r--"),
         kb: mask(kb),
         python: mask(python),
@@ -1684,6 +1685,15 @@ fn policy(general: &str, kb: &str, python: &str, git: &str) -> crate::runtime::P
 fn policy_bash(bash: &str) -> crate::runtime::Policy {
     crate::runtime::Policy {
         bash: mask(bash),
+        ..Default::default()
+    }
+}
+
+/// File and net masks only; the other families keep their defaults.
+fn policy_file_net(file: &str, net: &str) -> crate::runtime::Policy {
+    crate::runtime::Policy {
+        file: mask(file),
+        net: mask(net),
         ..Default::default()
     }
 }
@@ -1709,7 +1719,7 @@ async fn unknown_tool_call_is_rejected() {
 
 #[test]
 fn tool_registration_follows_masks() {
-    // general r--: reads exist, writes and exec do not.
+    // file r--: reads exist, writes and exec do not.
     let p = policy("r--", "rw-", "-wx", "r--");
     assert!(crate::tools::tool_allowed(&p, "read_file"));
     assert!(!crate::tools::tool_allowed(&p, "write_file"));
@@ -1733,6 +1743,37 @@ fn tool_registration_follows_masks() {
     assert!(!crate::tools::tool_allowed(&p, "mini_python_interpreter"));
 }
 
+/// `fetch_web` must follow `net`, not `file`: the two masks are independent.
+#[test]
+fn fetch_web_follows_the_net_mask() {
+    // File denied, net allowed: only the network tool survives.
+    let p = policy_file_net("---", "r--");
+    assert!(!crate::tools::tool_allowed(&p, "read_file"));
+    assert!(crate::tools::tool_allowed(&p, "fetch_web"));
+
+    // Net denied, file allowed: the reverse.
+    let p = policy_file_net("rwx", "---");
+    assert!(crate::tools::tool_allowed(&p, "read_file"));
+    assert!(!crate::tools::tool_allowed(&p, "fetch_web"));
+}
+
+#[tokio::test]
+async fn fetch_web_auto_confirm_reports_the_net_grant() {
+    let decision = confirm_execute_tool(
+        "fetch_web",
+        &json!({ "url": "https://example.com" }),
+        &policy_file_net("rwx", "R--"),
+        |_| true,
+    )
+    .await;
+    assert!(decision.proceed);
+    assert_eq!(decision.kind, ToolRunDecisionKind::AutoConfirm);
+    assert!(
+        decision.reason.unwrap().contains("net grant"),
+        "decision should name the net family"
+    );
+}
+
 #[test]
 fn execute_bash_is_hidden_with_empty_allowlist() {
     assert!(!crate::tools::bash_available());
@@ -1748,7 +1789,7 @@ fn execute_bash_is_hidden_with_empty_allowlist() {
 }
 
 #[test]
-fn file_utility_tools_follow_general_read_mask() {
+fn file_utility_tools_follow_file_read_mask() {
     let p = policy("r--", "rw-", "---", "---");
     assert!(crate::tools::tool_allowed(&p, "stat_file"));
     assert!(crate::tools::tool_allowed(&p, "diff_files"));

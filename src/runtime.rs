@@ -1,8 +1,8 @@
 //! Runtime safety policy, changeable with `/config` while the app runs.
 //!
-//! The policy is six capability masks (general, data, kb, python, git, bash).
-//! It is never read from or written to `config.toml`; startup values come from
-//! the CLI or the environment.
+//! The policy is seven capability masks (file, net, data, kb, python, git,
+//! bash). It is never read from or written to `config.toml`; startup values come
+//! from the CLI or the environment.
 
 use std::sync::RwLock;
 
@@ -11,7 +11,8 @@ use crate::startup::Config;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Policy {
-    pub(crate) general: Mask,
+    pub(crate) file: Mask,
+    pub(crate) net: Mask,
     pub(crate) data: Mask,
     pub(crate) kb: Mask,
     pub(crate) python: Mask,
@@ -22,7 +23,8 @@ pub(crate) struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            general: crate::grant::GENERAL_DEFAULT,
+            file: crate::grant::FILE_DEFAULT,
+            net: crate::grant::NET_DEFAULT,
             data: crate::grant::DATA_DEFAULT,
             kb: crate::grant::KB_DEFAULT,
             python: crate::grant::PYTHON_DEFAULT,
@@ -36,7 +38,8 @@ impl Policy {
     /// Startup policy from the resolved CLI/environment values.
     pub(crate) fn from_config(config: &Config) -> Self {
         Self {
-            general: config.grant_general,
+            file: config.grant_file,
+            net: config.grant_net,
             data: config.grant_data,
             kb: config.grant_kb,
             python: config.grant_python,

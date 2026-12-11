@@ -73,7 +73,7 @@ All optional - the KB works with none of them:
 - To make writes impossible, deny `w`: `--unsafe-grant-kb r--` (or `R--`).
 - `/kb extract` and `/kb analyze` write knowledge rows, so they require KB writes to be automatic
   (`--unsafe-grant-kb RW-`) up front and refuse to start otherwise.
-- The KB grant is independent: the `general` grant never applies to the KB tools.
+- The KB grant is independent: the `file` grant never applies to the KB tools.
 - `--only-tools` treats them like any other tool: omitted names are hidden from the LLM and
   refused. `/kb` is a CLI command, not a tool - `--only-tools` does not disable it.
 
@@ -312,7 +312,7 @@ near-duplicates.
 | `/kb` or `kb_*` are missing | Build with `--features kb` (the KB then lives under the app data directory: `<data dir>/kb/`) |
 | `/kb list` still shows `pending` | Expected: run `/kb extract` (How analysis works). Questions don't change the status |
 | Extract stops with `(MaxTurns); rerun to resume` | Rerun: finished chunks are skipped. Each chunk gets a turn budget scaled to its unit count; if it recurs, lower `--chunk-units` |
-| Writes keep pausing | Press `y` in interactive mode, or make the KB calls automatic with `--unsafe-grant-kb Rw-` (reads) or `RW-` (reads + writes); the `general` grant does not apply to KB tools |
+| Writes keep pausing | Press `y` in interactive mode, or make the KB calls automatic with `--unsafe-grant-kb Rw-` (reads) or `RW-` (reads + writes); the `file` grant does not apply to KB tools |
 | You changed a document | Replace the file and run `/kb sync` (same content -> skipped; changes -> a new version, old ones kept as history) |
 | Remove a document | `/kb delete rfc9110.txt` (current version) or `/kb delete rfc9110.txt --all-versions` |
 | Make a backup | `/kb backup` (writes `my-doc-library/db/backup/library-<timestamp>.sqlite` via `VACUUM INTO`) |

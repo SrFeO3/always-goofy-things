@@ -150,8 +150,12 @@ async fn main() -> Result<()> {
             ("version", serde_json::json!(env!("CARGO_PKG_VERSION"))),
             ("session", serde_json::json!(config.session_label)),
             (
-                "grant_general",
-                serde_json::json!(runtime::get().general.to_string()),
+                "grant_file",
+                serde_json::json!(runtime::get().file.to_string()),
+            ),
+            (
+                "grant_net",
+                serde_json::json!(runtime::get().net.to_string()),
             ),
             (
                 "grant_data",
