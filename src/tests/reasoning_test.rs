@@ -230,6 +230,7 @@ fn test_empty_response_diag_compact() {
         backend_error,
         sse_parse_errors,
         sse_utf8_errors,
+        dropped_tool_calls: 0,
     };
     // A cleanly empty response carries no diagnostics.
     assert_eq!(

@@ -249,6 +249,16 @@ pub(crate) async fn run_reasoning_loop<'a>(
     let metrics = &mut *ctx.metrics;
     let kb_ctx = ctx.kb_ctx;
     let tool_policy = ctx.tool_policy;
+    // Persistence is the only fallible step in the loop; a failed write ends
+    // the turn fatally, so report it like any other exit.
+    let end_err = |e: anyhow::Error| -> anyhow::Error {
+        if call_label == "main" {
+            println!("[END] turn: fatal");
+        } else {
+            println!("[END] turn: fatal ({})", call_label);
+        }
+        e
+    };
     // Update the existing user message if a previous broken turn pushed one,
     // else push a new one (avoids inflating the history turn count).
     let user_msg_count = session.messages.iter().filter(|m| m.role == "user").count();
@@ -260,7 +270,7 @@ pub(crate) async fn run_reasoning_loop<'a>(
         // The in-memory overwrite above must be mirrored on disk so a later
         // /restore returns the retried text (the push branch does this via
         // append_message_to_session).
-        persistence::rewrite_session(&session.label, &session.messages)?;
+        persistence::rewrite_session(&session.label, &session.messages).map_err(end_err)?;
     } else {
         // Clone the label first: push_message borrows session mutably.
         let label = session.label.clone();
@@ -270,7 +280,7 @@ pub(crate) async fn run_reasoning_loop<'a>(
             attached_files: attached_files.clone(),
             ..Default::default()
         });
-        persistence::append_message_to_session(&label, last)?;
+        persistence::append_message_to_session(&label, last).map_err(end_err)?;
     }
     // The GUI observes the CLI's stdout/stderr stream; no cross-process
     // stream buffer is needed here.
@@ -278,6 +288,7 @@ pub(crate) async fn run_reasoning_loop<'a>(
     // Inner loop to handle tool execution and sequential LLM reasoning.
     // `Completed` by default; every non-completing break overrides it.
     let mut empty_response_count: usize = 0;
+    let mut dropped_tool_calls: usize = 0;
     let mut llm_error_count: u32 = 0;
     let mut reasoning_turn: u32 = 0;
     let mut end_reason = EndReason::Completed;
@@ -424,6 +435,7 @@ pub(crate) async fn run_reasoning_loop<'a>(
             }
         };
         llm_error_count = 0;
+        dropped_tool_calls += request_info.dropped_tool_calls;
 
         // Guard: retry if the assistant returned no content and no tool calls.
         // `max_reasoning_empty_responses` stops the loop after N consecutive
@@ -497,7 +509,7 @@ pub(crate) async fn run_reasoning_loop<'a>(
         let label = session.label.clone();
         let last = session.push_message(assistant_msg.clone());
         // Was `let _ =` (swallowed). Propagate persistence errors now.
-        persistence::append_message_to_session(&label, last)?;
+        persistence::append_message_to_session(&label, last).map_err(end_err)?;
         // Cache snapshot after assistant push but BEFORE tool pushes: drives
         // verbose-2 incremental display on the next `call_llm` (see Settings).
         settings.last_sent_count = session.messages.len();
@@ -740,13 +752,34 @@ pub(crate) async fn run_reasoning_loop<'a>(
                     tool_call_decision: Some(tool_call_decision),
                     ..Default::default()
                 });
-                persistence::append_message_to_session(&label, last)?;
+                persistence::append_message_to_session(&label, last).map_err(end_err)?;
             }
             // Re-query LLM with tool execution results
             continue 'reasoning_loop;
         }
         break 'reasoning_loop;
     }
+    let reason = match end_reason {
+        EndReason::Completed => "completed",
+        EndReason::LlmError => "llm-error",
+        EndReason::Interrupted => "interrupted",
+        EndReason::EmptyLimit => "empty",
+        EndReason::MaxTurns => "max-turns",
+    };
+    let mut line = format!("[END] turn: {}", reason);
+    if dropped_tool_calls > 0 {
+        line.push_str(&format!(
+            " ({} tool call{} dropped)",
+            dropped_tool_calls,
+            if dropped_tool_calls == 1 { "" } else { "s" }
+        ));
+    }
+    // Internal loops (job tasks, report condense) carry their session label;
+    // the main dialogue does not.
+    if call_label != "main" {
+        line.push_str(&format!(" ({})", call_label));
+    }
+    println!("{}", line);
     Ok(end_reason)
 }
 
@@ -1298,7 +1331,9 @@ pub(crate) async fn call_llm(
             full_message.content_blocks = blocks;
         }
     }
+    let mut dropped_tool_calls = 0usize;
     if let Some(tool_calls) = &mut full_message.tool_calls {
+        let before = tool_calls.len();
         post_process_tool_calls(
             tool_calls,
             &tools::get_tool_definitions(
@@ -1308,6 +1343,7 @@ pub(crate) async fn call_llm(
                 |n| crate::session::tool_enabled(config, tool_policy, n),
             ),
         );
+        dropped_tool_calls = before.saturating_sub(tool_calls.len());
         // If all tool calls were filtered out, set back to None
         // to avoid serializing an empty array which APIs reject.
         if tool_calls.is_empty() {
@@ -1377,6 +1413,7 @@ pub(crate) async fn call_llm(
             backend_error,
             sse_parse_errors,
             sse_utf8_errors,
+            dropped_tool_calls,
         },
     ))
 }

@@ -64,6 +64,8 @@ pub(crate) struct LlmRequestInfo {
     pub(crate) sse_parse_errors: u32,
     /// Lines skipped because they were not valid UTF-8.
     pub(crate) sse_utf8_errors: u32,
+    /// Tool calls discarded because their name or arguments were unrecoverable.
+    pub(crate) dropped_tool_calls: usize,
 }
 
 /// Per-model (or session-wide) aggregation of LLM resource usage.

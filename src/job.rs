@@ -242,6 +242,7 @@ where
                     reason: format!("interrupted: {:?}", outcome.end_reason),
                 });
                 store.record(ctx, &task, &outcome, &verdict)?;
+                println!("[END] job: interrupted");
                 return Ok(JobOutcome {
                     status: JobStatus::Interrupted,
                     summary: format!(
@@ -271,6 +272,7 @@ where
                     continue;
                 }
                 VerifyResult::Fail { reason } => {
+                    println!("[END] job: failed");
                     return Ok(JobOutcome {
                         status: JobStatus::Failed,
                         summary: format!("task {} failed: {}", task.id, reason),
@@ -279,7 +281,16 @@ where
             }
         }
     }
-    verifier.finalize(ctx)
+    let outcome = verifier.finalize(ctx)?;
+    println!(
+        "[END] job: {}",
+        match outcome.status {
+            JobStatus::Completed => "completed",
+            JobStatus::Failed => "failed",
+            JobStatus::Interrupted => "interrupted",
+        }
+    );
+    Ok(outcome)
 }
 
 #[cfg(test)]

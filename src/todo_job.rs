@@ -800,6 +800,7 @@ pub(crate) async fn run_todo(
                 save_live(
                     &live_path, plan_path, &plan, &states, &briefs, revision, seed_hash,
                 )?;
+                println!("[END] job: interrupted");
                 return Ok(format!(
                     "interrupted during replan ({:?}); rerun to resume",
                     outcome.end_reason
@@ -876,6 +877,7 @@ pub(crate) async fn run_todo(
             save_live(
                 &live_path, plan_path, &plan, &states, &briefs, revision, seed_hash,
             )?;
+            println!("[END] job: interrupted");
             return Ok(format!(
                 "interrupted at {} ({:?}); rerun to resume",
                 task.id, outcome.end_reason
@@ -896,6 +898,8 @@ pub(crate) async fn run_todo(
             stalls += 1;
             if options.max_stalls > 0 && stalls > options.max_stalls {
                 let out = finalize_plan(&plan, &states, &crate::tools::workspace_root_or_cwd());
+                // Display-only reason: `JobStatus` has no `Stalled` variant.
+                println!("[END] job: stalled");
                 return Ok(format!(
                     "{} (stalled {} rounds without progress; rerun to continue)",
                     out.summary, stalls
@@ -905,6 +909,14 @@ pub(crate) async fn run_todo(
     }
 
     let out = finalize_plan(&plan, &states, &crate::tools::workspace_root_or_cwd());
+    println!(
+        "[END] job: {}",
+        match out.status {
+            JobStatus::Completed => "completed",
+            JobStatus::Failed => "failed",
+            JobStatus::Interrupted => "interrupted",
+        }
+    );
     Ok(out.summary)
 }
 

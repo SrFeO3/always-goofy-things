@@ -125,6 +125,7 @@ async fn main() -> Result<()> {
                 let _ = applog::init(true);
                 applog::error("config", &error.to_string());
             }
+            println!("[END] session: fatal");
             return Err(error);
         }
     };
@@ -132,6 +133,7 @@ async fn main() -> Result<()> {
     // `license` subcommand: show the third-party notices and exit.
     if let Some(startup::Command::License) = config.command {
         print!("{}", THIRD_PARTY_LICENSES);
+        println!("[END] session: license");
         return Ok(());
     }
 
@@ -190,6 +192,7 @@ async fn main() -> Result<()> {
     #[cfg(feature = "gui")]
     if std::env::var_os(gui::GUI_CHILD_ENV).is_none() {
         tokio::task::block_in_place(|| gui::run(config))?;
+        println!("[END] session: gui-closed");
         return Ok(());
     }
 
@@ -265,10 +268,12 @@ async fn main() -> Result<()> {
             Err(ReadlineError::Eof) => {
                 // Ctrl+D on an empty line, exit
                 println!("Ctrl-D received. Exiting.");
+                println!("[END] session: ctrl-d");
                 break;
             }
             Err(err) => {
                 println!("Error reading line: {:?}", err);
+                println!("[END] session: input-error");
                 break;
             }
         };
@@ -290,6 +295,8 @@ async fn main() -> Result<()> {
                 .await
                 {
                     Ok(summary) => {
+                        // Query subcommands (init/clean/status/dry-run) are not
+                        // job runs; only the runner prints `[END] job`.
                         handle_turn_output(&summary, &config, session.turn, &session.label)?;
                         println!("{}", summary);
                         continue;
@@ -297,6 +304,9 @@ async fn main() -> Result<()> {
                     Err(e) => {
                         applog::error("job_error", &e.to_string());
                         eprintln!("\x1b[91mJob error: {}\x1b[0m", secret::mask(&e.to_string()));
+                        // `error` = could not reach a resumable state;
+                        // `interrupted` = state was saved (job.rs / todo_job.rs).
+                        println!("[END] job: error");
                         continue;
                     }
                 },
@@ -340,7 +350,10 @@ async fn main() -> Result<()> {
                         metrics = Metrics::from_records(records);
                     }
                 }
-                cmd::SlashCmdResult::Exit => break,
+                cmd::SlashCmdResult::Exit => {
+                    println!("[END] session: /exit");
+                    break;
+                }
             }
             continue;
         }

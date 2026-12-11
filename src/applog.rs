@@ -109,6 +109,9 @@ pub(crate) fn install_panic_hook() {
             "panic",
             &[("detail", serde_json::Value::Object(object))],
         );
+        // Kept on stdout with the other `[END]` status lines; the panic
+        // diagnostic itself follows on stderr from the default hook.
+        println!("[END] session: panic");
         default_hook(info);
     }));
 }

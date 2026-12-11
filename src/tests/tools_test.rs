@@ -1862,6 +1862,27 @@ fn name_inference_uses_stat_file_without_repo_collision() {
 }
 
 #[test]
+fn dropped_tool_calls_are_removed_not_added() {
+    // `call_llm` derives the dropped count as `before - after`; the filter must
+    // only remove (an unrecoverable call has no name and invalid JSON).
+    use crate::model::{FunctionCall, ToolCall};
+    let call = |name: &str, arguments: &str| ToolCall {
+        id: String::new(),
+        tool_type: "function".to_string(),
+        function: FunctionCall {
+            name: name.to_string(),
+            arguments: serde_json::Value::String(arguments.to_string()),
+        },
+        thought_signature: None,
+    };
+    let mut calls = vec![call("read_file", r#"{"path":"a"}"#), call("", "{not json")];
+    let before = calls.len();
+    crate::compat_resilience::post_process_tool_calls(&mut calls, &[]);
+    assert_eq!(before.saturating_sub(calls.len()), 1);
+    assert_eq!(calls[0].function.name, "read_file");
+}
+
+#[test]
 fn name_inference_detects_diff_files() {
     let defs = get_tool_definitions(None, false, &crate::runtime::Policy::default(), |_| true);
     assert_eq!(
