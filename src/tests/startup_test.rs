@@ -100,7 +100,6 @@ fn is_tool_enabled_all_tools_when_unset() {
         "write_file",
         "str_replace_editor",
         "grep_search",
-        "execute_bash",
         "fetch_web",
         "data_search",
         "data_schema",
@@ -108,6 +107,8 @@ fn is_tool_enabled_all_tools_when_unset() {
     ] {
         assert!(config.is_tool_enabled(name), "expected '{}' enabled", name);
     }
+    // execute_bash is unavailable while the built-in allowlist is empty.
+    assert!(!config.is_tool_enabled("execute_bash"));
 }
 
 #[test]
@@ -140,6 +141,15 @@ fn only_tools_flag_parses_comma_list_and_repeats() {
     assert_eq!(
         config.only_tools,
         vec![ToolName::ReadFile, ToolName::ExecuteBash]
+    );
+}
+
+#[test]
+fn only_tools_accepts_file_utility_names() {
+    let config = Config::try_parse_from(["agt", "--only-tools", "stat_file,diff_files"]).unwrap();
+    assert_eq!(
+        config.only_tools,
+        vec![ToolName::StatFile, ToolName::DiffFiles]
     );
 }
 
@@ -202,10 +212,7 @@ fn system_message_full_when_all_enabled() {
         msg.content
             .contains("## 2. Tools (your interface to the workspace and the outside world)")
     );
-    assert!(
-        msg.content
-            .contains("## 2-1. Command Execution (execute_bash)")
-    );
+    assert!(!msg.content.contains("## 2-1. Command Execution"));
     assert!(
         msg.content
             .contains("## 2-2. File Operations (read_file, str_replace_editor, write_file)")
@@ -214,7 +221,7 @@ fn system_message_full_when_all_enabled() {
         msg.content
             .contains("- str_replace_editor: Replace one exact string block; prefer it over write_file for partial edits.")
     );
-    assert!(msg.content.contains("## 2-3. Information Retrieval (list_directory, grep_search, json_query, text_inspect, fetch_web, data_search, data_schema"));
+    assert!(msg.content.contains("## 2-3. Information Retrieval (list_directory, grep_search, json_query, text_inspect, stat_file, diff_files, fetch_web, data_search, data_schema"));
     #[cfg(feature = "kb")]
     {
         assert!(

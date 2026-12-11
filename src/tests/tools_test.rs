@@ -1140,22 +1140,21 @@ async fn test_grep_search_paginates_large_results() {
 }
 
 #[tokio::test]
-async fn test_execute_bash_security() {
-    // Test an allowed command from the whitelist (no quotes: they are rejected).
-    let res = execute_bash(&json!({ "command": "file Cargo.toml" }))
-        .await
-        .unwrap();
-    assert_eq!(res["exit_code"], 0);
-    assert!(res["stdout"].as_str().unwrap().contains("Cargo.toml"));
+async fn execute_bash_rejects_all_former_builtins() {
+    // The built-in allowlist is empty: `file`/`stat`/`diff` moved to
+    // `stat_file`/`diff_files`, so every command is rejected.
+    for cmd in ["file Cargo.toml", "stat Cargo.toml", "diff a b"] {
+        let err = execute_bash(&json!({ "command": cmd })).await.unwrap_err();
+        assert!(
+            err.to_string().contains("BASH_NOT_WHITELISTED"),
+            "{cmd} must be rejected: {err}"
+        );
+    }
 
-    // Test a command blocked by the security whitelist
-    let res = execute_bash(&json!({ "command": "rm -rf /tmp/some_non_existent_file" })).await;
-    assert!(res.is_err());
-    assert!(
-        res.unwrap_err()
-            .to_string()
-            .contains("BASH_NOT_WHITELISTED")
-    );
+    let err = execute_bash(&json!({ "command": "rm -rf /tmp/some_non_existent_file" }))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("BASH_NOT_WHITELISTED"));
 }
 
 #[test]
@@ -1200,57 +1199,6 @@ async fn removed_commands_are_rejected_by_execute_bash() {
         "rg --files",
         "echo x | grep x",
     ] {
-        let err = execute_bash(&json!({ "command": cmd })).await.unwrap_err();
-        assert!(
-            err.to_string().contains("BASH_NOT_WHITELISTED"),
-            "{cmd} must be rejected by the gate: {err}"
-        );
-    }
-}
-
-/// Run the program-specific option guard the same way `execute_bash` does.
-fn program_args_guard(command: &str) -> anyhow::Result<()> {
-    super::check_program_args(command.trim())
-}
-
-#[test]
-fn options_outside_the_program_allow_list_are_rejected() {
-    // Options are default-deny: an option that reads a list file, spawns a
-    // program, or writes a file must not slip through, including abbreviations
-    // and bundled short flags.
-    for denied in [
-        "file -f tmp/list",
-        "file --files-from tmp/list",
-        "file --fi tmp/list",
-        "file -m magic",
-        // diff: paginator and exclude-list reader.
-        "diff -l a b",
-        "diff --paginate a b",
-        "diff -X tmp/list a b",
-        // Default-deny for unknown options on the remaining programs.
-        "stat -z src/tools.rs",
-    ] {
-        assert!(program_args_guard(denied).is_err(), "must reject: {denied}");
-    }
-
-    // Allowed flags, plain paths, and `--` (end of options) still pass.
-    for allowed in [
-        "file src/tools.rs",
-        "file -b src/tools.rs",
-        "file -L src/tools.rs",
-        "file --mime src/tools.rs",
-        "file --mime-type src/tools.rs",
-        "diff -u a b",
-        "diff -U3 a b",
-        "stat -c %s src/tools.rs",
-    ] {
-        assert!(program_args_guard(allowed).is_ok(), "must allow: {allowed}");
-    }
-}
-
-#[tokio::test]
-async fn file_list_options_are_rejected_by_execute_bash() {
-    for cmd in ["file -f tmp/list", "diff -l a b"] {
         let err = execute_bash(&json!({ "command": cmd })).await.unwrap_err();
         assert!(
             err.to_string().contains("BASH_NOT_WHITELISTED"),
@@ -1368,19 +1316,6 @@ async fn test_execute_bash_rejects_shell_syntax() {
             "{cmd} must be rejected: {err}"
         );
     }
-
-    // Globbing is disabled: `*` is passed literally, so a crafted filename
-    // cannot be expanded into an option.
-    let res = execute_bash(&json!({ "command": "file *" })).await.unwrap();
-    let stdout = res["stdout"].as_str().unwrap();
-    assert!(
-        stdout.contains('*'),
-        "literal '*' must reach the program: {stdout}"
-    );
-    assert!(
-        !stdout.contains("Cargo.toml"),
-        "glob must not expand: {stdout}"
-    );
 }
 
 #[tokio::test]
@@ -1439,97 +1374,27 @@ async fn test_execute_bash_env_scrubbed() {
         "secret leaked into bash env: {}",
         output.stdout
     );
-
-    // Control: PATH is still passed through, so ordinary commands work.
-    let res = execute_bash(&json!({ "command": "file Cargo.toml" }))
-        .await
-        .unwrap();
-    assert_eq!(res["exit_code"], 0);
-    assert!(res["stdout"].as_str().unwrap().contains("Cargo.toml"));
-    assert_eq!(res["signal"], serde_json::Value::Null);
 }
 
-#[tokio::test]
-async fn test_execute_bash_output_capped() {
-    // Two large, differing files: `diff -u` produces well over the display cap,
-    // so the tool result must be bounded and keep the tail.
-    let path_a = get_temp_path("big_output_a");
-    let path_b = get_temp_path("big_output_b");
-    fs::write(&path_a, format!("{}\n", "x".repeat(200_000))).unwrap();
-    fs::write(&path_b, format!("{}\n", "y".repeat(200_000))).unwrap();
-
-    let res = execute_bash(&json!({
-        "command": format!("diff -u {} {}", path_a.display(), path_b.display())
-    }))
-    .await
-    .unwrap();
-    let stdout = res["stdout"].as_str().unwrap();
-    assert!(
-        stdout.contains("[... Output truncated ...]"),
-        "expected truncation marker, got {} bytes",
-        stdout.len()
-    );
-    assert!(stdout.trim_end().ends_with("yyy"), "tail must be kept");
-    assert!(
-        stdout.len() <= 4096,
-        "visible output must stay within the bash display cap ({} bytes)",
-        stdout.len()
-    );
-    assert_eq!(res["truncated"], true);
-    assert!(
-        res["hint"]
-            .as_str()
-            .unwrap()
-            .contains("--max-bash-output-bytes"),
-        "truncation must mention the bash display cap"
-    );
-
-    fs::remove_file(path_a).ok();
-    fs::remove_file(path_b).ok();
-}
-
-#[tokio::test]
-async fn test_execute_bash_output_capped_multibyte_tail() {
-    // Regression: truncating tagged output used to slice stdout at a raw
-    // byte offset, which panicked when that offset split a multi-byte UTF-8
-    // char (box-drawing '─', 3 bytes). The tail must keep whole chars only.
-    // 100_000 ASCII bytes followed by 100_000 '─' (300_000 bytes); the cap
-    // boundary lands inside the '─' run, i.e. mid-char.
-    let path_a = get_temp_path("big_output_multibyte_a");
-    let path_b = get_temp_path("big_output_multibyte_b");
-    let mut content = String::new();
-    content.push_str(&"x".repeat(100_000));
+#[test]
+fn test_cap_bash_stream_keeps_multibyte_tail() {
+    // Regression: slicing the tail at a raw byte offset used to split a
+    // multi-byte UTF-8 char. The tail must keep whole chars only.
+    let mut content = "x".repeat(100_000);
     content.push_str(&"─".repeat(100_000));
-    fs::write(&path_a, "small\n").unwrap();
-    fs::write(&path_b, format!("{content}\n")).unwrap();
-
-    let res = execute_bash(&json!({
-        "command": format!("diff -u {} {}", path_a.display(), path_b.display())
-    }))
-    .await
-    .unwrap();
-    let stdout = res["stdout"].as_str().unwrap();
+    let (text, omitted, marked) =
+        super::cap_bash_stream(content, 4096, "[... Output truncated ...]", false);
+    assert!(marked);
+    assert!(omitted > 0);
+    assert!(text.len() <= 4096, "got {} bytes", text.len());
     assert!(
-        stdout.contains("[... Output truncated ...]"),
-        "expected truncation marker, got {} bytes",
-        stdout.len()
-    );
-    assert!(
-        stdout.len() <= 4096,
-        "visible output must stay within the bash display cap ({} bytes)",
-        stdout.len()
-    );
-    assert!(
-        stdout.trim_end().ends_with('─'),
+        text.trim_end().ends_with('─'),
         "tail must end at a char boundary"
     );
     assert!(
-        !stdout.contains('\u{FFFD}'),
+        !text.contains('\u{FFFD}'),
         "truncation must not split a UTF-8 char"
     );
-
-    fs::remove_file(path_a).ok();
-    fs::remove_file(path_b).ok();
 }
 
 #[test]
@@ -1855,20 +1720,113 @@ fn tool_registration_follows_masks() {
     assert!(crate::tools::tool_allowed(&p, "kb_search"));
     assert!(!crate::tools::tool_allowed(&p, "kb_insert"));
 
-    // bash stays registered while any class is allowed (class depends on the
-    // command).
-    assert!(crate::tools::tool_allowed(
+    // bash is not registered while the built-in allowlist is empty, regardless
+    // of the grant.
+    assert!(!crate::tools::tool_allowed(
         &policy_bash("r--"),
         "execute_bash"
     ));
-    assert!(!crate::tools::tool_allowed(
-        &policy_bash("---"),
-        "execute_bash"
-    ));
+    assert!(!crate::tools::bash_available());
 
     // python without x is hidden.
     let p = policy("rwx", "rw-", "---", "r--");
     assert!(!crate::tools::tool_allowed(&p, "mini_python_interpreter"));
+}
+
+#[test]
+fn execute_bash_is_hidden_with_empty_allowlist() {
+    assert!(!crate::tools::bash_available());
+    let defs = get_tool_definitions(None, false, &crate::runtime::Policy::default(), |_| true);
+    let names: Vec<&str> = defs
+        .iter()
+        .map(|d| d["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        !names.contains(&"execute_bash"),
+        "execute_bash must not be registered while the allowlist is empty"
+    );
+}
+
+#[test]
+fn file_utility_tools_follow_general_read_mask() {
+    let p = policy("r--", "rw-", "---", "---");
+    assert!(crate::tools::tool_allowed(&p, "stat_file"));
+    assert!(crate::tools::tool_allowed(&p, "diff_files"));
+
+    let p = policy("---", "rw-", "---", "---");
+    assert!(!crate::tools::tool_allowed(&p, "stat_file"));
+    assert!(!crate::tools::tool_allowed(&p, "diff_files"));
+}
+
+#[tokio::test]
+async fn file_utility_tools_dispatch_through_execute_tool() {
+    let a = get_temp_path("dispatch_file_a");
+    let b = get_temp_path("dispatch_file_b");
+    fs::write(&a, "x\n").unwrap();
+    fs::write(&b, "y\n").unwrap();
+    let a_rel = a.to_string_lossy().into_owned();
+    let b_rel = b.to_string_lossy().into_owned();
+    let context = tool_context(|_| true);
+
+    let stat = execute_tool("stat_file", &json!({ "paths": [a_rel] }), &context, None)
+        .await
+        .unwrap();
+    assert_eq!(stat["entries"][0]["kind"], "file");
+
+    let diff = execute_tool(
+        "diff_files",
+        &json!({ "old_path": a_rel, "new_path": b_rel }),
+        &context,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(diff["identical"], false);
+
+    fs::remove_file(a).ok();
+    fs::remove_file(b).ok();
+}
+
+fn infer_name(defs: &[serde_json::Value], arguments: serde_json::Value) -> String {
+    use crate::model::{FunctionCall, ToolCall};
+    let mut calls = vec![ToolCall {
+        id: String::new(),
+        tool_type: "function".to_string(),
+        function: FunctionCall {
+            name: String::new(),
+            arguments,
+        },
+        thought_signature: None,
+    }];
+    crate::compat_resilience::post_process_tool_calls(&mut calls, defs);
+    calls[0].function.name.clone()
+}
+
+#[test]
+fn name_inference_keeps_repo_status_for_paths() {
+    // `stat_file` shares the sole key `paths` with the repo tools, so a nameless
+    // `{paths}` call must keep the historical repo_status inference.
+    let defs = get_tool_definitions(None, false, &crate::runtime::Policy::default(), |_| true);
+    assert_eq!(infer_name(&defs, json!({ "paths": ["a"] })), "repo_status");
+}
+
+#[test]
+fn name_inference_uses_stat_file_without_repo_collision() {
+    // Outside a git workspace no other tool accepts `paths`, so stat_file is
+    // inferable again.
+    let defs = get_tool_definitions(None, false, &crate::runtime::Policy::default(), |n| {
+        !n.starts_with("repo_")
+    });
+    assert_eq!(infer_name(&defs, json!({ "paths": ["a"] })), "stat_file");
+}
+
+#[test]
+fn name_inference_detects_diff_files() {
+    let defs = get_tool_definitions(None, false, &crate::runtime::Policy::default(), |_| true);
+    assert_eq!(
+        infer_name(&defs, json!({ "old_path": "a", "new_path": "b" })),
+        "diff_files"
+    );
 }
 
 #[tokio::test]

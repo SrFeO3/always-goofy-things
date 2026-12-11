@@ -18,8 +18,10 @@
 //! - `grep_search`: Search for text patterns across files in the workspace.
 //! - `json_query`: Query workspace JSON / NDJSON with jq syntax.
 //! - `text_inspect`: Inspect text head/tail/sort/uniq lines, counts, or hashes without bash.
+//! - `stat_file`: Report path metadata and a text/binary/empty content hint.
+//! - `diff_files`: Render a unified diff between two workspace files.
 //! - `list_directory`: List the contents of a directory to explore the project structure.
-//! - `execute_bash`: Run a whitelisted set of terminal commands for development tasks.
+//! - `execute_bash`: Run user-allowed terminal commands (not registered while the built-in allowlist is empty).
 //! - `fetch_web`: Fetch and extract text content from a specified URL.
 
 use std::fs;
@@ -105,9 +107,16 @@ where
     }
 }
 
-pub const ALLOW_COMMAND_LIST: &[&str] = &["^file", "^diff", "^stat"];
+/// Allowed bash command patterns. Empty: bash is retired for now and will be
+/// re-enabled later.
+pub const ALLOW_COMMAND_LIST: &[&str] = &[];
 
-const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10MB
+/// Whether `execute_bash` has any allowed command; false while the list is empty.
+pub(crate) fn bash_available() -> bool {
+    !ALLOW_COMMAND_LIST.is_empty()
+}
+
+pub(crate) const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10MB
 
 /// Rejected shell metacharacters (including `|`, so pipelines are disallowed).
 const DENY_SHELL_METACHAR_LIST: &[char] = &[
@@ -171,62 +180,6 @@ fn is_interactive_command(command: &str) -> bool {
         .is_some_and(|program| INTERACTIVE_COMMAND_LIST.contains(&program))
 }
 
-/// Per-program default-deny option allow lists: an unknown option may read a
-/// list file, spawn a program, or write a file. `--help` and `--version` are
-/// always allowed, `--` ends options, and `-` is stdin.
-const ALLOW_PROGRAM_OPTIONS: &[(&str, &str, &str)] = &[
-    // program, allowed short flags, allowed long options (space-separated)
-    (
-        "file",
-        "biLh",
-        "brief mime mime-type mime-encoding dereference no-dereference",
-    ),
-    // No `-l`/`--paginate` (runs `pr`), `-X`/`--exclude-from`, `-S`.
-    ("diff", "abBcCeEiILNqrstTuUwxyZ0123456789", ""),
-    (
-        "stat",
-        "cLft",
-        "format printf file-system dereference terse",
-    ),
-];
-
-fn check_program_args(command: &str) -> Result<()> {
-    let mut tokens = command.split_whitespace();
-    let Some(program) = tokens.next() else {
-        return Ok(());
-    };
-    let Some((shorts, longs)) = ALLOW_PROGRAM_OPTIONS
-        .iter()
-        .find(|(name, _, _)| *name == program)
-        .map(|&(_, shorts, longs)| (shorts, longs))
-    else {
-        return Ok(());
-    };
-    for token in tokens {
-        // `--` ends option parsing; the rest are operands (path-checked).
-        if token == "--" {
-            break;
-        }
-        let allowed = match token.strip_prefix("--") {
-            Some(name) => {
-                let name = name.split('=').next().unwrap_or("");
-                matches!(name, "help" | "version")
-                    || longs.split_whitespace().any(|long| long == name)
-            }
-            // A lone `-` is stdin; an empty cluster allows it.
-            None => token
-                .strip_prefix('-')
-                .is_none_or(|cluster| cluster.chars().all(|c| shorts.contains(c))),
-        };
-        if !allowed {
-            return Err(anyhow!(
-                "[BASH_NOT_WHITELISTED] {program} option not allowed."
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Canonicalized workspace root, registered once at startup (CLI / GUI).
 static WORKSPACE_ROOT: OnceLock<PathBuf> = OnceLock::new();
 
@@ -252,6 +205,8 @@ pub enum ToolName {
     GrepSearch,
     JsonQuery,
     TextInspect,
+    StatFile,
+    DiffFiles,
     ExecuteBash,
     ExecuteDevCommand,
     FetchWeb,
@@ -282,6 +237,8 @@ impl ToolName {
             ToolName::GrepSearch => "grep_search",
             ToolName::JsonQuery => "json_query",
             ToolName::TextInspect => "text_inspect",
+            ToolName::StatFile => "stat_file",
+            ToolName::DiffFiles => "diff_files",
             ToolName::ExecuteBash => "execute_bash",
             ToolName::ExecuteDevCommand => "execute_dev_command",
             ToolName::FetchWeb => "fetch_web",
@@ -485,12 +442,42 @@ pub fn get_tool_definitions(
         serde_json::json!({
             "type": "function",
             "function": {
-                "name": "execute_bash",
-                "description": "Execute a shell command in a non-interactive bash environment. Use this tool for the small set of whitelisted inspection commands; build and test commands belong to execute_dev_command when available. Output is capped; use targeted commands or redirect large output to a file.",
+                "name": "stat_file",
+                "description": "Read metadata for workspace paths: type, size, mtime, mode, symlink target, and whether the content is text, binary, or empty (with a format hint). Read-only. Use before read_file when the file type is unknown.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "command": { "type": "string", "description": "The shell command to execute. Only whitelisted commands are allowed; shell operators including `|` are rejected. Examples: 'diff -u a b', 'stat src/main.rs'." }
+                        "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 64, "description": "Workspace-relative paths (1-64). Do not start with '/' or '../'." }
+                    },
+                    "required": ["paths"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "diff_files",
+                "description": "Compare two workspace files and return a unified diff (like `diff -u`) with addition/deletion counts. Read-only.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "old_path": { "type": "string", "description": "Original file, relative to the workspace root." },
+                        "new_path": { "type": "string", "description": "New file, relative to the workspace root." },
+                        "context": { "type": "integer", "minimum": 0, "maximum": 10, "default": 3, "description": "Lines of context around each change (0-10)." }
+                    },
+                    "required": ["old_path", "new_path"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "execute_bash",
+                "description": "Execute a user-allowed shell command in a non-interactive bash environment. Build and test commands belong to execute_dev_command when available. Output is capped; use targeted commands or redirect large output to a file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "The shell command to execute. Only commands matching the configured allowlist are allowed; shell operators including `|` are rejected." }
                     },
                     "required": ["command"]
                 }
@@ -700,6 +687,8 @@ where
         "grep_search" => crate::tools_search::execute_grep_search(args).await,
         "json_query" => crate::tools_json::execute_json_query(args).await,
         "text_inspect" => crate::tools_inspect::execute_text_inspect(args).await,
+        "stat_file" => crate::tools_fileinfo::execute_stat_file(args, context.max_result_bytes),
+        "diff_files" => crate::tools_fileinfo::execute_diff_files(args, context.max_result_bytes),
         "list_directory" => execute_list_directory(args, context.max_result_bytes),
         "execute_bash" => execute_bash(args).await,
         "execute_dev_command" => crate::tools_dev::execute(args).await,
@@ -896,7 +885,7 @@ impl Family {
 fn family_and_class(name: &str) -> Option<(Family, Class)> {
     match name {
         "read_file" | "list_directory" | "grep_search" | "fetch_web" | "json_query"
-        | "text_inspect" => Some((Family::General, Class::Read)),
+        | "text_inspect" | "stat_file" | "diff_files" => Some((Family::General, Class::Read)),
         "write_file" | "str_replace_editor" => Some((Family::General, Class::Write)),
         "calc" => Some((Family::General, Class::Exec)),
         "data_search" | "data_schema" => Some((Family::Data, Class::Read)),
@@ -921,8 +910,8 @@ fn mask_of(policy: &crate::runtime::Policy, family: Family) -> Mask {
 }
 
 /// Whether the policy lets this tool exist at all (registration filter).
-/// Bash is kept while any capability is allowed because its class depends on
-/// the command.
+/// Bash is additionally gated by `bash_available()`: with an empty allowlist
+/// there is nothing to run, so it is not registered.
 pub(crate) fn tool_allowed(policy: &crate::runtime::Policy, name: &str) -> bool {
     if name == "execute_dev_command" {
         return crate::tools_dev::enabled();
@@ -933,7 +922,10 @@ pub(crate) fn tool_allowed(policy: &crate::runtime::Policy, name: &str) -> bool 
     let mask = mask_of(policy, family);
     match family {
         Family::Bash => {
-            mask.allows(Class::Read) || mask.allows(Class::Write) || mask.allows(Class::Exec)
+            bash_available()
+                && (mask.allows(Class::Read)
+                    || mask.allows(Class::Write)
+                    || mask.allows(Class::Exec))
         }
         _ => mask.allows(class),
     }
@@ -2098,8 +2090,6 @@ async fn execute_bash(args: &serde_json::Value) -> Result<serde_json::Value> {
             "[SECURITY_VIOLATION] Absolute paths or directory traversal detected in bash command."
         ));
     }
-
-    check_program_args(cmd_trim)?;
 
     // `-f` disables globbing so a filename cannot become an option.
     let output =

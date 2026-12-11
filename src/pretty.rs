@@ -898,6 +898,42 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
                 println!("({})", hint);
             }
         }
+        "stat_file" => {
+            let count = obj
+                .get("entries")
+                .and_then(|v| v.as_array())
+                .map_or(0, |entries| entries.len());
+            let truncated = obj
+                .get("truncated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            println!(
+                "[{} path{}{}]",
+                count,
+                if count == 1 { "" } else { "s" },
+                if truncated { ", truncated" } else { "" }
+            );
+        }
+        "diff_files" => {
+            let truncated = obj
+                .get("truncated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let suffix = if truncated { ", truncated" } else { "" };
+            if obj.get("binary").and_then(|v| v.as_bool()).unwrap_or(false) {
+                println!("[binary{}]", suffix);
+            } else if obj
+                .get("identical")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                println!("[identical]");
+            } else {
+                let additions = obj.get("additions").and_then(|v| v.as_u64()).unwrap_or(0);
+                let deletions = obj.get("deletions").and_then(|v| v.as_u64()).unwrap_or(0);
+                println!("[+{} -{}{}]", additions, deletions, suffix);
+            }
+        }
         "repo_status" => {
             let branch = obj
                 .get("branch")
@@ -1281,6 +1317,26 @@ pub fn pretty_print_command(name: &str, args: &Value) {
             show_code_preview("Python", code);
         }
         "repo_status" => println!("-- Git status"),
+        "stat_file" => {
+            let paths = match args.get("paths").and_then(|v| v.as_array()) {
+                Some(paths) => paths,
+                None => return,
+            };
+            let first = paths.first().and_then(|v| v.as_str()).unwrap_or("?");
+            let mut line = format!("-- Stat: {}{}{}", C_YELLOW, first, RESET);
+            if paths.len() > 1 {
+                line.push_str(&format!(" (+{} more)", paths.len() - 1));
+            }
+            println!("{}", line);
+        }
+        "diff_files" => {
+            let old = args.get("old_path").and_then(|v| v.as_str()).unwrap_or("?");
+            let new = args.get("new_path").and_then(|v| v.as_str()).unwrap_or("?");
+            println!(
+                "-- Diff: {}{}{} {}{}{}",
+                C_YELLOW, old, RESET, C_YELLOW, new, RESET
+            );
+        }
         "repo_diff" => {
             let mut line = "-- Git diff".to_string();
             if let Some(rev) = args.get("rev").and_then(|v| v.as_str()) {

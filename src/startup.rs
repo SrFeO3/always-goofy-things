@@ -657,6 +657,18 @@ fn base_system_sections(
             "- text_inspect: Read-only head/tail/sort/uniq lines (with line numbers), wc-style line/word/byte/char counts, or md5/sha256 of a file or inline input.",
         );
     }
+    if is_enabled("stat_file") {
+        retrieval_names.push("stat_file");
+        retrieval_lines.push(
+            "- stat_file: Report metadata for workspace paths (type, size, mtime, mode, symlink target) and whether the content is text, binary, or empty; use before read_file when the file type is unknown.",
+        );
+    }
+    if is_enabled("diff_files") {
+        retrieval_names.push("diff_files");
+        retrieval_lines.push(
+            "- diff_files: Compare two workspace files and return a unified diff (like `diff -u`) with addition/deletion counts.",
+        );
+    }
     if is_enabled("fetch_web") {
         retrieval_names.push("fetch_web");
         retrieval_lines.push(
@@ -814,6 +826,8 @@ pub(crate) const TODO_PLANNER_TOOLS: &[&str] = &[
     "grep_search",
     "json_query",
     "text_inspect",
+    "stat_file",
+    "diff_files",
     "fetch_web",
     "calc",
     "repo_status",
@@ -835,6 +849,8 @@ pub(crate) const TODO_EXEC_TOOLS: &[&str] = &[
     "grep_search",
     "json_query",
     "text_inspect",
+    "stat_file",
+    "diff_files",
     "fetch_web",
     "execute_bash",
     "execute_dev_command",

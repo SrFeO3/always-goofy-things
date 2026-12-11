@@ -54,11 +54,27 @@ fn infer_tool_name_from_args(
     let args_obj = args.as_object()?;
     let arg_keys: Vec<&str> = args_obj.keys().map(|s| s.as_str()).collect();
 
+    // `stat_file`'s `paths` collides with the repo tools' optional `paths`;
+    // when they coexist, leave `{paths}` inference to the repo tools.
+    let paths_collision = tool_defs.iter().any(|def| {
+        let func = def.get("function");
+        let name = func.and_then(|f| f.get("name")).and_then(|n| n.as_str());
+        name != Some("stat_file")
+            && func
+                .and_then(|f| f.get("parameters"))
+                .and_then(|p| p.get("properties"))
+                .and_then(|p| p.get("paths"))
+                .is_some()
+    });
+
     let mut best: Option<(&str, i32)> = None;
 
     for def in tool_defs {
         let func = def.get("function")?;
         let name = func.get("name")?.as_str()?;
+        if name == "stat_file" && paths_collision {
+            continue;
+        }
         let params = func.get("parameters")?;
         let props = params.get("properties")?.as_object()?;
         let required = params.get("required")?.as_array()?;

@@ -65,6 +65,7 @@ mod tools;
 mod tools_calc;
 mod tools_data;
 mod tools_dev;
+mod tools_fileinfo;
 mod tools_fuzzy;
 mod tools_git;
 mod tools_inspect;
