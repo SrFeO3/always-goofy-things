@@ -58,7 +58,7 @@ Options can be set via environment variables or command-line flags (flags take p
 | `-r, --llm-rpm <NUM>` | `LLM_RPM` | Maximum requests per minute for the LLM API. | `0` (unlimited) |
 | `-T, --max-output-tokens <NUM>` | `MAX_OUTPUT_TOKENS` | Maximum output tokens per LLM request. | `32768` |
 | `-E, --max-reasoning-empty-responses <NUM>` | `MAX_REASONING_EMPTY_RESPONSES` | Stop after N consecutive empty LLM responses in the reasoning loop (`0` = unlimited). | `2` |
-| `--max-reasoning-llm-errors <NUM>` | `MAX_REASONING_LLM_ERRORS` | Retry transient LLM connection/API errors with exponential backoff (1s→30s); stop after N consecutive failures (`0` = unlimited). | `5` |
+| `--max-reasoning-llm-errors <NUM>` | `MAX_REASONING_LLM_ERRORS` | Retry transient LLM connection/API errors with exponential backoff (1s -> 30s); stop after N consecutive failures (`0` = unlimited). | `5` |
 | `--max-reasoning-turns <NUM>` | `MAX_REASONING_TURNS` | Max LLM calls per user message (`0` = unlimited). | `30` |
 | `--max-replan-attempts <NUM>` | `MAX_REPLAN_ATTEMPTS` | Todo mode 2: stop after N consecutive replan rounds without reducing unchecked tasks (`0` = unlimited). | `3` |
 | `--max-tool-result-bytes <NUM>` | `MAX_TOOL_RESULT_BYTES` | Maximum bytes per tool result (`read_file` content, `grep_search` output, `json_query` values, `text_inspect` head/tail/sort/uniq pages, `stat_file` entries, `diff_files` patches; `execute_bash` per stream: stdout/stderr each; git patches/bodies; `0` = unlimited). Most excess output keeps the tail; git patches, `diff_files` patches, `json_query`, `stat_file` entries, and `text_inspect` head/sort/uniq pages keep the head. `read_file` text is capped at a line boundary and larger non-text reads are rejected. `mini_python_interpreter` applies it to stdout+stderr combined. | `131072` |
@@ -90,13 +90,15 @@ Options can be set via environment variables or command-line flags (flags take p
 
 ### Unsafe Autonomy
 
-By default the agent asks `y/N` before executing a tool; a grant replaces that with a policy — convenient, and dangerous if you grant too much. Each mask covers three capabilities, ordered `r` `w` `x`:
+By default the agent asks `y/N` before executing a tool; a grant replaces that with a policy - convenient, and dangerous if you grant too much. Each mask covers three capabilities, ordered `r` `w` `x`:
 
-| Character | Meaning |
-| :-- | :-- |
-| `-` | Denied: the capability is unavailable and the tool is hidden |
-| `r` `w` `x` | Permitted, but each call asks `y/N` |
-| `R` `W` `X` | Permitted without confirmation (automatic) |
+| Character | Capability | Human confirmation |
+| :-- | :-- | :-- |
+| `-` | denied | - |
+| `r` `w` `x` | permitted | required |
+| `R` `W` `X` | permitted | not required (automatic) |
+
+Lowercase and uppercase permit the same capability; only the case decides whether confirmation is required. A tool whose needed capability is denied is hidden.
 
 Examples: `rwx` asks for everything; `Rw-` runs reads automatically and still asks for
 writes; `RW-` runs reads and writes automatically; `--X` runs execution automatically with
