@@ -202,6 +202,9 @@ pub(crate) enum EndReason {
     EmptyLimit,
     /// `max_reasoning_turns` reached.
     MaxTurns,
+    /// The response hit the output token limit with a tool call that had to be
+    /// dropped, so the intended action never ran.
+    Truncated,
 }
 
 impl EndReason {
@@ -757,6 +760,16 @@ pub(crate) async fn run_reasoning_loop<'a>(
             // Re-query LLM with tool execution results
             continue 'reasoning_loop;
         }
+        // A truncated response whose tool call was dropped never ran the
+        // intended action; report it instead of a clean completion.
+        if request_info.dropped_tool_calls > 0
+            && request_info
+                .finish_reason
+                .as_deref()
+                .is_some_and(is_truncated_finish_reason)
+        {
+            end_reason = EndReason::Truncated;
+        }
         break 'reasoning_loop;
     }
     let reason = match end_reason {
@@ -765,6 +778,7 @@ pub(crate) async fn run_reasoning_loop<'a>(
         EndReason::Interrupted => "interrupted",
         EndReason::EmptyLimit => "empty",
         EndReason::MaxTurns => "max-turns",
+        EndReason::Truncated => "truncated",
     };
     let mut line = format!("[END] turn: {}", reason);
     if dropped_tool_calls > 0 {
