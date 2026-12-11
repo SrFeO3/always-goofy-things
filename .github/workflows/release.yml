@@ -35,8 +35,16 @@ jobs:
 
       - name: Prepare assets
         run: |
-          mkdir -p release-assets
+          mkdir -p release-assets/rust-dev release-assets/go-dev release-assets/c-dev
+          cat <<EOF > release-assets/.dockerignore
+          rust-dev/
+          go-dev/
+          c-dev/
+          EOF
           cp target/x86_64-unknown-linux-musl/release/always-goofy-things release-assets/always-goofy-things
+          cp target/x86_64-unknown-linux-musl/release/always-goofy-things release-assets/rust-dev/always-goofy-things
+          cp target/x86_64-unknown-linux-musl/release/always-goofy-things release-assets/go-dev/always-goofy-things
+          cp target/x86_64-unknown-linux-musl/release/always-goofy-things release-assets/c-dev/always-goofy-things
           cp /etc/ssl/certs/ca-certificates.crt release-assets/ca-certificates.crt
           cat <<EOF > release-assets/Dockerfile
           FROM alpine:3.21 AS base
@@ -51,6 +59,33 @@ jobs:
           WORKDIR /work
           USER app
           ENTRYPOINT ["/always-goofy-things"]
+          EOF
+          cat <<EOF > release-assets/rust-dev/Dockerfile
+          FROM rust:1-slim-bookworm
+          RUN rustup component add rustfmt clippy
+          RUN apt-get update && apt-get install -y --no-install-recommends git curl make pkg-config cmake && rm -rf /var/lib/apt/lists/*
+          COPY always-goofy-things /usr/local/bin/always-goofy-things
+          RUN useradd -m -u 1001 app && mkdir -p /work && chown app:app /work
+          USER app
+          WORKDIR /work
+          CMD ["/bin/bash"]
+          EOF
+          cat <<EOF > release-assets/go-dev/Dockerfile
+          FROM golang:1-alpine
+          RUN apk add --no-cache bash git curl gcc musl-dev make pkgconf && adduser -D -u 1001 app && mkdir -p /work && chown app:app /work
+          COPY always-goofy-things /usr/local/bin/always-goofy-things
+          USER app
+          WORKDIR /work
+          CMD ["/bin/bash"]
+          EOF
+          cat <<EOF > release-assets/c-dev/Dockerfile
+          FROM debian:bookworm-slim
+          RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates git curl pkg-config cmake && rm -rf /var/lib/apt/lists/*
+          RUN useradd -m -u 1001 app && mkdir -p /work && chown app:app /work
+          COPY always-goofy-things /usr/local/bin/always-goofy-things
+          USER app
+          WORKDIR /work
+          CMD ["/bin/bash"]
           EOF
 
       - name: Create or Update Release
@@ -86,3 +121,48 @@ jobs:
           context: release-assets
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+
+      - name: Extract rust-dev Docker metadata
+        id: rust-meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=rust-dev
+
+      - name: Build and push rust-dev image
+        uses: docker/build-push-action@v5
+        with:
+          context: release-assets/rust-dev
+          push: true
+          tags: ${{ steps.rust-meta.outputs.tags }}
+
+      - name: Extract go-dev Docker metadata
+        id: go-meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=go-dev
+
+      - name: Build and push go-dev image
+        uses: docker/build-push-action@v5
+        with:
+          context: release-assets/go-dev
+          push: true
+          tags: ${{ steps.go-meta.outputs.tags }}
+
+      - name: Extract c-dev Docker metadata
+        id: c-meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=c-dev
+
+      - name: Build and push c-dev image
+        uses: docker/build-push-action@v5
+        with:
+          context: release-assets/c-dev
+          push: true
+          tags: ${{ steps.c-meta.outputs.tags }}
