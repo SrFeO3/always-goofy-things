@@ -352,7 +352,7 @@ pub struct Config {
     pub llm_rpm: u32,
 
     /// Maximum output tokens per LLM request
-    #[arg(short = 'T', long, env = "MAX_OUTPUT_TOKENS", default_value_t = 32768)]
+    #[arg(short = 'T', long, env = "MAX_OUTPUT_TOKENS", default_value_t = 65536)]
     pub max_output_tokens: u32,
 
     /// Stop after N consecutive empty LLM responses in the reasoning loop (0 = unlimited)
