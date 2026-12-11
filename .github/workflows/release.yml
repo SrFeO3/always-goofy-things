@@ -65,6 +65,15 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Remove stale license asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest --json assets --jq '.assets[].name' 2>/dev/null \
+            | grep -qx THIRD_PARTY_LICENSES-no-feature.txt; then
+            gh release delete-asset latest THIRD_PARTY_LICENSES-no-feature.txt --yes
+          fi
+
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@v5
