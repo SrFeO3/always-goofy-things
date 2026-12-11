@@ -61,11 +61,11 @@ jobs:
           ENTRYPOINT ["/always-goofy-things"]
           EOF
           cat <<'EOF' > release-assets/rust-dev/Dockerfile
-          FROM rust:1-slim-bookworm
+          FROM rust:1-slim-trixie
           ENV HOME=/tmp
           RUN printf '%s\n' 'PS1="\w\$ "' 'HISTCONTROL=ignoreboth' > /tmp/.bashrc
           RUN rustup component add rustfmt clippy
-          RUN apt-get update && apt-get install -y --no-install-recommends git curl make pkg-config cmake nano vim-tiny && rm -rf /var/lib/apt/lists/*
+          RUN apt-get update && apt-get install -y --no-install-recommends git curl make pkgconf cmake nano vim-tiny && rm -rf /var/lib/apt/lists/*
           COPY always-goofy-things /usr/local/bin/always-goofy-things
           RUN useradd -m -u 1001 app && mkdir -p /work && chown app:app /work
           USER app
@@ -83,10 +83,10 @@ jobs:
           CMD ["/bin/bash"]
           EOF
           cat <<'EOF' > release-assets/c-dev/Dockerfile
-          FROM debian:bookworm-slim
+          FROM debian:trixie-slim
           ENV HOME=/tmp
           RUN printf '%s\n' 'PS1="\w\$ "' 'HISTCONTROL=ignoreboth' > /tmp/.bashrc
-          RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates git curl pkg-config cmake nano vim-tiny && rm -rf /var/lib/apt/lists/*
+          RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates git curl pkgconf cmake nano vim-tiny && rm -rf /var/lib/apt/lists/*
           RUN useradd -m -u 1001 app && mkdir -p /work && chown app:app /work
           COPY always-goofy-things /usr/local/bin/always-goofy-things
           USER app
