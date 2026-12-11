@@ -1229,8 +1229,6 @@ fn options_outside_the_program_allow_list_are_rejected() {
         "diff -X tmp/list a b",
         // Default-deny for unknown options on the remaining programs.
         "stat -z src/tools.rs",
-        "which --read-alias foo",
-        "touch -x src/tools.rs",
     ] {
         assert!(program_args_guard(denied).is_err(), "must reject: {denied}");
     }
@@ -1245,8 +1243,6 @@ fn options_outside_the_program_allow_list_are_rejected() {
         "diff -u a b",
         "diff -U3 a b",
         "stat -c %s src/tools.rs",
-        "which -a rustc",
-        "touch -a src/tools.rs",
     ] {
         assert!(program_args_guard(allowed).is_ok(), "must allow: {allowed}");
     }
@@ -1291,6 +1287,15 @@ fn replaced_commands_do_not_reappear() {
 fn jq_is_not_whitelisted() {
     // jq is replaced by the `json_query` tool; bash no longer runs it.
     for cmd in ["jq . src/x.json", "jq -r . src/x.json"] {
+        assert!(!super::is_allowed_command(cmd), "must not allow: {cmd}");
+    }
+}
+
+#[test]
+fn which_and_touch_are_not_whitelisted() {
+    // `which` adds nothing to a fixed allowlist, and `touch` is covered by
+    // write_file (including empty files and missing parent directories).
+    for cmd in ["which cargo", "touch src/new.rs", "touch -a src/tools.rs"] {
         assert!(!super::is_allowed_command(cmd), "must not allow: {cmd}");
     }
 }
@@ -1354,7 +1359,7 @@ async fn test_execute_bash_rejects_shell_syntax() {
     for cmd in [
         "file src/tools.rs | sort",
         "cargo build | uniq",
-        "which cargo | cut -d: -f1",
+        "stat src/tools.rs | cut -d: -f1",
         "file src/tools.rs | tr a b",
     ] {
         let err = execute_bash(&json!({ "command": cmd })).await.unwrap_err();

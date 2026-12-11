@@ -105,7 +105,7 @@ where
     }
 }
 
-pub const ALLOW_COMMAND_LIST: &[&str] = &["^touch", "^which", "^file", "^diff", "^stat"];
+pub const ALLOW_COMMAND_LIST: &[&str] = &["^file", "^diff", "^stat"];
 
 const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10MB
 
@@ -176,8 +176,6 @@ fn is_interactive_command(command: &str) -> bool {
 /// always allowed, `--` ends options, and `-` is stdin.
 const ALLOW_PROGRAM_OPTIONS: &[(&str, &str, &str)] = &[
     // program, allowed short flags, allowed long options (space-separated)
-    ("touch", "acdfhmrt", ""),
-    ("which", "a", "all"),
     (
         "file",
         "biLh",
