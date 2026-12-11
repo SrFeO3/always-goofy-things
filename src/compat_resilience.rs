@@ -244,10 +244,15 @@ pub fn extract_msg_base(json: &Value) -> &Value {
     if let Some(message) = json.get("message") {
         message // Ollama native
     } else if let Some(choices) = json.get("choices") {
+        // Streaming carries `delta`; a gateway that ignores `stream` answers
+        // in `message` instead.
         choices
             .get(0)
-            .and_then(|c| c.get("delta"))
-            .unwrap_or(&Value::Null) // OpenAI delta
+            .and_then(|c| {
+                let delta = c.get("delta").filter(|v| !v.is_null());
+                delta.or_else(|| c.get("message"))
+            })
+            .unwrap_or(&Value::Null)
     } else {
         &Value::Null
     }
@@ -255,7 +260,8 @@ pub fn extract_msg_base(json: &Value) -> &Value {
 
 /// Merge an array of streaming `tool_calls` deltas into the assembled vector.
 ///
-/// `default_index` is used when a delta lacks an explicit `index` field.
+/// `default_index` is used when a delta lacks an explicit `index` field; each
+/// such entry takes the next slot, so an index-less batch stays separate.
 /// `with_thought_signature=false` skips the `thought_signature` field
 /// (preserving the trailing-buffer drain's historical behavior).
 pub fn merge_tool_call_delta(
@@ -264,11 +270,11 @@ pub fn merge_tool_call_delta(
     default_index: usize,
     with_thought_signature: bool,
 ) {
-    for call_json in calls {
+    for (position, call_json) in calls.iter().enumerate() {
         let index = call_json
             .get("index")
             .and_then(|v| v.as_u64())
-            .unwrap_or(default_index as u64) as usize;
+            .unwrap_or((default_index + position) as u64) as usize;
 
         while tool_calls.len() <= index {
             tool_calls.push(ToolCall {

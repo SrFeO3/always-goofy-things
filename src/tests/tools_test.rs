@@ -1883,6 +1883,61 @@ fn dropped_tool_calls_are_removed_not_added() {
 }
 
 #[test]
+fn extract_msg_base_falls_back_to_message() {
+    // A gateway that ignores `stream` answers in `choices[0].message`.
+    let full = json!({
+        "choices": [{
+            "message": {
+                "content": "hi",
+                "tool_calls": [{"id": "c1", "function": {"name": "read_file", "arguments": "{}"}}]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+    let base = crate::compat_resilience::extract_msg_base(&full);
+    assert_eq!(base["content"], "hi");
+    assert!(base["tool_calls"].is_array());
+
+    // `delta` wins whenever it is present (all normal streaming).
+    let streamed = json!({"choices": [{"delta": {"content": "hi"}, "message": {"content": "no"}}]});
+    let base = crate::compat_resilience::extract_msg_base(&streamed);
+    assert_eq!(base["content"], "hi");
+
+    // An explicit `delta: null` counts as absent.
+    let null_delta = json!({"choices": [{"delta": null, "message": {"content": "hi"}}]});
+    assert_eq!(
+        crate::compat_resilience::extract_msg_base(&null_delta)["content"],
+        "hi"
+    );
+
+    // Finish-only chunks and Ollama keep their behavior.
+    let finish = json!({"choices": [{"delta": {}, "finish_reason": "stop"}]});
+    assert!(
+        crate::compat_resilience::extract_msg_base(&finish)
+            .get("content")
+            .is_none()
+    );
+    let ollama = json!({"message": {"content": "hi"}, "done": false});
+    assert_eq!(
+        crate::compat_resilience::extract_msg_base(&ollama)["content"],
+        "hi"
+    );
+}
+
+#[test]
+fn indexless_tool_calls_take_separate_slots() {
+    // OpenAI's non-streaming shape has no `index`; a batch must not collapse.
+    let mut calls: Vec<crate::model::ToolCall> = Vec::new();
+    let batch = vec![
+        json!({"function": {"name": "read_file", "arguments": "{}"}}),
+        json!({"function": {"name": "grep_search", "arguments": "{}"}}),
+    ];
+    crate::compat_resilience::merge_tool_call_delta(&mut calls, &batch, 0, true);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].function.name, "grep_search");
+}
+
+#[test]
 fn name_inference_detects_diff_files() {
     let defs = get_tool_definitions(None, false, &crate::runtime::Policy::default(), |_| true);
     assert_eq!(
