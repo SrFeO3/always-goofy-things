@@ -224,6 +224,11 @@ pub enum ToolName {
     RepoLog,
     RepoShow,
     RepoListBranches,
+    RepoCreateBranch,
+    RepoAdd,
+    RepoReset,
+    RepoRestore,
+    RepoCommit,
 }
 
 impl ToolName {
@@ -256,6 +261,11 @@ impl ToolName {
             ToolName::RepoLog => "repo_log",
             ToolName::RepoShow => "repo_show",
             ToolName::RepoListBranches => "repo_list_branches",
+            ToolName::RepoCreateBranch => "repo_create_branch",
+            ToolName::RepoAdd => "repo_add",
+            ToolName::RepoReset => "repo_reset",
+            ToolName::RepoRestore => "repo_restore",
+            ToolName::RepoCommit => "repo_commit",
         }
     }
 }
@@ -598,6 +608,83 @@ pub fn get_tool_definitions(
         serde_json::json!({
             "type": "function",
             "function": {
+                "name": "repo_create_branch",
+                "description": "Create a new local branch. switch=true moves HEAD to it only when start_point resolves to the current HEAD (no worktree change). Call repo_list_branches first.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "New branch name without the refs/heads/ prefix." },
+                        "start_point": { "type": "string", "default": "HEAD", "description": "Commit to start the branch at (single revision, no range)." },
+                        "switch": { "type": "boolean", "default": false, "description": "Move HEAD to the new branch. Requires start_point to resolve to the current HEAD." }
+                    },
+                    "required": ["name"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "repo_add",
+                "description": "Stage workspace-relative files. Directories, submodules, FIFOs, devices, and untracked ignored paths are rejected; list files with list_directory first.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 64, "description": "Workspace-relative paths to stage (1-64). A missing tracked path stages its deletion." }
+                    },
+                    "required": ["paths"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "repo_reset",
+                "description": "Move the current branch and reset the index to rev. soft moves the branch only; mixed also resets the index. hard and paths are not supported.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string", "enum": ["soft", "mixed"], "default": "mixed", "description": "soft = branch only, mixed = branch and index." },
+                        "rev": { "type": "string", "default": "HEAD", "description": "Commit to reset to (single revision)." }
+                    },
+                    "required": []
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "repo_restore",
+                "description": "Unstage paths with staged=true. Restoring the worktree (staged=false) is not supported yet.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 64, "description": "Workspace-relative paths or directories to unstage (1-64)." },
+                        "staged": { "type": "boolean", "default": false, "description": "Must be true; it unstages the paths from source." },
+                        "source": { "type": "string", "default": "HEAD", "description": "Commit to restore the index entries from (single revision)." }
+                    },
+                    "required": ["paths"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "repo_commit",
+                "description": "Commit the index as `[AI] <type>: <message>`. stage_all=true also stages tracked modifications, deletions, type changes and mode changes. Does not run hooks. Identity comes from this repository's local config only.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "type": { "type": "string", "enum": ["feat", "fix", "refactor", "docs", "test", "chore", "perf", "build", "ci", "style"], "description": "Conventional commit type." },
+                        "message": { "type": "string", "description": "One line, 1-200 bytes, no control characters." },
+                        "stage_all": { "type": "boolean", "default": false, "description": "Also stage tracked modifications, deletions, type and mode changes under the workspace before committing." }
+                    },
+                    "required": ["type", "message"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
                 "name": "mini_python_interpreter",
                 "description": crate::tools_pymini::tool_description(
                     policy.python.allows(Class::Write)
@@ -759,7 +846,8 @@ where
             "[KB_CONFIG_ERROR] This binary was built without the 'kb' feature. Rebuild with --features kb to use kb_* tools."
         )),
         "calc" => Ok(tools_calc::execute_calc(args, context.calc_ledger)),
-        "repo_status" | "repo_diff" | "repo_log" | "repo_show" | "repo_list_branches" => {
+        "repo_status" | "repo_diff" | "repo_log" | "repo_show" | "repo_list_branches"
+        | "repo_create_branch" | "repo_add" | "repo_reset" | "repo_restore" | "repo_commit" => {
             crate::tools_git::execute(
                 name,
                 args,
@@ -896,9 +984,19 @@ fn family_and_class(name: &str) -> Option<(Family, Class)> {
         "kb_insert" | "kb_update" => Some((Family::Kb, Class::Write)),
         "mini_python_interpreter" => Some((Family::Python, Class::Exec)),
         "execute_bash" => Some((Family::Bash, Class::Exec)),
-        name if crate::tools_git::is_git_tool(name) => Some((Family::Git, Class::Read)),
+        "repo_status" | "repo_diff" | "repo_log" | "repo_show" | "repo_list_branches" => {
+            Some((Family::Git, Class::Read))
+        }
+        name if crate::tools_git::GIT_WRITE_TOOL_NAMES.contains(&name) => {
+            Some((Family::Git, Class::Write))
+        }
         _ => None,
     }
+}
+
+/// Whether a tool needs the `Class::Write` capability.
+pub(crate) fn is_write_tool(name: &str) -> bool {
+    matches!(family_and_class(name), Some((_, Class::Write)))
 }
 
 fn mask_of(policy: &crate::runtime::Policy, family: Family) -> Mask {

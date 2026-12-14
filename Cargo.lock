@@ -198,6 +198,7 @@ dependencies = [
  "etcetera",
  "futures-util",
  "gix",
+ "gix-fs",
  "globset",
  "ignore",
  "jaq-core",

@@ -623,3 +623,647 @@ fn invalid_arguments_are_rejected() {
         );
     }
 }
+
+fn run(name: &str, args: Value, repo: &Path) -> Value {
+    execute(name, &args, repo, 0).unwrap()
+}
+
+fn run_err(name: &str, args: Value, repo: &Path) -> String {
+    execute(name, &args, repo, 0).unwrap_err().to_string()
+}
+
+fn git_stdout(repo: &Path, args: &[&str]) -> String {
+    let output = git(repo, args);
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn add_stages_new_modified_and_deleted_paths() {
+    let repo = init_repo("add-basic");
+    write(repo.path(), "a.txt", "one\n");
+    write(repo.path(), "gone.txt", "bye\n");
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-q", "-m", "init"]);
+
+    write(repo.path(), "a.txt", "two\n");
+    write(repo.path(), "b.txt", "new\n");
+    fs::remove_file(repo.path().join("gone.txt")).unwrap();
+
+    let result = run(
+        "repo_add",
+        json!({"paths": ["a.txt", "b.txt", "gone.txt"]}),
+        repo.path(),
+    );
+    assert_eq!(result["staged"], json!(["a.txt", "b.txt"]));
+    assert_eq!(result["removed"], json!(["gone.txt"]));
+    assert_eq!(result["truncated"], json!(false));
+
+    let staged = git_stdout(repo.path(), &["diff", "--cached", "--name-status"]);
+    assert!(staged.contains("M\ta.txt"), "{staged}");
+    assert!(staged.contains("A\tb.txt"), "{staged}");
+    assert!(staged.contains("D\tgone.txt"), "{staged}");
+    assert_eq!(
+        fs::read_to_string(repo.path().join("a.txt")).unwrap(),
+        "two\n"
+    );
+}
+
+#[test]
+fn add_rejects_invalid_requests() {
+    let repo = init_repo("add-invalid");
+    fs::create_dir_all(repo.path().join("dir")).unwrap();
+    write(repo.path(), "a.txt", "one\n");
+
+    let err = run_err("repo_add", json!({}), repo.path());
+    assert!(err.contains("[MISSING_PARAMETER]"), "{err}");
+    let err = run_err("repo_add", json!({"paths": []}), repo.path());
+    assert!(err.contains("[GIT_INVALID_ARGS]"), "{err}");
+    let err = run_err("repo_add", json!({"paths": ["missing.txt"]}), repo.path());
+    assert!(err.contains("[GIT_INVALID_ARGS]"), "{err}");
+    let err = run_err("repo_add", json!({"paths": ["dir"]}), repo.path());
+    assert!(err.contains("[GIT_INVALID_ARGS]"), "{err}");
+    let err = run_err(
+        "repo_add",
+        json!({"paths": ["../outside.txt"]}),
+        repo.path(),
+    );
+    assert!(err.contains("[GIT_PATH_OUTSIDE]"), "{err}");
+}
+
+#[test]
+fn add_ignore_applies_to_untracked_paths_only() {
+    let repo = init_repo("add-ignore");
+    write(repo.path(), ".gitignore", "dist/\n");
+    git_ok(repo.path(), &["add", ".gitignore"]);
+    git_ok(repo.path(), &["commit", "-q", "-m", "init"]);
+
+    write(repo.path(), "dist/bundle.js", "one\n");
+    let err = run_err(
+        "repo_add",
+        json!({"paths": ["dist/bundle.js"]}),
+        repo.path(),
+    );
+    assert!(err.contains("[GIT_INVALID_ARGS]"), "{err}");
+
+    git_ok(repo.path(), &["add", "-f", "dist/bundle.js"]);
+    git_ok(repo.path(), &["commit", "-q", "-m", "track"]);
+    write(repo.path(), "dist/bundle.js", "two\n");
+    let result = run(
+        "repo_add",
+        json!({"paths": ["dist/bundle.js"]}),
+        repo.path(),
+    );
+    assert_eq!(result["staged"], json!(["dist/bundle.js"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn add_stages_symlinks_and_executable_bit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = init_repo("add-modes");
+    write(repo.path(), "run.sh", "#!/bin/sh\necho hi\n");
+    let script = repo.path().join("run.sh");
+    let mut permissions = fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&script, permissions).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", repo.path().join("link")).unwrap();
+
+    let result = run(
+        "repo_add",
+        json!({"paths": ["run.sh", "link"]}),
+        repo.path(),
+    );
+    assert_eq!(result["staged"], json!(["link", "run.sh"]));
+
+    let listing = git_stdout(repo.path(), &["ls-files", "-s"]);
+    assert!(
+        listing.contains("100755") && listing.contains("run.sh"),
+        "{listing}"
+    );
+    assert!(
+        listing.contains("120000") && listing.contains("link"),
+        "{listing}"
+    );
+}
+
+#[test]
+fn commit_creates_commit_with_local_identity() {
+    let repo = init_repo("commit-basic");
+    write(repo.path(), "a.txt", "one\n");
+    run("repo_add", json!({"paths": ["a.txt"]}), repo.path());
+
+    let result = run(
+        "repo_commit",
+        json!({"type": "feat", "message": "  add a  "}),
+        repo.path(),
+    );
+    assert_eq!(result["type"], "feat");
+    assert_eq!(result["subject"], "[AI] feat: add a");
+    assert_eq!(result["branch"], "main");
+    assert_eq!(result["files"].as_array().unwrap().len(), 1);
+
+    let log = git_stdout(repo.path(), &["log", "-1", "--pretty=%s|%an|%ae"]);
+    assert_eq!(log.trim(), "[AI] feat: add a|Test User|test@example.com");
+
+    let err = run_err(
+        "repo_commit",
+        json!({"type": "feat", "message": "again"}),
+        repo.path(),
+    );
+    assert!(err.contains("[GIT_NOTHING_TO_COMMIT]"), "{err}");
+}
+
+#[test]
+fn commit_requires_local_identity() {
+    let repo = init_repo("commit-identity");
+    write(repo.path(), "a.txt", "one\n");
+    run("repo_add", json!({"paths": ["a.txt"]}), repo.path());
+    git_ok(repo.path(), &["config", "--unset", "user.name"]);
+    git_ok(repo.path(), &["config", "--unset", "user.email"]);
+
+    let err = run_err(
+        "repo_commit",
+        json!({"type": "feat", "message": "x"}),
+        repo.path(),
+    );
+    assert!(err.contains("[GIT_IDENTITY]"), "{err}");
+}
+
+#[test]
+fn commit_without_an_index_file_has_nothing_to_commit() {
+    let repo = init_repo("commit-missing-index");
+    write(repo.path(), "a.txt", "one\n");
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-q", "-m", "init"]);
+    let head = git_stdout(repo.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    fs::remove_file(repo.path().join(".git/index")).unwrap();
+
+    // `index_or_load_from_head_or_empty` keeps the commit safe; the staged
+    // detection must use the same index, or an empty commit is created.
+    let err = run_err(
+        "repo_commit",
+        json!({"type": "fix", "message": "x"}),
+        repo.path(),
+    );
+    assert!(err.contains("[GIT_NOTHING_TO_COMMIT]"), "{err}");
+    assert_eq!(git_stdout(repo.path(), &["rev-parse", "HEAD"]).trim(), head);
+}
+
+#[test]
+fn commit_without_identity_leaves_the_index_alone() {
+    let repo = init_repo("commit-identity-stage-all");
+    write(repo.path(), "a.txt", "one\n");
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-q", "-m", "init"]);
+    write(repo.path(), "a.txt", "two\n");
+    git_ok(repo.path(), &["config", "--unset", "user.name"]);
+    git_ok(repo.path(), &["config", "--unset", "user.email"]);
+
+    let err = run_err(
+        "repo_commit",
+        json!({"type": "fix", "message": "x", "stage_all": true}),
+        repo.path(),
+    );
+    assert!(err.contains("[GIT_IDENTITY]"), "{err}");
+    assert!(
+        git_stdout(repo.path(), &["diff", "--cached", "--name-only"])
+            .trim()
+            .is_empty(),
+        "stage_all must not stage before the identity check"
+    );
+}
+
+#[test]
+fn commit_stage_all_stages_tracked_changes_only() {
+    let repo = init_repo("commit-stage-all");
+    write(repo.path(), "tracked.txt", "one\n");
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-q", "-m", "init"]);
+
+    write(repo.path(), "tracked.txt", "two\n");
+    write(repo.path(), "untracked.txt", "new\n");
+    let result = run(
+        "repo_commit",
+        json!({"type": "fix", "message": "update", "stage_all": true}),
+        repo.path(),
+    );
+    let files = result["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["path"], "tracked.txt");
+
+    let committed = git_stdout(repo.path(), &["show", "--pretty=", "--name-only"]);
+    assert!(!committed.contains("untracked.txt"), "{committed}");
+    assert!(git_stdout(repo.path(), &["status", "--porcelain"]).contains("?? untracked.txt"));
+}
+
+#[test]
+fn commit_rejects_unmerged_paths() {
+    let repo = init_repo("commit-conflict");
+    write(repo.path(), "a.txt", "base\n");
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-q", "-m", "base"]);
+    git_ok(repo.path(), &["checkout", "-q", "-b", "other"]);
+    write(repo.path(), "a.txt", "other\n");
+    git_ok(repo.path(), &["commit", "-q", "-am", "other"]);
+    git_ok(repo.path(), &["checkout", "-q", "main"]);
+    write(repo.path(), "a.txt", "main\n");
+    git_ok(repo.path(), &["commit", "-q", "-am", "main"]);
+    assert!(!git(repo.path(), &["merge", "other"]).status.success());
+
+    let err = run_err(
+        "repo_commit",
+        json!({"type": "fix", "message": "x"}),
+        repo.path(),
+    );
+    assert!(err.contains("[GIT_UNSUPPORTED_OPERATION]"), "{err}");
+    assert!(err.contains("a.txt"), "{err}");
+}
+
+#[test]
+fn restore_unstages_paths() {
+    let repo = init_repo("restore");
+    write(repo.path(), "a.txt", "one\n");
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-q", "-m", "init"]);
+    write(repo.path(), "a.txt", "two\n");
+    write(repo.path(), "b.txt", "new\n");
+    run(
+        "repo_add",
+        json!({"paths": ["a.txt", "b.txt"]}),
+        repo.path(),
+    );
+
+    let result = run(
+        "repo_restore",
+        json!({"paths": ["a.txt", "b.txt"], "staged": true}),
+        repo.path(),
+    );
+    assert_eq!(result["restored"], json!(["a.txt", "b.txt"]));
+    assert_eq!(result["staged"], json!(true));
+    assert!(
+        git_stdout(repo.path(), &["diff", "--cached", "--name-only"])
+            .trim()
+            .is_empty()
+    );
+
+    let err = run_err("repo_restore", json!({"paths": ["a.txt"]}), repo.path());
+    assert!(err.contains("[GIT_UNSUPPORTED_OPERATION]"), "{err}");
+    let err = run_err(
+        "repo_restore",
+        json!({"paths": ["zzz.txt"], "staged": true}),
+        repo.path(),
+    );
+    assert!(err.contains("[GIT_INVALID_ARGS]"), "{err}");
+}
+
+#[test]
+fn reset_moves_branch_and_index() {
+    let repo = init_repo("reset");
+    write(repo.path(), "a.txt", "one\n");
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-q", "-m", "c1"]);
+    let first = git_stdout(repo.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    write(repo.path(), "a.txt", "two\n");
+    git_ok(repo.path(), &["commit", "-q", "-am", "c2"]);
+
+    let result = run(
+        "repo_reset",
+        json!({"mode": "soft", "rev": first}),
+        repo.path(),
+    );
+    assert_eq!(result["mode"], "soft");
+    assert_eq!(result["head"], first);
+    assert_eq!(result["previous_head"].as_str().unwrap().len(), 40);
+    assert_eq!(
+        git_stdout(repo.path(), &["rev-parse", "HEAD"]).trim(),
+        first
+    );
+    assert!(git_stdout(repo.path(), &["diff", "--cached", "--name-only"]).contains("a.txt"));
+    // Reflog records the move.
+    assert_eq!(
+        git_stdout(repo.path(), &["rev-parse", "HEAD@{1}"]).trim(),
+        result["previous_head"].as_str().unwrap()
+    );
+
+    let result = run("repo_reset", json!({"mode": "mixed"}), repo.path());
+    assert_eq!(result["mode"], "mixed");
+    assert!(
+        git_stdout(repo.path(), &["diff", "--cached", "--name-only"])
+            .trim()
+            .is_empty()
+    );
+
+    let err = run_err("repo_reset", json!({"mode": "hard"}), repo.path());
+    assert!(err.contains("[GIT_UNSUPPORTED_OPERATION]"), "{err}");
+    let err = run_err("repo_reset", json!({"paths": ["a.txt"]}), repo.path());
+    assert!(err.contains("[GIT_UNSUPPORTED_OPERATION]"), "{err}");
+}
+
+#[test]
+fn create_branch_and_switch() {
+    let repo = init_repo("branch");
+    write(repo.path(), "a.txt", "one\n");
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-q", "-m", "init"]);
+
+    let result = run("repo_create_branch", json!({"name": "topic"}), repo.path());
+    assert_eq!(result["name"], "topic");
+    assert_eq!(result["switched"], json!(false));
+    assert!(git_stdout(repo.path(), &["branch", "--list", "topic"]).contains("topic"));
+
+    let err = run_err("repo_create_branch", json!({"name": "topic"}), repo.path());
+    assert!(err.contains("[GIT_INVALID_ARGS]"), "{err}");
+
+    let result = run(
+        "repo_create_branch",
+        json!({"name": "work", "switch": true}),
+        repo.path(),
+    );
+    assert_eq!(result["switched"], json!(true));
+    assert_eq!(
+        git_stdout(repo.path(), &["symbolic-ref", "HEAD"]).trim(),
+        "refs/heads/work"
+    );
+
+    let err = run_err(
+        "repo_create_branch",
+        json!({"name": "bad name"}),
+        repo.path(),
+    );
+    assert!(err.contains("[GIT_INVALID_ARGS]"), "{err}");
+    let err = run_err("repo_create_branch", json!({"name": "HEAD"}), repo.path());
+    assert!(err.contains("[GIT_INVALID_ARGS]"), "{err}");
+}
+
+#[test]
+fn commit_rejects_staged_changes_outside_the_workspace() {
+    let repo = init_repo("commit-scope");
+    write(repo.path(), "root.txt", "root\n");
+    write(repo.path(), "src/inner.txt", "inner\n");
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-q", "-m", "init"]);
+
+    write(repo.path(), "root.txt", "changed\n");
+    git_ok(repo.path(), &["add", "root.txt"]);
+    write(repo.path(), "src/inner.txt", "changed\n");
+    let workspace = repo.path().join("src");
+    run("repo_add", json!({"paths": ["inner.txt"]}), &workspace);
+
+    let err = run_err(
+        "repo_commit",
+        json!({"type": "fix", "message": "inner"}),
+        &workspace,
+    );
+    assert!(err.contains("[GIT_OUT_OF_SCOPE_STAGED]"), "{err}");
+}
+
+#[test]
+fn commit_validates_type_and_message() {
+    let repo = init_repo("commit-validate");
+    write(repo.path(), "a.txt", "one\n");
+    run("repo_add", json!({"paths": ["a.txt"]}), repo.path());
+
+    for (args, expected) in [
+        (json!({"message": "x"}), "[MISSING_PARAMETER]"),
+        (json!({"type": "wip", "message": "x"}), "[GIT_INVALID_ARGS]"),
+        (json!({"type": "feat"}), "[MISSING_PARAMETER]"),
+        (
+            json!({"type": "feat", "message": "   "}),
+            "[GIT_INVALID_ARGS]",
+        ),
+        (
+            json!({"type": "feat", "message": "a\nb"}),
+            "[GIT_INVALID_ARGS]",
+        ),
+        (
+            json!({"type": "feat", "message": "tab\there"}),
+            "[GIT_INVALID_ARGS]",
+        ),
+        (
+            json!({"type": "feat", "message": "x".repeat(201)}),
+            "[GIT_INVALID_ARGS]",
+        ),
+    ] {
+        let err = run_err("repo_commit", args, repo.path());
+        assert!(err.contains(expected), "expected {expected}: {err}");
+    }
+
+    // The index is untouched by failed validation.
+    assert!(git_stdout(repo.path(), &["diff", "--cached", "--name-only"]).contains("a.txt"));
+
+    let result = run(
+        "repo_commit",
+        json!({"type": "feat", "message": "ok"}),
+        repo.path(),
+    );
+    assert_eq!(result["subject"], "[AI] feat: ok");
+    // Git stores the message newline-terminated.
+    let object = git_stdout(repo.path(), &["cat-file", "commit", "HEAD"]);
+    assert!(object.ends_with("[AI] feat: ok\n"), "{object:?}");
+    assert!(!object.ends_with("\n\n"), "{object:?}");
+}
+
+#[test]
+fn commit_in_a_subdirectory_stays_scoped() {
+    let repo = init_repo("commit-subdir");
+    write(repo.path(), "root.txt", "root\n");
+    write(repo.path(), "src/inner.txt", "inner\n");
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-q", "-m", "init"]);
+
+    let workspace = repo.path().join("src");
+    write(repo.path(), "src/inner.txt", "changed\n");
+    run("repo_add", json!({"paths": ["inner.txt"]}), &workspace);
+    let result = run(
+        "repo_commit",
+        json!({"type": "fix", "message": "inner"}),
+        &workspace,
+    );
+    let files = result["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["path"], "inner.txt");
+
+    let committed = git_stdout(repo.path(), &["show", "--pretty=", "--name-only"]);
+    assert_eq!(committed.trim(), "src/inner.txt");
+}
+
+#[test]
+fn add_rejects_more_than_64_paths() {
+    let repo = init_repo("add-too-many");
+    let paths: Vec<String> = (0..65).map(|index| format!("f{index}.txt")).collect();
+    let err = run_err("repo_add", json!({ "paths": paths }), repo.path());
+    assert!(err.contains("[GIT_INVALID_ARGS]"), "{err}");
+}
+
+#[test]
+fn commit_ignores_hooks_and_signing() {
+    let repo = init_repo("commit-hooks");
+    write(repo.path(), "a.txt", "one\n");
+    run("repo_add", json!({"paths": ["a.txt"]}), repo.path());
+
+    let hook = repo.path().join(".git/hooks/pre-commit");
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(&hook).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&hook, permissions).unwrap();
+    }
+    git_ok(repo.path(), &["config", "commit.gpgsign", "true"]);
+
+    let result = run(
+        "repo_commit",
+        json!({"type": "feat", "message": "no hook"}),
+        repo.path(),
+    );
+    assert_eq!(result["sha"].as_str().unwrap().len(), 40);
+    assert!(!git_stdout(repo.path(), &["cat-file", "commit", "HEAD"]).contains("gpgsig"));
+}
+
+#[test]
+fn commit_on_detached_head_reports_no_branch() {
+    let repo = init_repo("commit-detached");
+    write(repo.path(), "a.txt", "one\n");
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-q", "-m", "init"]);
+    git_ok(repo.path(), &["checkout", "-q", "--detach"]);
+
+    write(repo.path(), "a.txt", "two\n");
+    run("repo_add", json!({"paths": ["a.txt"]}), repo.path());
+    let result = run(
+        "repo_commit",
+        json!({"type": "fix", "message": "detached"}),
+        repo.path(),
+    );
+    assert_eq!(result["branch"], Value::Null);
+    assert_eq!(
+        git_stdout(repo.path(), &["rev-parse", "HEAD"]).trim(),
+        result["sha"].as_str().unwrap()
+    );
+    assert!(!git(repo.path(), &["symbolic-ref", "HEAD"]).status.success());
+}
+
+#[test]
+fn branch_and_reset_need_head_when_unborn() {
+    let repo = init_repo("unborn");
+    let err = run_err("repo_create_branch", json!({"name": "topic"}), repo.path());
+    assert!(err.contains("[GIT_NO_HEAD]"), "{err}");
+    let err = run_err("repo_reset", json!({"rev": "HEAD"}), repo.path());
+    assert!(err.contains("[GIT_NO_HEAD]"), "{err}");
+}
+
+#[test]
+fn create_branch_switch_requires_the_current_head() {
+    let repo = init_repo("branch-switch");
+    write(repo.path(), "a.txt", "one\n");
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-q", "-m", "c1"]);
+    let first = git_stdout(repo.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    write(repo.path(), "a.txt", "two\n");
+    git_ok(repo.path(), &["commit", "-q", "-am", "c2"]);
+
+    let err = run_err(
+        "repo_create_branch",
+        json!({"name": "old", "start_point": first, "switch": true}),
+        repo.path(),
+    );
+    assert!(err.contains("[GIT_UNSUPPORTED_OPERATION]"), "{err}");
+    assert!(
+        !git_stdout(repo.path(), &["branch", "--list", "old"]).contains("old"),
+        "a rejected switch must not create the branch"
+    );
+}
+
+#[test]
+fn commit_stage_all_keeps_submodule_entries() {
+    let repo = init_repo("commit-submodule");
+    write(repo.path(), "a.txt", "one\n");
+    git_ok(repo.path(), &["add", "a.txt"]);
+    git_ok(repo.path(), &["commit", "-q", "-m", "init"]);
+
+    // A gitlink entry without a checked-out submodule (its path is a directory).
+    let head = git_stdout(repo.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    git_ok(
+        repo.path(),
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head},vendor"),
+        ],
+    );
+    git_ok(repo.path(), &["commit", "-q", "-m", "add gitlink"]);
+    fs::create_dir_all(repo.path().join("vendor")).unwrap();
+
+    write(repo.path(), "a.txt", "two\n");
+    let result = run(
+        "repo_commit",
+        json!({"type": "fix", "message": "update", "stage_all": true}),
+        repo.path(),
+    );
+    let files = result["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["path"], "a.txt");
+
+    let listing = git_stdout(repo.path(), &["ls-tree", "-r", "HEAD"]);
+    assert!(listing.contains("vendor"), "{listing}");
+    assert!(listing.contains("a.txt"), "{listing}");
+}
+
+#[cfg(unix)]
+#[test]
+fn commit_stage_all_rejects_symlinked_directories_that_escape() {
+    let repo = init_repo("stage-all-escape");
+    write(repo.path(), "dir/f.txt", "inside\n");
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-q", "-m", "init"]);
+    let head = git_stdout(repo.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    // Replace the tracked directory with a symlink pointing outside: following
+    // it must not read outside content into the index.
+    let outside = std::env::temp_dir().join(format!(
+        "agt-git-outside-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("f.txt"), "SECRET\n").unwrap();
+    fs::remove_dir_all(repo.path().join("dir")).unwrap();
+    std::os::unix::fs::symlink(&outside, repo.path().join("dir")).unwrap();
+
+    let err = run_err(
+        "repo_commit",
+        json!({"type": "fix", "message": "escape", "stage_all": true}),
+        repo.path(),
+    );
+    assert!(err.contains("[GIT_PATH_OUTSIDE]"), "{err}");
+
+    // Nothing was committed and the outside content never entered the repo.
+    assert_eq!(git_stdout(repo.path(), &["rev-parse", "HEAD"]).trim(), head);
+    assert_eq!(
+        git_stdout(repo.path(), &["cat-file", "-p", "HEAD:dir/f.txt"]),
+        "inside\n"
+    );
+    let _ = fs::remove_dir_all(&outside);
+}

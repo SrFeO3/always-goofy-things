@@ -75,6 +75,10 @@ fn infer_tool_name_from_args(
         if name == "stat_file" && paths_collision {
             continue;
         }
+        // A nameless call has no write intent: never infer a write tool.
+        if crate::tools::is_write_tool(name) {
+            continue;
+        }
         let params = func.get("parameters")?;
         let props = params.get("properties")?.as_object()?;
         let required = params.get("required")?.as_array()?;
@@ -200,7 +204,8 @@ pub fn post_process_tool_calls(tool_calls: &mut Vec<ToolCall>, tool_defs: &[serd
                 // Copy function.name from the previous tool call
                 // (assumes parallel calls use the same tool)
                 let prev_name = tool_calls[i - 1].function.name.clone();
-                if !prev_name.is_empty() {
+                // A nameless call has no write intent: never inherit a write tool.
+                if !prev_name.is_empty() && !crate::tools::is_write_tool(&prev_name) {
                     tool_calls[i].function.name = prev_name;
                 }
             }

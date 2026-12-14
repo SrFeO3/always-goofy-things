@@ -84,7 +84,7 @@ Options can be set via environment variables or command-line flags (flags take p
 | `--unsafe-grant-data <MASK>` | `AGT_GRANT_DATA` | Grant for `data_search` / `data_schema` (read-only). | `r--` |
 | `--unsafe-grant-kb <MASK>` | `AGT_GRANT_KB` | Grant for `kb_search`, `kb_schema`, `kb_read`, `kb_insert`, `kb_update`. | `rw-` |
 | `--unsafe-grant-python <MASK>` | `AGT_GRANT_PYTHON` | Grant for `mini_python_interpreter`; `w` selects the read-only / read-write workspace mount. | `-wx` |
-| `--unsafe-grant-git <MASK>` | `AGT_GRANT_GIT` | Grant for `repo_status`, `repo_diff`, `repo_log`, `repo_show`, `repo_list_branches`. | `r--` |
+| `--unsafe-grant-git <MASK>` | `AGT_GRANT_GIT` | Grant for the local git tools: `repo_status`, `repo_diff`, `repo_log`, `repo_show`, `repo_list_branches` (read) and `repo_create_branch`, `repo_add`, `repo_reset`, `repo_restore`, `repo_commit` (write). Update tools exist only when `w` is granted. | `r--` |
 | `--unsafe-grant-bash <MASK>` | `AGT_GRANT_BASH` | Grant for `execute_bash`; every command is classified as `r`, `w`, or `x` first. | `rwx` |
 | `--unsafe-grant-dev <PROFILE[:MASK]>` | `AGT_GRANT_DEV` | Grant for development command profiles exposed through `execute_dev_command` (repeatable or comma-separated). Built-in profiles: `rust`, `go`, `c`. | (none) |
 
@@ -194,11 +194,11 @@ Restricts which AI tools the LLM can use. When unset, all tools are enabled. Whe
 | `data` | `data_search`, `data_schema` |
 | `kb` | `kb_search`, `kb_schema`, `kb_read`, `kb_insert`, `kb_update` |
 | `python` | `mini_python_interpreter` |
-| `git` | `repo_status`, `repo_diff`, `repo_log`, `repo_show`, `repo_list_branches` |
+| `git` | `repo_status`, `repo_diff`, `repo_log`, `repo_show`, `repo_list_branches`, `repo_create_branch`, `repo_add`, `repo_reset`, `repo_restore`, `repo_commit` |
 | `bash` | `execute_bash` |
 | `dev` | `execute_dev_command` |
 
-The `repo_*` tools are only available when the working directory is inside a git worktree; otherwise they are hidden and cannot be enabled.
+The `repo_*` tools are only available when the working directory is inside a git worktree; otherwise they are hidden and cannot be enabled. The update tools additionally require the git write grant (`--unsafe-grant-git` with `w`).
 
 ```bash
 # Read-only exploration session

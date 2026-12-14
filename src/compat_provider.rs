@@ -722,8 +722,28 @@ fn merge_anthropic_tool_results(messages: Vec<serde_json::Value>) -> Vec<serde_j
     out
 }
 
+/// Message of a failed `execute_tool` or a cancelled run
+/// (`{"error": "<text>"}` / `{"status": "error"|"denied", "message": "<text>"}`).
+/// Tools that report errors inside their own result keep their own rendering.
+pub(crate) fn tool_error_message(result: &Value) -> Option<&str> {
+    if let Some(error) = result.get("error").and_then(|v| v.as_str()) {
+        return Some(error);
+    }
+    if matches!(
+        result.get("status").and_then(|v| v.as_str()),
+        Some("error" | "denied")
+    ) {
+        return result.get("message").and_then(|v| v.as_str());
+    }
+    None
+}
+
 /// Render a tool result as a concise text string.
 fn render_tool_text(result: &Value, tool_name: &str) -> Option<String> {
+    // A failed call must not be rendered as success text.
+    if let Some(error) = tool_error_message(result) {
+        return Some(error.to_string());
+    }
     match tool_name {
         "execute_dev_command" => {
             if let Some(processed) = result.get("post_process").and_then(|v| v.as_object()) {
@@ -934,6 +954,55 @@ fn render_tool_text(result: &Value, tool_name: &str) -> Option<String> {
                 text.push('\n');
             }
             Some(text.trim_end().to_string())
+        }
+        "repo_add" | "repo_restore" => {
+            let (key, label) = if tool_name == "repo_add" {
+                ("staged", "staged")
+            } else {
+                ("restored", "restored")
+            };
+            let mut text = String::new();
+            for (key, label) in [(key, label), ("removed", "removed")] {
+                if let Some(paths) = result.get(key).and_then(|v| v.as_array()) {
+                    for path in paths.iter().filter_map(|path| path.as_str()) {
+                        text.push_str(&format!("{label}\t{path}\n"));
+                    }
+                }
+            }
+            Some(text.trim_end().to_string())
+        }
+        "repo_commit" => {
+            let short = result.get("short").and_then(|v| v.as_str()).unwrap_or("?");
+            let subject = result.get("subject").and_then(|v| v.as_str()).unwrap_or("");
+            let files = result
+                .get("files")
+                .and_then(|v| v.as_array())
+                .map_or(0, |files| files.len());
+            Some(format!(
+                "{short} {subject} ({files} file{})",
+                if files == 1 { "" } else { "s" }
+            ))
+        }
+        "repo_reset" => {
+            let mode = result
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mixed");
+            let head = result.get("head").and_then(|v| v.as_str()).unwrap_or("?");
+            Some(format!("{mode} reset to {}", &head[..head.len().min(7)]))
+        }
+        "repo_create_branch" => {
+            let name = result.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+            let sha = result.get("sha").and_then(|v| v.as_str()).unwrap_or("?");
+            let switched = result
+                .get("switched")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Some(format!(
+                "created {name} at {}{}",
+                &sha[..sha.len().min(7)],
+                if switched { " (HEAD moved)" } else { "" }
+            ))
         }
         _ => None,
     }

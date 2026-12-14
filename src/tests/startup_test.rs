@@ -70,7 +70,28 @@ fn git_tools_require_available_repo() {
         .filter_map(|def| def.get("function")?.get("name")?.as_str())
         .collect();
     for name in crate::tools_git::GIT_TOOL_NAMES {
-        assert!(names.contains(name), "{name} must be advertised");
+        if crate::tools_git::GIT_WRITE_TOOL_NAMES.contains(name) {
+            assert!(!names.contains(name), "{name} needs the write grant");
+        } else {
+            assert!(names.contains(name), "{name} must be advertised");
+        }
+    }
+
+    // The local update tools appear once the git grant allows writes.
+    let write_policy = crate::runtime::Policy {
+        git: crate::grant::Mask::parse("rw-").unwrap(),
+        ..Default::default()
+    };
+    let defs = crate::tools::get_tool_definitions(None, false, &write_policy, |_| true);
+    let names: Vec<&str> = defs
+        .iter()
+        .filter_map(|def| def.get("function")?.get("name")?.as_str())
+        .collect();
+    for name in crate::tools_git::GIT_WRITE_TOOL_NAMES {
+        assert!(
+            names.contains(name),
+            "{name} must be advertised with the write grant"
+        );
     }
 }
 

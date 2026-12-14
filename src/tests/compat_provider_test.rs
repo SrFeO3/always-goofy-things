@@ -1371,3 +1371,83 @@ fn test_render_list_directory_text() {
         "(empty directory)"
     );
 }
+
+#[test]
+fn text_mode_shows_tool_errors_instead_of_success_text() {
+    // `write_file` has a renderer, so an error payload must win over it.
+    let error = json!({"error": "[FILE_WRITE_FAILED] 'a.txt': Permission denied"});
+    assert_eq!(
+        render_tool_text(&error, "write_file").unwrap(),
+        "[FILE_WRITE_FAILED] 'a.txt': Permission denied"
+    );
+
+    // Approval/system errors use `status`/`message`.
+    let denied = json!({"status": "error", "message": "[TOOL_DISABLED] nope"});
+    assert_eq!(
+        render_tool_text(&denied, "repo_status").unwrap(),
+        "[TOOL_DISABLED] nope"
+    );
+    let denied = json!({"status": "denied", "message": "[TOOL_DENIED] nope"});
+    assert_eq!(
+        render_tool_text(&denied, "repo_status").unwrap(),
+        "[TOOL_DENIED] nope"
+    );
+
+    // Structured error objects keep their JSON form (calc / mini_python).
+    let structured = json!({"error": {"code": "TIMEOUT", "message": "time budget"}});
+    assert!(render_tool_text(&structured, "mini_python_interpreter").is_none());
+}
+
+#[test]
+fn text_mode_renders_git_update_results() {
+    // Same style as the read tools: tab-separated listings and one-line summaries.
+    let add = json!({"staged": ["a.txt", "b.txt"], "removed": ["gone.txt"]});
+    assert_eq!(
+        render_tool_text(&add, "repo_add").unwrap(),
+        "staged\ta.txt\nstaged\tb.txt\nremoved\tgone.txt"
+    );
+
+    let restore = json!({"restored": ["a.txt"]});
+    assert_eq!(
+        render_tool_text(&restore, "repo_restore").unwrap(),
+        "restored\ta.txt"
+    );
+
+    let commit = json!({"short": "1234567", "subject": "[AI] feat: x", "files": [{}]});
+    assert_eq!(
+        render_tool_text(&commit, "repo_commit").unwrap(),
+        "1234567 [AI] feat: x (1 file)"
+    );
+
+    let reset = json!({"mode": "mixed", "head": "1234567890"});
+    assert_eq!(
+        render_tool_text(&reset, "repo_reset").unwrap(),
+        "mixed reset to 1234567"
+    );
+
+    let branch = json!({"name": "topic", "sha": "1234567890", "switched": true});
+    assert_eq!(
+        render_tool_text(&branch, "repo_create_branch").unwrap(),
+        "created topic at 1234567 (HEAD moved)"
+    );
+}
+
+#[test]
+fn tool_error_message_covers_tool_failures_only() {
+    let failed = serde_json::json!({ "error": "[BASH_NOT_WHITELISTED] Command not in whitelist." });
+    assert!(tool_error_message(&failed).is_some());
+
+    let cancelled = serde_json::json!({ "status": "denied", "message": "skipped" });
+    assert!(tool_error_message(&cancelled).is_some());
+
+    // `mini_python_interpreter` reports errors as an object with no top-level
+    // `message`, so it must keep its own rendering.
+    let mini = serde_json::json!({
+        "status": "error",
+        "error": { "code": "PYTHON_ERROR", "message": "boom" }
+    });
+    assert!(tool_error_message(&mini).is_none());
+
+    let kb_ok = serde_json::json!({ "status": "ok", "units": [] });
+    assert!(tool_error_message(&kb_ok).is_none());
+}

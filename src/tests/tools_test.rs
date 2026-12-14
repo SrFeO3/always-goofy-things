@@ -2266,3 +2266,71 @@ fn test_slice_lines_capped_keeps_whole_lines_and_utf8_boundaries() {
     assert_eq!(end, 1);
     assert_eq!(content, "ああああ");
 }
+
+#[test]
+fn repo_write_tools_require_the_write_grant() {
+    let mut policy = policy("rwx", "rw-", "-wx", "r--");
+    assert!(!crate::tools::tool_allowed(&policy, "repo_commit"));
+    assert!(!crate::tools::tool_allowed(&policy, "repo_add"));
+    assert!(crate::tools::tool_allowed(&policy, "repo_status"));
+
+    policy.git = mask("rw-");
+    assert!(crate::tools::tool_allowed(&policy, "repo_commit"));
+    assert!(crate::tools::tool_allowed(&policy, "repo_add"));
+
+    policy.git = mask("rW-");
+    assert!(crate::tools::tool_allowed(&policy, "repo_commit"));
+}
+
+#[test]
+fn name_inference_ignores_repo_write_tools() {
+    let policy = policy("rwx", "rw-", "-wx", "rw-");
+    let defs = get_tool_definitions(None, false, &policy, |_| true);
+    let has = |name: &str| {
+        defs.iter().any(|def| {
+            def.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                == Some(name)
+        })
+    };
+    assert!(has("repo_add"), "write tools must be defined when allowed");
+    assert_eq!(infer_name(&defs, json!({ "paths": ["a"] })), "repo_status");
+}
+
+fn named_call(name: &str, arguments: serde_json::Value) -> crate::model::ToolCall {
+    use crate::model::FunctionCall;
+    crate::model::ToolCall {
+        id: String::new(),
+        tool_type: "function".to_string(),
+        function: FunctionCall {
+            name: name.to_string(),
+            arguments,
+        },
+        thought_signature: None,
+    }
+}
+
+#[test]
+fn nameless_calls_never_inherit_write_tools() {
+    let defs = get_tool_definitions(None, false, &policy("rwx", "rw-", "-wx", "rw-"), |_| true);
+
+    // Even directly after a write call, a nameless call must not become one;
+    // its arguments (`content`) do not fit any read tool, so it is dropped.
+    let mut calls = vec![
+        named_call("write_file", json!({"path": "a.txt", "content": "x"})),
+        named_call("", json!({"path": "a.txt", "content": "x"})),
+    ];
+    crate::compat_resilience::post_process_tool_calls(&mut calls, &defs);
+    assert_eq!(calls.len(), 1, "the nameless write must be dropped");
+    assert_eq!(calls[0].function.name, "write_file");
+
+    // Reads keep the historical inheritance from the previous call.
+    let mut calls = vec![
+        named_call("read_file", json!({"path": "a.txt"})),
+        named_call("", json!({"path": "b.txt"})),
+    ];
+    crate::compat_resilience::post_process_tool_calls(&mut calls, &defs);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].function.name, "read_file");
+}

@@ -297,7 +297,7 @@ pub struct Config {
     )]
     pub grant_python: Mask,
 
-    /// Capability mask for the read-only repo_* tools
+    /// Capability mask for the repo_* tools (reads and local writes)
     #[arg(
         long = "unsafe-grant-git",
         value_name = "MASK",
@@ -753,9 +753,29 @@ fn base_system_sections(
         git_names.push("repo_list_branches");
         git_lines.push("- repo_list_branches: Local branches and the current branch.");
     }
+    if is_enabled("repo_create_branch") {
+        git_names.push("repo_create_branch");
+        git_lines.push("- repo_create_branch: Create a new local branch; switch=true only when start_point is the current HEAD. Call repo_list_branches first.");
+    }
+    if is_enabled("repo_add") {
+        git_names.push("repo_add");
+        git_lines.push("- repo_add: Stage files and symlinks (1-64 paths). A missing tracked path stages its deletion. Directories, submodules and untracked ignored paths are rejected.");
+    }
+    if is_enabled("repo_reset") {
+        git_names.push("repo_reset");
+        git_lines.push("- repo_reset: soft moves the branch; mixed also resets the index. hard and paths are unsupported.");
+    }
+    if is_enabled("repo_restore") {
+        git_names.push("repo_restore");
+        git_lines.push("- repo_restore: Unstage paths with staged=true; restoring the worktree is unsupported.");
+    }
+    if is_enabled("repo_commit") {
+        git_names.push("repo_commit");
+        git_lines.push("- repo_commit: Commit the index as `[AI] <type>: <message>`; stage_all=true also stages tracked changes. Hooks do not run.");
+    }
     if !git_names.is_empty() {
         tool_sections.push(format!(
-            "## 2-6. Version Control ({})\n- Use these read-only tools instead of shell git. Paths are workspace-relative.\n{}",
+            "## 2-6. Version Control ({})\n- Use these tools instead of shell git. Paths are workspace-relative.\n{}",
             git_names.join(", "),
             git_lines.join("\n")
         ));
@@ -871,6 +891,11 @@ pub(crate) const TODO_EXEC_TOOLS: &[&str] = &[
     "repo_log",
     "repo_show",
     "repo_list_branches",
+    "repo_create_branch",
+    "repo_add",
+    "repo_reset",
+    "repo_restore",
+    "repo_commit",
 ];
 
 /// Build a system message for todo task sessions (new `todo.json` jobs).
@@ -1149,6 +1174,23 @@ pub fn print_startup_info(
                 "{C_YELLOW}[Warning] kb_* tools require a binary built with --features kb.{RESET}"
             );
         }
+    }
+
+    // --- Git write identity ---
+    let commit_selected = config.only_tools.is_empty()
+        || config
+            .only_tools
+            .iter()
+            .any(|tool| matches!(tool, ToolName::RepoCommit));
+    if config.git_available
+        && config.grant_git.allows(crate::grant::Class::Write)
+        && commit_selected
+        && !git_info.as_ref().is_some_and(|info| info.has_identity)
+    {
+        println!(
+            "{C_YELLOW}[Warning] repo_commit needs user.name/user.email in this repository's local config; \
+             commit stays unavailable until set (git config user.name / user.email).{RESET}"
+        );
     }
 
     // --- Database configuration ---

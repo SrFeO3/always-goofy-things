@@ -474,20 +474,6 @@ fn compute_replace_lines(path: &str, args: &Value) -> Option<(u64, u64)> {
     Some((start_line, end_line))
 }
 
-/// Whether a tool result is a failure object.
-///
-/// `execute_tool` failures are `{"error": "<message>"}` and cancelled runs are
-/// `{"status": "error"|"denied", "message": "<reason>"}`. Tools that report
-/// errors inside their own result (`calc`, `mini_python_interpreter`) keep
-/// their dedicated rendering.
-fn is_error_result(obj: &serde_json::Map<String, Value>) -> bool {
-    obj.get("error").and_then(|v| v.as_str()).is_some()
-        || (matches!(
-            obj.get("status").and_then(|v| v.as_str()),
-            Some("error" | "denied")
-        ) && obj.get("message").and_then(|v| v.as_str()).is_some())
-}
-
 /// Compact label for a `str_replace_editor` result `match_type` tag.
 fn match_stage_label(match_type: Option<&str>) -> String {
     match match_type {
@@ -533,7 +519,7 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
 
     // The reasoning loop already reports the failure; only suppress the
     // success-shaped summary here (the message would repeat verbatim).
-    if is_error_result(obj) {
+    if crate::compat_provider::tool_error_message(result).is_some() {
         println!("{}[error]{}", C_RED, RESET);
         return;
     }
@@ -1005,6 +991,86 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
                 println!("{}{}", if current { "* " } else { "  " }, name);
             }
         }
+        "repo_commit" => {
+            let count = obj
+                .get("files")
+                .and_then(|v| v.as_array())
+                .map_or(0, |files| files.len());
+            let short = obj.get("short").and_then(|v| v.as_str()).unwrap_or("?");
+            let branch = obj
+                .get("branch")
+                .and_then(|v| v.as_str())
+                .unwrap_or("(detached)");
+            println!(
+                "[{} on {}: {} file{}{}]",
+                short,
+                branch,
+                count,
+                if count == 1 { "" } else { "s" },
+                if obj
+                    .get("truncated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    ", truncated"
+                } else {
+                    ""
+                }
+            );
+        }
+        "repo_add" | "repo_restore" => {
+            let key = if name == "repo_add" {
+                "staged"
+            } else {
+                "restored"
+            };
+            let paths = obj
+                .get(key)
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            println!("[{} path(s)]", paths.len());
+            for path in paths.iter().take(20) {
+                if let Some(path) = path.as_str() {
+                    println!("  {path}");
+                }
+            }
+            if name == "repo_add" {
+                let removed = obj
+                    .get("removed")
+                    .and_then(|v| v.as_array())
+                    .map_or(0, |items| items.len());
+                if removed > 0 {
+                    println!("[{removed} deletion(s) staged]");
+                }
+            }
+        }
+        "repo_reset" => {
+            let mode = obj.get("mode").and_then(|v| v.as_str()).unwrap_or("mixed");
+            let previous = obj.get("previous_head").and_then(|v| v.as_str());
+            let head = obj.get("head").and_then(|v| v.as_str()).unwrap_or("?");
+            println!(
+                "[{} reset to {}{}]",
+                mode,
+                &head[..head.len().min(7)],
+                previous
+                    .map(|previous| format!(" (was {})", &previous[..previous.len().min(7)]))
+                    .unwrap_or_default()
+            );
+        }
+        "repo_create_branch" => {
+            let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+            let sha = obj.get("sha").and_then(|v| v.as_str()).unwrap_or("?");
+            let switched = obj
+                .get("switched")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            println!(
+                "[{name} at {}{}]",
+                &sha[..sha.len().min(7)],
+                if switched { " (HEAD moved)" } else { "" }
+            );
+        }
         _ => {
             println!("\x1b[90mResult:\x1b[0m {}", result);
         }
@@ -1372,6 +1438,56 @@ pub fn pretty_print_command(name: &str, args: &Value) {
             println!("-- Git show: {}{}{}", C_YELLOW, rev, RESET);
         }
         "repo_list_branches" => println!("-- Git branches"),
+        "repo_create_branch" => {
+            let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+            let switch = args
+                .get("switch")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            println!(
+                "-- Git branch: {}{}{}{}",
+                C_YELLOW,
+                name,
+                RESET,
+                if switch { " (switch)" } else { "" }
+            );
+        }
+        "repo_add" | "repo_restore" => {
+            let paths = args.get("paths").and_then(|v| v.as_array());
+            let first = paths
+                .and_then(|paths| paths.first())
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            let count = paths.map_or(0, |paths| paths.len());
+            let action = if name == "repo_add" {
+                "Git add"
+            } else {
+                "Git unstage"
+            };
+            println!(
+                "-- {}: {}{}{}{}",
+                action,
+                C_YELLOW,
+                first,
+                RESET,
+                if count > 1 {
+                    format!(" (+{} more)", count - 1)
+                } else {
+                    String::new()
+                }
+            );
+        }
+        "repo_reset" => {
+            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("mixed");
+            let rev = args.get("rev").and_then(|v| v.as_str()).unwrap_or("HEAD");
+            println!("-- Git reset ({mode}) {rev}");
+        }
+        "repo_commit" => {
+            let kind = args.get("type").and_then(|v| v.as_str()).unwrap_or("?");
+            let message = args.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            let message: String = message.chars().take(60).collect();
+            println!("-- Git commit: [AI] {kind}: {message}");
+        }
         _ => {}
     }
 }

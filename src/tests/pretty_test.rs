@@ -281,26 +281,6 @@ fn test_list_directory_filter_summary() {
 }
 
 #[test]
-fn is_error_result_covers_tool_failures_only() {
-    let failed = serde_json::json!({ "error": "[BASH_NOT_WHITELISTED] Command not in whitelist." });
-    assert!(is_error_result(failed.as_object().unwrap()));
-
-    let cancelled = serde_json::json!({ "status": "denied", "message": "skipped" });
-    assert!(is_error_result(cancelled.as_object().unwrap()));
-
-    // `mini_python_interpreter` reports errors as an object with no top-level
-    // `message`, so it must keep its own rendering.
-    let mini = serde_json::json!({
-        "status": "error",
-        "error": { "code": "PYTHON_ERROR", "message": "boom" }
-    });
-    assert!(!is_error_result(mini.as_object().unwrap()));
-
-    let kb_ok = serde_json::json!({ "status": "ok", "units": [] });
-    assert!(!is_error_result(kb_ok.as_object().unwrap()));
-}
-
-#[test]
 fn test_pretty_print_result_tool_failure() {
     let result = serde_json::json!({ "error": "[GREP_FAILED] search failed." });
     // Must not fall through to a success-shaped "[0 matches]" summary.

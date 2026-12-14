@@ -1,9 +1,11 @@
-//! Read-only git tools backed by `gix` (gitoxide).
+//! Git tools backed by `gix` (gitoxide).
 //!
-//! Exposes status, diff, log, show, and branch listing. The repository is
-//! opened with isolated config/attributes/env permissions and with external
-//! filter and diff drivers disabled, so worktree comparisons never spawn helper
-//! programs (clean/smudge/process, textconv, external diff, fsmonitor).
+//! Read tools expose status, diff, log, show, and branch listing. Write tools
+//! update only objects, the index, and refs (branch creation, staging,
+//! resetting, unstaging, and committing); the worktree is never modified. The
+//! repository is opened with isolated config/attributes/env permissions and
+//! with external filter and diff drivers disabled, so no helper programs
+//! (clean/smudge/process, textconv, external diff, fsmonitor) are spawned.
 
 use std::fs;
 use std::ops::ControlFlow;
@@ -22,6 +24,20 @@ pub(crate) const GIT_TOOL_NAMES: &[&str] = &[
     "repo_log",
     "repo_show",
     "repo_list_branches",
+    "repo_create_branch",
+    "repo_add",
+    "repo_reset",
+    "repo_restore",
+    "repo_commit",
+];
+
+/// Local update tools; they need `Class::Write` on the `git` grant.
+pub(crate) const GIT_WRITE_TOOL_NAMES: &[&str] = &[
+    "repo_create_branch",
+    "repo_add",
+    "repo_reset",
+    "repo_restore",
+    "repo_commit",
 ];
 
 pub(crate) fn is_git_tool(name: &str) -> bool {
@@ -31,6 +47,8 @@ pub(crate) fn is_git_tool(name: &str) -> bool {
 pub(crate) struct RepoInfo {
     pub worktree: PathBuf,
     pub prefix: PathBuf,
+    /// Whether this repository's local config has `user.name` and `user.email`.
+    pub has_identity: bool,
 }
 
 struct Repo {
@@ -43,6 +61,7 @@ struct Repo {
 /// Return repository information when `root` is inside a supported worktree.
 pub(crate) fn probe(root: &Path) -> Option<RepoInfo> {
     open(root).ok().map(|repo| RepoInfo {
+        has_identity: local_identity(&repo.inner).is_some(),
         worktree: repo.worktree,
         prefix: repo.prefix,
     })
@@ -149,6 +168,71 @@ fn no_head() -> anyhow::Error {
 
 fn path_outside(message: impl std::fmt::Display) -> anyhow::Error {
     anyhow!("[GIT_PATH_OUTSIDE] {message}")
+}
+
+fn unsupported_operation(message: impl std::fmt::Display) -> anyhow::Error {
+    anyhow!("[GIT_UNSUPPORTED_OPERATION] {message}")
+}
+
+fn sparse_index_error() -> anyhow::Error {
+    anyhow!(
+        "[GIT_UNSUPPORTED_REPO] sparse-checkout is enabled, so write operations are unavailable. \
+         Do not retry: run 'git sparse-checkout disable' or use read-only tools instead."
+    )
+}
+
+fn identity_missing() -> anyhow::Error {
+    anyhow!(
+        "[GIT_IDENTITY] user.name and user.email are not set in this repository's local config. \
+         Set them with 'git config user.name <name>' and 'git config user.email <email>'."
+    )
+}
+
+fn nothing_to_commit() -> anyhow::Error {
+    anyhow!("[GIT_NOTHING_TO_COMMIT] the index has no staged changes")
+}
+
+fn out_of_scope_staged(paths: &[String]) -> anyhow::Error {
+    anyhow!(
+        "[GIT_OUT_OF_SCOPE_STAGED] the index has staged changes outside the workspace: {}. \
+         Commit or unstage them first.",
+        paths.join(", ")
+    )
+}
+
+/// Identity from the repository's local config only. `config_snapshot().string()`
+/// bypasses the trust filter, which is what hides filter/diff drivers from us.
+fn local_identity(repo: &gix::Repository) -> Option<(String, String)> {
+    let snapshot = repo.config_snapshot();
+    let name = snapshot.string("user.name")?;
+    let email = snapshot.string("user.email")?;
+    let name = name.as_bstr().to_str_lossy().trim().to_string();
+    let email = email.as_bstr().to_str_lossy().trim().to_string();
+    (!name.is_empty() && !email.is_empty()).then_some((name, email))
+}
+
+/// Raw `<seconds> <offset>` timestamp for a signature.
+fn signature_time() -> String {
+    gix::date::Time::now_local_or_utc().format_or_unix(gix::date::time::Format::Raw)
+}
+
+fn signature<'a>(name: &'a str, email: &'a str, time: &'a str) -> gix::actor::SignatureRef<'a> {
+    gix::actor::SignatureRef {
+        name: gix::bstr::BStr::new(name),
+        email: gix::bstr::BStr::new(email),
+        time,
+    }
+}
+
+/// Identity used for reflog entries of ref-only operations. Commits require a
+/// configured identity; a reset must keep working like `git reset` does.
+fn reflog_identity(repo: &gix::Repository) -> (String, String) {
+    local_identity(repo).unwrap_or_else(|| {
+        (
+            "always-goofy-things".to_string(),
+            "agent@localhost".to_string(),
+        )
+    })
 }
 
 fn path_to_slash(path: &Path) -> String {
@@ -782,7 +866,8 @@ fn execute_diff(repo: &Repo, args: &Value, max_bytes: usize) -> Result<Value> {
             )
         }
     } else if staged {
-        (staged_changes(repo)?, false)
+        let index = repo.inner.index_or_empty().map_err(internal)?;
+        (staged_changes(repo, &index)?, false)
     } else {
         (worktree_changes(repo, Some(&filter), None, None)?, true)
     };
@@ -1212,18 +1297,17 @@ fn worktree_changes(
     Ok(out)
 }
 
-fn staged_changes(repo: &Repo) -> Result<Vec<RawChange>> {
+fn staged_changes(repo: &Repo, index: &gix::index::File) -> Result<Vec<RawChange>> {
     use gix::diff::index::ChangeRef;
 
     let head_tree = repo.inner.head_tree_id_or_empty().map_err(internal)?;
-    let index = repo.inner.index_or_empty().map_err(internal)?;
     let mut pathspec = repo
         .inner
         .pathspec(
             false,
             [BString::from(":(top)")],
             false,
-            &index,
+            index,
             gix::worktree::stack::state::attributes::Source::IdMapping,
         )
         .map_err(internal)?;
@@ -1231,7 +1315,7 @@ fn staged_changes(repo: &Repo) -> Result<Vec<RawChange>> {
     repo.inner
         .tree_index_status(
             &head_tree,
-            &index,
+            index,
             Some(&mut pathspec),
             gix::status::tree_index::TrackRenames::Disabled,
             |change, _, _| {
@@ -1745,6 +1829,833 @@ fn execute_list_branches(repo: &Repo) -> Result<Value> {
     }))
 }
 
+/// A staged entry collected before the index is mutated.
+struct StagedFile {
+    path: BString,
+    stat: gix::index::entry::Stat,
+    id: gix::hash::ObjectId,
+    mode: gix::index::entry::Mode,
+}
+
+/// Whether `path` is `prefix` itself or below it (`prefix` is repo-relative).
+fn under(path: &BStr, prefix: &BStr) -> bool {
+    if prefix.is_empty() {
+        return !path.is_empty();
+    }
+    path == prefix || (path.starts_with(prefix) && path.get(prefix.len()) == Some(&b'/'))
+}
+
+/// Repository-relative path rendered workspace-relative, or `None` when the
+/// path is the workspace root itself.
+fn output_path(repo: &Repo, repo_path: &BStr) -> Option<String> {
+    let prefix = path_to_slash(&repo.prefix);
+    if prefix.is_empty() {
+        return (!repo_path.is_empty()).then(|| repo_path.to_str_lossy().into_owned());
+    }
+    let value = repo_path.to_str_lossy();
+    let rest = value.strip_prefix(prefix.as_str())?.strip_prefix('/')?;
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
+fn parse_required_paths(args: &Value) -> Result<Vec<String>> {
+    let items = match args.get("paths") {
+        None | Some(Value::Null) => return Err(anyhow!("[MISSING_PARAMETER] paths is required")),
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err(invalid_args("'paths' must be an array of strings")),
+    };
+    if items.is_empty() {
+        return Err(invalid_args("paths must not be empty"));
+    }
+    if items.len() > 64 {
+        return Err(invalid_args("paths accepts at most 64 entries"));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let path = item
+            .as_str()
+            .ok_or_else(|| invalid_args("paths entries must be strings"))?;
+        if path.is_empty() {
+            return Err(invalid_args("paths must not contain an empty string"));
+        }
+        if path.chars().any(char::is_control) {
+            return Err(invalid_args("paths must not contain control characters"));
+        }
+        out.push(path.to_string());
+    }
+    Ok(out)
+}
+
+/// Resolve a workspace-relative path without following a trailing symlink, so
+/// staging a link records the link itself even if it points outside.
+fn resolve_add_path(workspace: &Path, path: &str) -> Result<PathBuf> {
+    let mut depth: i32 = 0;
+    for component in Path::new(path).components() {
+        match component {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                return Err(path_outside(format!("'{path}' is absolute")));
+            }
+            std::path::Component::ParentDir => depth -= 1,
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+        }
+        if depth < 0 {
+            return Err(path_outside(format!("'{path}' escapes the workspace")));
+        }
+    }
+
+    let absolute = workspace.join(path);
+    let resolved = match absolute
+        .parent()
+        .and_then(|parent| fs::canonicalize(parent).ok())
+    {
+        Some(parent) => parent.join(absolute.file_name().unwrap_or_default()),
+        None => absolute,
+    };
+    if !resolved.starts_with(workspace) {
+        return Err(path_outside(format!(
+            "'{path}' resolves outside the workspace"
+        )));
+    }
+    Ok(resolved)
+}
+
+/// Convert a resolved workspace path to the repository-relative form used by
+/// the index, validating `.git` access.
+fn repo_path_for(repo: &Repo, absolute: &Path, label: &str) -> Result<BString> {
+    let relative = absolute
+        .strip_prefix(&repo.workspace)
+        .map_err(|_| path_outside(format!("'{label}' resolves outside the workspace")))?;
+    if relative
+        .components()
+        .any(|component| component.as_os_str() == ".git")
+    {
+        return Err(path_outside(format!("'{label}' is under .git")));
+    }
+    let relative = path_to_slash(relative);
+    let prefix = path_to_slash(&repo.prefix);
+    let full = match (prefix.is_empty(), relative.is_empty()) {
+        (true, _) => relative,
+        (false, true) => prefix,
+        (false, false) => format!("{prefix}/{relative}"),
+    };
+    if full.is_empty() {
+        return Err(invalid_args(format!("'{label}' is the workspace root")));
+    }
+    Ok(BString::from(full))
+}
+
+/// Resolve a repo-relative path against the worktree without following its
+/// final component. Intermediate symlinks are resolved and must stay inside.
+fn checked_worktree_path(repo: &Repo, repo_path: &str) -> Result<PathBuf> {
+    let absolute = repo.worktree.join(Path::new(repo_path));
+    let resolved = match absolute
+        .parent()
+        .and_then(|parent| fs::canonicalize(parent).ok())
+    {
+        Some(parent) => parent.join(absolute.file_name().unwrap_or_default()),
+        None => absolute.clone(),
+    };
+    if !resolved.starts_with(&repo.worktree) {
+        return Err(path_outside(format!(
+            "'{repo_path}' resolves outside the worktree"
+        )));
+    }
+    Ok(absolute)
+}
+
+fn write_index(index: &mut gix::index::File) -> Result<()> {
+    index
+        .write(
+            gix::index::write::Options::default(),
+            gix_fs::SharedPermissions::Umask,
+        )
+        .map_err(internal)
+}
+
+/// Worktree bytes for an index entry: the link target for symlinks.
+fn read_worktree_entry(path: &Path, mode: gix::index::entry::Mode) -> Result<Vec<u8>> {
+    if mode.contains(gix::index::entry::Mode::SYMLINK) {
+        let target = fs::read_link(path).map_err(internal)?;
+        Ok(path_bytes(&target))
+    } else {
+        read_regular_file(path)
+    }
+}
+
+/// Read a regular file without following a symlink that replaced it after the
+/// `lstat`. On Unix the opened inode must match the verified one.
+fn read_regular_file(path: &Path) -> Result<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+
+        let expected = fs::symlink_metadata(path).map_err(internal)?;
+        let mut file = fs::File::open(path).map_err(internal)?;
+        let opened = file.metadata().map_err(internal)?;
+        if expected.dev() != opened.dev() || expected.ino() != opened.ino() {
+            return Err(path_outside(format!(
+                "'{}' changed while reading",
+                path.display()
+            )));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(internal)?;
+        Ok(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        if fs::symlink_metadata(path)
+            .map_err(internal)?
+            .file_type()
+            .is_symlink()
+        {
+            return Err(path_outside(format!(
+                "'{}' is a symlink; it is not followed",
+                path.display()
+            )));
+        }
+        fs::read(path).map_err(internal)
+    }
+}
+
+#[cfg(unix)]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().replace('\\', "/").into_bytes()
+}
+
+fn entry_mode(metadata: &gix::index::fs::Metadata) -> gix::index::entry::Mode {
+    if metadata.is_symlink() {
+        gix::index::entry::Mode::SYMLINK
+    } else if cfg!(unix) && metadata.is_executable() {
+        gix::index::entry::Mode::FILE_EXECUTABLE
+    } else {
+        gix::index::entry::Mode::FILE
+    }
+}
+
+fn conflict_paths(index: &gix::index::File, repo: &Repo) -> Vec<String> {
+    let backing = index.path_backing();
+    let mut out: Vec<String> = index
+        .entries()
+        .iter()
+        .filter(|entry| entry.stage() != gix::index::entry::Stage::Unconflicted)
+        .filter_map(|entry| output_path(repo, entry.path_in(backing)))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Build a tree object from the given index, without touching the worktree.
+fn build_tree(repo: &Repo, index: &gix::index::File) -> Result<gix::hash::ObjectId> {
+    let empty = repo.inner.empty_tree();
+    let mut editor = repo.inner.edit_tree(empty.id).map_err(internal)?;
+    let backing = index.path_backing();
+    for entry in index.entries() {
+        if entry.mode.is_sparse() {
+            return Err(sparse_index_error());
+        }
+        let path = entry.path_in(backing).to_str_lossy().into_owned();
+        editor
+            .upsert(path.as_str(), to_entry_kind(entry.mode), entry.id)
+            .map_err(internal)?;
+    }
+    let id = editor.write().map_err(internal)?;
+    Ok(id.detach())
+}
+
+/// Stage tracked modifications, type changes, mode changes, and deletions
+/// under `prefix` (the `git commit -a` subset). Returns whether anything
+/// changed.
+fn stage_tracked_changes(repo: &Repo, index: &mut gix::index::File, prefix: &BStr) -> Result<bool> {
+    let entries: Vec<(BString, gix::hash::ObjectId, gix::index::entry::Mode)> = {
+        let backing = index.path_backing();
+        index
+            .entries()
+            .iter()
+            .filter(|entry| entry.stage() == gix::index::entry::Stage::Unconflicted)
+            // Submodule (gitlink) entries point at a directory on disk; they are
+            // neither modifications nor deletions for `commit -a`.
+            .filter(|entry| !entry.mode.contains(gix::index::entry::Mode::COMMIT))
+            .filter(|entry| under(entry.path_in(backing), prefix))
+            .map(|entry| (BString::from(entry.path_in(backing)), entry.id, entry.mode))
+            .collect()
+    };
+
+    let mut changed = false;
+    let mut removals = Vec::new();
+    for (path, old_id, old_mode) in entries {
+        // Index paths come from the repository, not from this call: re-check
+        // containment because a parent directory may have become a symlink.
+        let worktree_path = checked_worktree_path(repo, &path.to_str_lossy())?;
+        let metadata = match gix::index::fs::Metadata::from_path_no_follow(&worktree_path) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                removals.push(path);
+                changed = true;
+                continue;
+            }
+            Err(err) => return Err(internal(format!("'{}': {err}", path.to_str_lossy()))),
+        };
+        if !metadata.is_file() && !metadata.is_symlink() {
+            removals.push(path);
+            changed = true;
+            continue;
+        }
+        let mode = entry_mode(&metadata);
+        let bytes = read_worktree_entry(&worktree_path, mode)?;
+        let id = repo.inner.write_blob(&bytes).map_err(internal)?.detach();
+        if id == old_id && mode == old_mode {
+            continue;
+        }
+        let stat = gix::index::entry::Stat::from_fs(&metadata).map_err(internal)?;
+        if let Some(entry) = index
+            .entry_mut_by_path_and_stage(path.as_bstr(), gix::index::entry::Stage::Unconflicted)
+        {
+            entry.id = id;
+            entry.mode = mode;
+            entry.stat = stat;
+            changed = true;
+        }
+    }
+    for path in removals {
+        index.remove_entries(|_, candidate, _| candidate == path.as_bstr());
+    }
+    Ok(changed)
+}
+
+fn execute_add(repo: &Repo, args: &Value) -> Result<Value> {
+    let paths = parse_required_paths(args)?;
+    let mut index = repo
+        .inner
+        .index_or_load_from_head_or_empty()
+        .map_err(internal)?
+        .into_owned();
+    if index.is_sparse() {
+        return Err(sparse_index_error());
+    }
+
+    let known: std::collections::BTreeSet<BString> = {
+        let backing = index.path_backing();
+        index
+            .entries()
+            .iter()
+            .map(|entry| BString::from(entry.path_in(backing)))
+            .collect()
+    };
+    let mut excludes = repo
+        .inner
+        .excludes(
+            &index,
+            None,
+            gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+        )
+        .map_err(internal)?;
+
+    let mut staged: Vec<StagedFile> = Vec::new();
+    let mut removed: Vec<BString> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for path in &paths {
+        let absolute = resolve_add_path(&repo.workspace, path)?;
+        let repo_path = repo_path_for(repo, &absolute, path)?;
+        if !seen.insert(repo_path.clone()) {
+            continue;
+        }
+        let tracked = known.contains(&repo_path);
+        let worktree_path = repo
+            .worktree
+            .join(Path::new(repo_path.to_str_lossy().as_ref()));
+        let metadata = match gix::index::fs::Metadata::from_path_no_follow(&worktree_path) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if tracked {
+                    removed.push(repo_path);
+                    continue;
+                }
+                return Err(invalid_args(format!(
+                    "'{path}' does not exist and is not tracked"
+                )));
+            }
+            Err(err) => return Err(internal(format!("'{path}': {err}"))),
+        };
+        if metadata.is_dir() {
+            return Err(invalid_args(format!(
+                "'{path}' is a directory; list files with list_directory first"
+            )));
+        }
+        if !metadata.is_file() && !metadata.is_symlink() {
+            return Err(invalid_args(format!(
+                "'{path}' is not a regular file or symlink"
+            )));
+        }
+        if !tracked {
+            let excluded = excludes
+                .at_path(Path::new(repo_path.to_str_lossy().as_ref()), None)
+                .map_err(internal)?
+                .is_excluded();
+            if excluded {
+                return Err(invalid_args(format!("'{path}' is ignored by .gitignore")));
+            }
+        }
+        let mode = entry_mode(&metadata);
+        let bytes = read_worktree_entry(&worktree_path, mode)?;
+        let id = repo.inner.write_blob(&bytes).map_err(internal)?.detach();
+        let stat = gix::index::entry::Stat::from_fs(&metadata).map_err(internal)?;
+        staged.push(StagedFile {
+            path: repo_path,
+            stat,
+            id,
+            mode,
+        });
+    }
+    drop(excludes);
+
+    for item in &staged {
+        index.remove_entries(|_, candidate, _| candidate == item.path.as_bstr());
+        index.dangerously_push_entry(
+            item.stat,
+            item.id,
+            gix::index::entry::Flags::from_stage(gix::index::entry::Stage::Unconflicted),
+            item.mode,
+            item.path.as_bstr(),
+        );
+    }
+    for path in &removed {
+        index.remove_entries(|_, candidate, _| candidate == path.as_bstr());
+    }
+    index.sort_entries();
+    write_index(&mut index)?;
+
+    let mut staged_out: Vec<String> = staged
+        .iter()
+        .filter_map(|item| output_path(repo, item.path.as_bstr()))
+        .collect();
+    staged_out.sort();
+    let mut removed_out: Vec<String> = removed
+        .iter()
+        .filter_map(|path| output_path(repo, path.as_bstr()))
+        .collect();
+    removed_out.sort();
+    Ok(json!({
+        "staged": staged_out,
+        "removed": removed_out,
+        "truncated": false,
+    }))
+}
+
+fn execute_restore(repo: &Repo, args: &Value) -> Result<Value> {
+    let paths = parse_required_paths(args)?;
+    if !parse_bool(args, "staged", false)? {
+        return Err(unsupported_operation(
+            "restoring the worktree is not supported yet; pass staged=true to unstage",
+        ));
+    }
+    let source = parse_optional_string(args, "source")?.unwrap_or_else(|| "HEAD".to_string());
+    let commit = match resolve_commit(repo, &source) {
+        Ok(commit) => commit,
+        Err(err) => {
+            if source == "HEAD" && repo.inner.head_id().is_err() {
+                return Err(no_head());
+            }
+            return Err(err);
+        }
+    };
+    let tree_id = commit.tree_id().map_err(internal)?;
+
+    let mut index = repo
+        .inner
+        .index_or_load_from_head_or_empty()
+        .map_err(internal)?
+        .into_owned();
+    if index.is_sparse() {
+        return Err(sparse_index_error());
+    }
+    let source_index = repo.inner.index_from_tree(&tree_id).map_err(internal)?;
+
+    let mut requested = Vec::new();
+    for path in &paths {
+        let absolute = resolve_add_path(&repo.workspace, path)?;
+        requested.push(repo_path_for(repo, &absolute, path)?);
+    }
+
+    let source_entries: Vec<StagedFile> = {
+        let backing = source_index.path_backing();
+        // Overlapping requested paths (a directory and a file inside it) must
+        // not push the same entry twice.
+        let mut entries = std::collections::BTreeMap::new();
+        for entry in source_index.entries() {
+            let path = entry.path_in(backing);
+            if requested.iter().any(|req| under(path, req.as_bstr())) {
+                entries.insert(
+                    BString::from(path),
+                    StagedFile {
+                        path: BString::from(path),
+                        stat: entry.stat,
+                        id: entry.id,
+                        mode: entry.mode,
+                    },
+                );
+            }
+        }
+        entries.into_values().collect()
+    };
+    let current_paths: Vec<BString> = {
+        let backing = index.path_backing();
+        index
+            .entries()
+            .iter()
+            .map(|entry| BString::from(entry.path_in(backing)))
+            .filter(|path| {
+                requested
+                    .iter()
+                    .any(|req| under(path.as_bstr(), req.as_bstr()))
+            })
+            .collect()
+    };
+    if source_entries.is_empty() && current_paths.is_empty() {
+        return Err(invalid_args(
+            "nothing to restore for the given paths; check them with repo_status or repo_diff",
+        ));
+    }
+
+    for path in &current_paths {
+        index.remove_entries(|_, candidate, _| candidate == path.as_bstr());
+    }
+    for entry in &source_entries {
+        index.dangerously_push_entry(
+            entry.stat,
+            entry.id,
+            gix::index::entry::Flags::from_stage(gix::index::entry::Stage::Unconflicted),
+            entry.mode,
+            entry.path.as_bstr(),
+        );
+    }
+    index.sort_entries();
+    write_index(&mut index)?;
+
+    let mut restored: Vec<String> = current_paths
+        .iter()
+        .chain(source_entries.iter().map(|entry| &entry.path))
+        .filter_map(|path| output_path(repo, path.as_bstr()))
+        .collect();
+    restored.sort();
+    restored.dedup();
+    Ok(json!({
+        "source": commit.id.to_string(),
+        "staged": true,
+        "restored": restored,
+        "truncated": false,
+    }))
+}
+
+fn execute_commit(repo: &Repo, args: &Value) -> Result<Value> {
+    const TYPES: &[&str] = &[
+        "feat", "fix", "refactor", "docs", "test", "chore", "perf", "build", "ci", "style",
+    ];
+    let kind = parse_required_string(args, "type")?;
+    if !TYPES.contains(&kind.as_str()) {
+        return Err(invalid_args(format!(
+            "type must be one of: {}",
+            TYPES.join(", ")
+        )));
+    }
+    let message = parse_required_string(args, "message")?;
+    let message = message.trim();
+    if message.is_empty()
+        || message.contains('\n')
+        || message.len() > 200
+        || message.chars().any(char::is_control)
+    {
+        return Err(invalid_args(
+            "message must be a single line of 1-200 bytes without control characters",
+        ));
+    }
+    let stage_all = parse_bool(args, "stage_all", false)?;
+
+    let mut index = repo
+        .inner
+        .index_or_load_from_head_or_empty()
+        .map_err(internal)?
+        .into_owned();
+    if index.is_sparse() {
+        return Err(sparse_index_error());
+    }
+    let conflicts = conflict_paths(&index, repo);
+    if !conflicts.is_empty() {
+        return Err(unsupported_operation(format!(
+            "unmerged paths: {}. Resolve them, stage the result with repo_add, then retry.",
+            conflicts.join(", ")
+        )));
+    }
+
+    let prefix = BString::from(path_to_slash(&repo.prefix));
+    let staged_before = staged_changes(repo, &index)?;
+    if let Some(change) = staged_before
+        .iter()
+        .find(|change| !under(change.path.as_bstr(), prefix.as_bstr()))
+    {
+        let path = output_path(repo, change.path.as_bstr())
+            .unwrap_or_else(|| change.path.to_str_lossy().into_owned());
+        return Err(out_of_scope_staged(&[path]));
+    }
+
+    let mut changed = !staged_before.is_empty();
+    let mut staged_now = false;
+    if stage_all {
+        staged_now = stage_tracked_changes(repo, &mut index, prefix.as_bstr())?;
+        changed |= staged_now;
+    }
+    if !changed {
+        return Err(nothing_to_commit());
+    }
+
+    // Validation failures must not leave staged changes behind.
+    let (name, email) = local_identity(&repo.inner).ok_or_else(identity_missing)?;
+    if staged_now {
+        write_index(&mut index)?;
+    }
+
+    let parent_id = repo.inner.head_id().ok().map(|id| id.detach());
+    let parent_tree = match parent_id {
+        Some(id) => Some(
+            repo.inner
+                .find_object(id)
+                .map_err(internal)?
+                .into_commit()
+                .tree()
+                .map_err(internal)?,
+        ),
+        None => None,
+    };
+    let tree_id = build_tree(repo, &index)?;
+
+    let time = signature_time();
+    let actor = signature(&name, &email, &time);
+    let head = gix::refs::FullName::try_from("HEAD").map_err(internal)?;
+    let subject = format!("[AI] {kind}: {message}");
+    // Git stores commit messages newline-terminated.
+    let body = format!("{subject}\n");
+    let parents: Vec<gix::hash::ObjectId> = parent_id.into_iter().collect();
+    let commit_id = repo
+        .inner
+        .commit_as(actor, actor, head, body, tree_id, parents)
+        .map_err(internal)?
+        .detach();
+
+    let new_tree = repo.inner.find_tree(tree_id).map_err(internal)?;
+    let mut changes = tree_changes(repo, parent_tree.as_ref(), &new_tree)?;
+    changes.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut files = Vec::new();
+    let mut truncated = false;
+    for change in changes {
+        if !under(change.path.as_bstr(), prefix.as_bstr()) {
+            continue;
+        }
+        let Some(path) = output_path(repo, change.path.as_bstr()) else {
+            continue;
+        };
+        if files.len() >= 1000 {
+            truncated = true;
+            break;
+        }
+        files.push(json!({
+            "path": path,
+            "status": change.status,
+            "kind": change.kind,
+        }));
+    }
+
+    let branch = repo
+        .inner
+        .head_name()
+        .ok()
+        .flatten()
+        .map(|name| bstr_to_string(name.shorten()));
+    Ok(json!({
+        "sha": commit_id.to_string(),
+        "short": short_id(commit_id),
+        "type": kind,
+        "subject": subject,
+        "branch": branch,
+        "files": files,
+        "truncated": truncated,
+    }))
+}
+
+fn execute_reset(repo: &Repo, args: &Value) -> Result<Value> {
+    if args.get("paths").is_some_and(|value| !value.is_null()) {
+        return Err(unsupported_operation(
+            "'paths' is not supported; reset works on the whole index",
+        ));
+    }
+    let mode = match args.get("mode") {
+        None | Some(Value::Null) => "mixed",
+        Some(Value::String(value)) => match value.as_str() {
+            "soft" | "mixed" => value.as_str(),
+            "hard" => return Err(unsupported_operation("reset --hard is not supported")),
+            _ => return Err(invalid_args("mode must be \"soft\" or \"mixed\"")),
+        },
+        Some(_) => return Err(invalid_args("'mode' must be a string")),
+    };
+    let rev = parse_optional_string(args, "rev")?.unwrap_or_else(|| "HEAD".to_string());
+    let commit = match resolve_commit(repo, &rev) {
+        Ok(commit) => commit,
+        Err(err) => {
+            if rev == "HEAD" && repo.inner.head_id().is_err() {
+                return Err(no_head());
+            }
+            return Err(err);
+        }
+    };
+    let target = commit.id;
+    let previous = repo.inner.head_id().ok().map(|id| id.detach());
+
+    let index = repo
+        .inner
+        .index_or_load_from_head_or_empty()
+        .map_err(internal)?
+        .into_owned();
+    if index.is_sparse() {
+        return Err(sparse_index_error());
+    }
+    if mode == "mixed" {
+        let prefix = BString::from(path_to_slash(&repo.prefix));
+        let staged = staged_changes(repo, &index)?;
+        if let Some(change) = staged
+            .iter()
+            .find(|change| !under(change.path.as_bstr(), prefix.as_bstr()))
+        {
+            let path = output_path(repo, change.path.as_bstr())
+                .unwrap_or_else(|| change.path.to_str_lossy().into_owned());
+            return Err(out_of_scope_staged(&[path]));
+        }
+        let tree_id = commit.tree_id().map_err(internal)?;
+        let mut new_index = repo.inner.index_from_tree(&tree_id).map_err(internal)?;
+        write_index(&mut new_index)?;
+    }
+
+    let (name, email) = reflog_identity(&repo.inner);
+    let time = signature_time();
+    let actor = signature(&name, &email, &time);
+    let head = gix::refs::FullName::try_from("HEAD").map_err(internal)?;
+    let symbolic = repo.inner.head_name().ok().flatten().is_some();
+    let expected = match previous {
+        Some(id) => {
+            gix::refs::transaction::PreviousValue::MustExistAndMatch(gix::refs::Target::Object(id))
+        }
+        None => gix::refs::transaction::PreviousValue::MustNotExist,
+    };
+    let edit = gix::refs::transaction::RefEdit::update(
+        head,
+        gix::refs::Target::Object(target),
+        expected,
+        format!("reset: moving to {rev}"),
+    )
+    .with_deref(symbolic);
+    repo.inner
+        .edit_references_as(Some(edit), Some(actor))
+        .map_err(internal)?;
+
+    Ok(json!({
+        "mode": mode,
+        "rev": target.to_string(),
+        "previous_head": previous.map(|id| id.to_string()),
+        "head": target.to_string(),
+    }))
+}
+
+fn validate_branch_name(name: &str) -> Result<gix::refs::FullName> {
+    let invalid = name.is_empty()
+        || name == "HEAD"
+        || name == "@"
+        || name.starts_with("refs/heads/")
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.ends_with(".lock")
+        || name.contains("//")
+        || name.contains("..")
+        || name.chars().any(|character| {
+            character.is_control() || matches!(character, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        });
+    if invalid {
+        return Err(invalid_args(format!("'{name}' is not a valid branch name")));
+    }
+    let full = format!("refs/heads/{name}");
+    gix::refs::FullName::try_from(full.as_str())
+        .map_err(|_| invalid_args(format!("'{name}' is not a valid branch name")))
+}
+
+fn execute_create_branch(repo: &Repo, args: &Value) -> Result<Value> {
+    let name = parse_required_string(args, "name")?;
+    let start_point =
+        parse_optional_string(args, "start_point")?.unwrap_or_else(|| "HEAD".to_string());
+    let switch = parse_bool(args, "switch", false)?;
+    let full = validate_branch_name(&name)?;
+
+    let commit = match resolve_commit(repo, &start_point) {
+        Ok(commit) => commit,
+        Err(err) => {
+            if start_point == "HEAD" && repo.inner.head_id().is_err() {
+                return Err(no_head());
+            }
+            return Err(err);
+        }
+    };
+    let target = commit.id;
+    if repo.inner.find_reference(full.as_bstr()).is_ok() {
+        return Err(invalid_args(format!("branch '{name}' already exists")));
+    }
+
+    let mut edits = vec![gix::refs::transaction::RefEdit::update(
+        full.clone(),
+        gix::refs::Target::Object(target),
+        gix::refs::transaction::PreviousValue::MustNotExist,
+        format!("branch: Created from {start_point}"),
+    )];
+
+    let mut switched = false;
+    if switch {
+        let head_id = repo.inner.head_id().ok().map(|id| id.detach());
+        if head_id != Some(target) {
+            return Err(unsupported_operation(
+                "switch=true requires start_point to resolve to the current HEAD",
+            ));
+        }
+        let head_name = repo.inner.head_name().ok().flatten();
+        let expected = match &head_name {
+            Some(head) => gix::refs::Target::Symbolic(head.clone()),
+            None => gix::refs::Target::Object(target),
+        };
+        edits.push(gix::refs::transaction::RefEdit::update(
+            gix::refs::FullName::try_from("HEAD").map_err(internal)?,
+            gix::refs::Target::Symbolic(full),
+            gix::refs::transaction::PreviousValue::MustExistAndMatch(expected),
+            format!("checkout: moving to {name}"),
+        ));
+        switched = true;
+    }
+
+    let (user, email) = reflog_identity(&repo.inner);
+    let time = signature_time();
+    let actor = signature(&user, &email, &time);
+    repo.inner
+        .edit_references_as(edits, Some(actor))
+        .map_err(internal)?;
+
+    Ok(json!({
+        "name": name,
+        "sha": target.to_string(),
+        "switched": switched,
+    }))
+}
+
 pub(crate) fn execute(name: &str, args: &Value, root: &Path, max_bytes: usize) -> Result<Value> {
     let repo = open(root)?;
     match name {
@@ -1753,6 +2664,11 @@ pub(crate) fn execute(name: &str, args: &Value, root: &Path, max_bytes: usize) -
         "repo_log" => execute_log(&repo, args),
         "repo_show" => execute_show(&repo, args, max_bytes),
         "repo_list_branches" => execute_list_branches(&repo),
+        "repo_create_branch" => execute_create_branch(&repo, args),
+        "repo_add" => execute_add(&repo, args),
+        "repo_reset" => execute_reset(&repo, args),
+        "repo_restore" => execute_restore(&repo, args),
+        "repo_commit" => execute_commit(&repo, args),
         _ => Err(anyhow!("[INVALID_TOOL] Unknown git tool: {name}")),
     }
 }
