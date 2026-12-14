@@ -828,7 +828,7 @@ fn render_tool_text(result: &Value, tool_name: &str) -> Option<String> {
             }
             Some(text)
         }
-        "grep_search" => {
+        "search_text" => {
             let truncated = result
                 .get("truncated")
                 .and_then(|v| v.as_bool())
@@ -836,7 +836,7 @@ fn render_tool_text(result: &Value, tool_name: &str) -> Option<String> {
             if let Some(files) = result.get("files").and_then(|v| v.as_array()) {
                 if files.is_empty() {
                     return Some(if truncated {
-                        "File list was truncated (the kept tail has none); narrow the query or scope the path.".to_string()
+                        "File list was truncated (the kept tail has none); narrow the pattern or scope the path.".to_string()
                     } else {
                         "No matching files.".to_string()
                     });
@@ -848,7 +848,7 @@ fn render_tool_text(result: &Value, tool_name: &str) -> Option<String> {
                 }
                 text.push_str(&format!("\u{2192} {} files", files.len()));
                 if truncated {
-                    text.push_str(" (truncated; narrow the query or scope the path)");
+                    text.push_str(" (truncated; narrow the pattern or scope the path)");
                 }
                 if let Some(hint) = result.get("hint").and_then(|v| v.as_str()) {
                     text.push('\n');
@@ -859,7 +859,7 @@ fn render_tool_text(result: &Value, tool_name: &str) -> Option<String> {
             let matches = result.get("matches").and_then(|v| v.as_array())?;
             if matches.is_empty() {
                 return Some(if truncated {
-                    "Matches were truncated (the kept tail has none); narrow the query or scope the path.".to_string()
+                    "Matches were truncated (the kept tail has none); narrow the pattern or scope the path.".to_string()
                 } else {
                     "No matches found.".to_string()
                 });
@@ -873,7 +873,60 @@ fn render_tool_text(result: &Value, tool_name: &str) -> Option<String> {
             }
             text.push_str(&format!("\u{2192} {} matches", matches.len()));
             if truncated {
-                text.push_str(" (truncated; narrow the query or scope the path)");
+                text.push_str(" (truncated; narrow the pattern or scope the path)");
+            }
+            if let Some(hint) = result.get("hint").and_then(|v| v.as_str()) {
+                text.push('\n');
+                text.push_str(hint);
+            }
+            Some(text)
+        }
+        "replace_text" => {
+            let files = result.get("files").and_then(|v| v.as_array());
+            let changed = result
+                .get("files_changed")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let replacements = result
+                .get("replacements")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let dry_run = result
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut text = String::new();
+            for file in files.into_iter().flatten() {
+                let path = file.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+                let hits = file
+                    .get("replacements")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                text.push_str(&format!("{} ({})\n", path, hits));
+            }
+            text.push_str(&format!(
+                "\u{2192} {} {} in {} {}",
+                replacements,
+                if replacements == 1 {
+                    "replacement"
+                } else {
+                    "replacements"
+                },
+                changed,
+                if changed == 1 { "file" } else { "files" },
+            ));
+            if dry_run {
+                text.push_str(" (dry run; nothing written)");
+            }
+            for error in result
+                .get("errors")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+            {
+                let path = error.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+                let message = error.get("error").and_then(|v| v.as_str()).unwrap_or("");
+                text.push_str(&format!("\n{}: {}", path, message));
             }
             if let Some(hint) = result.get("hint").and_then(|v| v.as_str()) {
                 text.push('\n');

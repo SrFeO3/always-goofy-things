@@ -221,7 +221,7 @@ async fn post_process_grep_input_mode() {
         &actions,
         &json!({
             "action": "lines",
-            "post_process": {"tool": "grep_search", "args": {"query": "^alpha"}}
+            "post_process": {"tool": "search_text", "args": {"pattern": "^alpha"}}
         }),
     )
     .await
@@ -240,7 +240,7 @@ async fn post_process_errors_keep_the_command_result() {
         &actions,
         &json!({
             "action": "lines",
-            "post_process": {"tool": "grep_search", "args": {"query": "("}}
+            "post_process": {"tool": "search_text", "args": {"pattern": "("}}
         }),
     )
     .await
@@ -256,11 +256,11 @@ async fn post_process_structure_is_validated_before_running() {
         json!({"action": "ok", "post_process": {"tool": "nope"}}),
         json!({"action": "ok", "post_process": {"tool": "text_inspect"}}),
         json!({"action": "ok", "post_process": {"tool": "text_inspect", "args": {"mode": null}}}),
-        json!({"action": "ok", "post_process": {"tool": "grep_search", "args": {"query": null}}}),
+        json!({"action": "ok", "post_process": {"tool": "search_text", "args": {"pattern": null}}}),
         json!({"action": "ok", "post_process": {"tool": "text_inspect", "stream": "x", "args": {"mode": "tail"}}}),
         json!({"action": "ok", "post_process": {"tool": "text_inspect", "args": "tail"}}),
         json!({"action": "ok", "post_process": {"tool": "text_inspect", "args": {"mode": "tail", "path": "x"}}}),
-        json!({"action": "ok", "post_process": {"tool": "grep_search", "args": {"query": "x", "include": ["*.rs"]}}}),
+        json!({"action": "ok", "post_process": {"tool": "search_text", "args": {"pattern": "x", "include": ["*.rs"]}}}),
         json!({"action": "ok", "post_process": {"tool": "json_query", "args": {"query": ".a", "input": "{}"}}}),
     ];
     for args in invalid {

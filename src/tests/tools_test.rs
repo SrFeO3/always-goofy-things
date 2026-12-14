@@ -7,8 +7,8 @@ fn execute_str_replace(args: &serde_json::Value) -> anyhow::Result<serde_json::V
     super::execute_str_replace(args)
 }
 
-async fn execute_grep_search(args: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
-    crate::tools_search::execute_grep_search(args).await
+async fn execute_search_text(args: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    crate::tools_search::execute_search_text(args).await
 }
 
 fn tool_context<F>(is_enabled: F) -> ToolExecutionContext<'static, F>
@@ -987,10 +987,10 @@ fn test_list_directory_recursive_skips_unreadable_subdir() {
 }
 
 #[tokio::test]
-async fn test_grep_search() {
+async fn test_search_text() {
     // Search for a function definition within the project source
     let res =
-        execute_grep_search(&json!({ "query": "pub fn get_tool_definitions", "path": "src" }))
+        execute_search_text(&json!({ "pattern": "pub fn get_tool_definitions", "path": "src" }))
             .await
             .unwrap();
     let matches: Vec<&str> = res["matches"]
@@ -1013,14 +1013,14 @@ async fn test_grep_search() {
 }
 
 #[tokio::test]
-async fn test_grep_search_accepts_leading_dash_query() {
+async fn test_search_text_accepts_leading_dash_pattern() {
     let dir = get_temp_path("grep_dash");
     fs::create_dir_all(&dir).unwrap();
     let file = dir.join("flags.txt");
     fs::write(&file, "--verbose\nother\n").unwrap();
 
-    let res = execute_grep_search(&json!({
-        "query": "--verbose",
+    let res = execute_search_text(&json!({
+        "pattern": "--verbose",
         "path": dir.to_str().unwrap()
     }))
     .await
@@ -1033,15 +1033,15 @@ async fn test_grep_search_accepts_leading_dash_query() {
 }
 
 #[tokio::test]
-async fn test_grep_search_files_with_matches() {
+async fn test_search_text_files_with_matches() {
     let dir = get_temp_path("grep_files");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("b.txt"), "needle\n").unwrap();
     fs::write(dir.join("a.txt"), "needle\n").unwrap();
     fs::write(dir.join("c.txt"), "other\n").unwrap();
 
-    let res = execute_grep_search(&json!({
-        "query": "needle",
+    let res = execute_search_text(&json!({
+        "pattern": "needle",
         "path": dir.to_str().unwrap(),
         "files_with_matches": true
     }))
@@ -1057,8 +1057,8 @@ async fn test_grep_search_files_with_matches() {
     assert_eq!(res["truncated"], false);
 
     // No matches -> empty files list, not an error.
-    let res = execute_grep_search(&json!({
-        "query": "absent_token",
+    let res = execute_search_text(&json!({
+        "pattern": "absent_token",
         "path": dir.to_str().unwrap(),
         "files_with_matches": true
     }))
@@ -1071,31 +1071,31 @@ async fn test_grep_search_files_with_matches() {
 }
 
 #[tokio::test]
-async fn test_grep_search_errors_are_generic() {
-    let err = execute_grep_search(&json!({ "query": "(?=foo)", "path": "." }))
+async fn test_search_text_errors_are_generic() {
+    let err = execute_search_text(&json!({ "pattern": "(?=foo)", "path": "." }))
         .await
         .unwrap_err()
         .to_string();
-    assert!(err.contains("[INVALID_QUERY]"), "{err}");
+    assert!(err.contains("[INVALID_PATTERN]"), "{err}");
     assert!(!err.contains("(?=foo)"), "must not echo the query: {err}");
 
-    let err = execute_grep_search(&json!({ "query": "", "path": "." }))
+    let err = execute_search_text(&json!({ "pattern": "", "path": "." }))
         .await
         .unwrap_err()
         .to_string();
-    assert!(err.contains("[INVALID_QUERY]"), "{err}");
+    assert!(err.contains("[INVALID_PATTERN]"), "{err}");
 
     let missing = format!("./tmp/agt_missing_grep_{}", std::process::id());
-    let err = execute_grep_search(&json!({ "query": "foo", "path": missing }))
+    let err = execute_search_text(&json!({ "pattern": "foo", "path": missing }))
         .await
         .unwrap_err()
         .to_string();
-    assert!(err.contains("[GREP_FAILED]"), "{err}");
+    assert!(err.contains("[SEARCH_FAILED]"), "{err}");
     assert!(!err.contains(&missing), "must not leak the path: {err}");
 }
 
 #[tokio::test]
-async fn test_grep_search_paginates_large_results() {
+async fn test_search_text_paginates_large_results() {
     let path = get_temp_path("grep_page");
     fs::create_dir_all(&path).unwrap();
     let data_file = path.join("data.txt");
@@ -1105,8 +1105,8 @@ async fn test_grep_search_paginates_large_results() {
     }
     fs::write(&data_file, &big).unwrap();
 
-    let page = execute_grep_search(&json!({
-        "query": "match_line_",
+    let page = execute_search_text(&json!({
+        "pattern": "match_line_",
         "path": path.to_str().unwrap(),
         "limit": 10
     }))
@@ -1125,8 +1125,8 @@ async fn test_grep_search_paginates_large_results() {
     );
 
     // The continuation cursor resumes after the previous page.
-    let next = execute_grep_search(&json!({
-        "query": "match_line_",
+    let next = execute_search_text(&json!({
+        "pattern": "match_line_",
         "path": path.to_str().unwrap(),
         "limit": 10,
         "offset": 10
@@ -1743,6 +1743,75 @@ fn tool_registration_follows_masks() {
     assert!(!crate::tools::tool_allowed(&p, "mini_python_interpreter"));
 }
 
+/// `search_text` / `replace_text` are split across the read and write classes.
+#[test]
+fn text_tools_follow_their_file_class() {
+    // Read only: search exists, replace does not.
+    let p = policy("r--", "rw-", "-wx", "r--");
+    assert!(crate::tools::tool_allowed(&p, "search_text"));
+    assert!(!crate::tools::tool_allowed(&p, "replace_text"));
+
+    // Write only: the reverse.
+    let p = policy("-w-", "rw-", "-wx", "r--");
+    assert!(!crate::tools::tool_allowed(&p, "search_text"));
+    assert!(crate::tools::tool_allowed(&p, "replace_text"));
+}
+
+#[tokio::test]
+async fn replace_text_follows_the_file_write_level() {
+    let args = json!({ "pattern": "a", "replacement": "b" });
+
+    // Automatic write: no prompt, and the reason names the file grant.
+    let decision = confirm_execute_tool(
+        "replace_text",
+        &args,
+        &policy("rW-", "rw-", "-wx", "r--"),
+        |_| true,
+    )
+    .await;
+    assert!(decision.proceed);
+    assert_eq!(decision.kind, ToolRunDecisionKind::AutoConfirm);
+    assert!(decision.reason.unwrap().contains("file grant"));
+
+    // Write denied: rejected before any prompt.
+    let decision = confirm_execute_tool(
+        "replace_text",
+        &args,
+        &policy("r--", "rw-", "-wx", "r--"),
+        |_| true,
+    )
+    .await;
+    assert!(!decision.proceed);
+    assert_eq!(decision.kind, ToolRunDecisionKind::SystemError);
+}
+
+/// The new tool must be reachable through the shared dispatcher.
+#[tokio::test]
+async fn replace_text_dispatches_through_execute_tool() {
+    let dir = get_temp_path("dispatch_replace");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.txt");
+    fs::write(&file, "needle\n").unwrap();
+
+    let context = tool_context(|_| true);
+    let res = execute_tool(
+        "replace_text",
+        &json!({
+            "pattern": "needle",
+            "replacement": "stone",
+            "path": file.to_str().unwrap()
+        }),
+        &context,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["replacements"], 1);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "stone\n");
+
+    fs::remove_dir_all(dir).ok();
+}
+
 /// `fetch_web` must follow `net`, not `file`: the two masks are independent.
 #[test]
 fn fetch_web_follows_the_net_mask() {
@@ -1862,6 +1931,14 @@ fn name_inference_uses_stat_file_without_repo_collision() {
 }
 
 #[test]
+fn name_inference_prefers_the_read_tool_for_pattern() {
+    // `pattern` is required by both text tools, but a nameless call carries no
+    // write intent, so `replace_text` never wins the inference.
+    let defs = get_tool_definitions(None, false, &crate::runtime::Policy::default(), |_| true);
+    assert_eq!(infer_name(&defs, json!({ "pattern": "x" })), "search_text");
+}
+
+#[test]
 fn dropped_tool_calls_are_removed_not_added() {
     // `call_llm` derives the dropped count as `before - after`; the filter must
     // only remove (an unrecoverable call has no name and invalid JSON).
@@ -1930,11 +2007,11 @@ fn indexless_tool_calls_take_separate_slots() {
     let mut calls: Vec<crate::model::ToolCall> = Vec::new();
     let batch = vec![
         json!({"function": {"name": "read_file", "arguments": "{}"}}),
-        json!({"function": {"name": "grep_search", "arguments": "{}"}}),
+        json!({"function": {"name": "search_text", "arguments": "{}"}}),
     ];
     crate::compat_resilience::merge_tool_call_delta(&mut calls, &batch, 0, true);
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[1].function.name, "grep_search");
+    assert_eq!(calls[1].function.name, "search_text");
 }
 
 #[test]

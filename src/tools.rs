@@ -15,7 +15,8 @@
 //!   1-based range (lines for text, pages for PDF).
 //! - `write_file`: Create a new file or overwrite an existing one with full content.
 //! - `str_replace_editor`: Replace specific text blocks in a file for code modification.
-//! - `grep_search`: Search for text patterns across files in the workspace.
+//! - `replace_text`: Replace every regex match across workspace files.
+//! - `search_text`: Search for text patterns across files in the workspace.
 //! - `json_query`: Query workspace JSON / NDJSON with jq syntax.
 //! - `text_inspect`: Inspect text head/tail/sort/uniq lines, counts, or hashes without bash.
 //! - `stat_file`: Report path metadata and a text/binary/empty content hint.
@@ -202,7 +203,8 @@ pub enum ToolName {
     ReadFile,
     WriteFile,
     StrReplaceEditor,
-    GrepSearch,
+    ReplaceText,
+    SearchText,
     JsonQuery,
     TextInspect,
     StatFile,
@@ -239,7 +241,8 @@ impl ToolName {
             ToolName::ReadFile => "read_file",
             ToolName::WriteFile => "write_file",
             ToolName::StrReplaceEditor => "str_replace_editor",
-            ToolName::GrepSearch => "grep_search",
+            ToolName::ReplaceText => "replace_text",
+            ToolName::SearchText => "search_text",
             ToolName::JsonQuery => "json_query",
             ToolName::TextInspect => "text_inspect",
             ToolName::StatFile => "stat_file",
@@ -386,17 +389,39 @@ pub fn get_tool_definitions(
         serde_json::json!({
             "type": "function",
             "function": {
-                "name": "grep_search",
+                "name": "replace_text",
+                "description": "Replace every match of a regex across workspace files, like `sed -i` but line-local: a pattern never matches across lines. Use it for mechanical edits in many files (renames, constant changes) and for replacing all occurrences in one file; use str_replace_editor for a single block. Respects .gitignore, skips .git, hidden and binary files, and symlinks. Set dry_run=true to count the changes without writing.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string", "description": "Rust regex (max 1024 bytes). With fixed_strings=true it is literal text." },
+                        "replacement": { "type": "string", "description": "Replacement text (max 8 KiB, may be empty to delete). `$1` / `${name}` expand capture groups; write `$$` for a literal `$`. With fixed_strings=true the text is literal." },
+                        "path": { "type": "string", "description": "File or directory relative to the workspace root. Defaults to the whole workspace." },
+                        "include": { "type": "array", "items": { "type": "string" }, "description": "Workspace-relative globs to include (for example src/**/*.rs). Exclude wins on conflict." },
+                        "exclude": { "type": "array", "items": { "type": "string" }, "description": "Workspace-relative globs to exclude." },
+                        "case_sensitive": { "type": "boolean", "default": true, "description": "Set false for a case-insensitive match." },
+                        "fixed_strings": { "type": "boolean", "default": false, "description": "Treat pattern as a literal string instead of a regex." },
+                        "include_hidden": { "type": "boolean", "default": false, "description": "Include hidden files and directories. .git is always excluded." },
+                        "dry_run": { "type": "boolean", "default": false, "description": "Report the files and counts that would change without writing." }
+                    },
+                    "required": ["pattern", "replacement"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "search_text",
                 "description": "Search workspace files with a Rust (RE2-like) regular expression; no lookaround or backreferences. Respects .gitignore and skips .git, hidden files, and binary files. Use include/exclude for globs, context for surrounding lines, and fixed_strings for literal text. Set invert=true for lines that do not match.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Rust regex (max 1024 bytes). With fixed_strings=true it is literal text." },
+                        "pattern": { "type": "string", "description": "Rust regex (max 1024 bytes). With fixed_strings=true it is literal text." },
                         "path": { "type": "string", "description": "File or directory relative to the workspace root. Defaults to the whole workspace." },
                         "files_with_matches": { "type": "boolean", "default": false, "description": "Return only the paths of files with a match (like grep -l)." },
                         "case_sensitive": { "type": "boolean", "default": true, "description": "Set false for a case-insensitive search." },
-                        "fixed_strings": { "type": "boolean", "default": false, "description": "Treat query as a literal string instead of a regex." },
-                        "invert": { "type": "boolean", "default": false, "description": "Return lines that do NOT match the query." },
+                        "fixed_strings": { "type": "boolean", "default": false, "description": "Treat pattern as a literal string instead of a regex." },
+                        "invert": { "type": "boolean", "default": false, "description": "Return lines that do NOT match the pattern." },
                         "include": { "type": "array", "items": { "type": "string" }, "description": "Workspace-relative globs to include (for example src/**/*.rs). Exclude wins on conflict." },
                         "exclude": { "type": "array", "items": { "type": "string" }, "description": "Workspace-relative globs to exclude." },
                         "context": { "type": "integer", "default": 0, "description": "Lines of context before and after each match (0-10)." },
@@ -404,7 +429,7 @@ pub fn get_tool_definitions(
                         "offset": { "type": "integer", "default": 0, "description": "Matches (or files) to skip for pagination (0-10000)." },
                         "include_hidden": { "type": "boolean", "default": false, "description": "Include hidden files and directories. .git is always excluded." }
                     },
-                    "required": ["query"]
+                    "required": ["pattern"]
                 }
             }
         }),
@@ -771,7 +796,8 @@ where
         "read_file" => execute_read_file_with_limit(args, context.max_result_bytes),
         "write_file" => execute_write_file(args),
         "str_replace_editor" => execute_str_replace(args),
-        "grep_search" => crate::tools_search::execute_grep_search(args).await,
+        "replace_text" => crate::tools_search::execute_replace_text(args).await,
+        "search_text" => crate::tools_search::execute_search_text(args).await,
         "json_query" => crate::tools_json::execute_json_query(args).await,
         "text_inspect" => crate::tools_inspect::execute_text_inspect(args).await,
         "stat_file" => crate::tools_fileinfo::execute_stat_file(args, context.max_result_bytes),
@@ -974,9 +1000,9 @@ impl Family {
 /// must declare its class here before it can run.
 fn family_and_class(name: &str) -> Option<(Family, Class)> {
     match name {
-        "read_file" | "list_directory" | "grep_search" | "json_query" | "text_inspect"
+        "read_file" | "list_directory" | "search_text" | "json_query" | "text_inspect"
         | "stat_file" | "diff_files" => Some((Family::File, Class::Read)),
-        "write_file" | "str_replace_editor" => Some((Family::File, Class::Write)),
+        "write_file" | "str_replace_editor" | "replace_text" => Some((Family::File, Class::Write)),
         "calc" => Some((Family::File, Class::Exec)),
         "fetch_web" => Some((Family::Net, Class::Read)),
         "data_search" | "data_schema" => Some((Family::Data, Class::Read)),
@@ -1286,7 +1312,7 @@ fn execute_read_file_with_limit(
             if capped {
                 result["hint"] = json!(if partial_line {
                     format!(
-                        "Line {} exceeds --max-tool-result-bytes ({}); use grep_search for large single-line files.",
+                        "Line {} exceeds --max-tool-result-bytes ({}); use search_text for large single-line files.",
                         start, max_result_bytes
                     )
                 } else {

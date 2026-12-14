@@ -1,4 +1,4 @@
-//! Shared line rendering for the text tools (`grep_search`, `text_inspect`).
+//! Shared line rendering for the text tools (`search_text`, `text_inspect`).
 //!
 //! Both split on `\n`, strip one trailing `\r`, cap a displayed line at
 //! [`MAX_LINE_BYTES`] on a UTF-8 boundary, and report lossy decoding, so the

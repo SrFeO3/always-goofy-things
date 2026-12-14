@@ -138,7 +138,7 @@ revision, and `auto` applies it. An approved removal becomes `cancelled` with a
 reason; the task stays in the live plan and is reported at the end.
 
 Tools: executors get the workspace tools (`read_file`, `write_file`,
-`str_replace_editor`, `grep_search`, `json_query`, `execute_bash`,
+`str_replace_editor`, `replace_text`, `search_text`, `json_query`, `execute_bash`,
 `execute_dev_command` when granted, `calc`, ...) plus the git tools
 (`repo_status`, `repo_diff`, `repo_log`, `repo_show`, `repo_list_branches`,
 `repo_create_branch`, `repo_add`, `repo_reset`, `repo_restore`, `repo_commit`)

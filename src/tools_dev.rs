@@ -240,7 +240,7 @@ pub(crate) fn tool_definition() -> Option<Value> {
     let description = format!(
         "Run a predefined development command for this workspace. Each action runs a fixed \
          argv configured by the user; there is no shell and no extra options. Available: {}. \
-         Optionally set `post_process` to filter the output with text_inspect, grep_search, \
+         Optionally set `post_process` to filter the output with text_inspect, search_text, \
          or json_query.",
         labeled.join(", ")
     );
@@ -267,7 +267,7 @@ pub(crate) fn tool_definition() -> Option<Value> {
                         "properties": {
                             "tool": {
                                 "type": "string",
-                                "enum": ["text_inspect", "grep_search", "json_query"]
+                                "enum": ["text_inspect", "search_text", "json_query"]
                             },
                             "stream": {
                                 "type": "string",
@@ -292,7 +292,7 @@ pub(crate) fn tool_definition() -> Option<Value> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PostTool {
     TextInspect,
-    GrepSearch,
+    SearchText,
     JsonQuery,
 }
 
@@ -300,7 +300,7 @@ impl PostTool {
     fn as_str(self) -> &'static str {
         match self {
             PostTool::TextInspect => "text_inspect",
-            PostTool::GrepSearch => "grep_search",
+            PostTool::SearchText => "search_text",
             PostTool::JsonQuery => "json_query",
         }
     }
@@ -310,7 +310,7 @@ impl PostTool {
         match self {
             PostTool::TextInspect => &["path", "input", "input_from", "pipe_id", "null_input"],
             PostTool::JsonQuery => &["path", "input", "input_from", "pipe_id", "null_input"],
-            PostTool::GrepSearch => &[
+            PostTool::SearchText => &[
                 "path",
                 "input",
                 "input_from",
@@ -327,7 +327,8 @@ impl PostTool {
     fn required(self) -> &'static str {
         match self {
             PostTool::TextInspect => "mode",
-            PostTool::GrepSearch | PostTool::JsonQuery => "query",
+            PostTool::SearchText => "pattern",
+            PostTool::JsonQuery => "query",
         }
     }
 }
@@ -351,7 +352,7 @@ impl PostProcess {
             .ok_or_else(|| anyhow!("[INVALID_ARGUMENTS] 'post_process' must be an object."))?;
         let tool = match object.get("tool").and_then(Value::as_str) {
             Some("text_inspect") => PostTool::TextInspect,
-            Some("grep_search") => PostTool::GrepSearch,
+            Some("search_text") => PostTool::SearchText,
             Some("json_query") => PostTool::JsonQuery,
             Some(other) => {
                 return Err(anyhow!(
@@ -609,7 +610,7 @@ async fn run_post(post: &PostProcess, input: &str) -> Result<Value> {
     let args = Value::Object(args);
     match post.tool {
         PostTool::TextInspect => crate::tools_inspect::execute_text_inspect(&args).await,
-        PostTool::GrepSearch => crate::tools_search::execute_grep_search(&args).await,
+        PostTool::SearchText => crate::tools_search::execute_search_text(&args).await,
         PostTool::JsonQuery => crate::tools_json::execute_json_query(&args).await,
     }
 }

@@ -56,7 +56,7 @@ fn basic_match_has_full_schema() {
     fs::write(dir.join("a.txt"), "alpha beta\n").unwrap();
     fs::write(dir.join("b.txt"), "gamma\n").unwrap();
 
-    let res = search(json!({ "query": "alpha", "path": dir.to_str().unwrap() }));
+    let res = search(json!({ "pattern": "alpha", "path": dir.to_str().unwrap() }));
     let matches = res["matches"].as_array().unwrap();
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0]["line"], 1);
@@ -86,7 +86,7 @@ fn files_with_matches_lists_sorted_paths() {
     fs::write(dir.join("c.txt"), "other\n").unwrap();
 
     let res = search(json!({
-        "query": "needle",
+        "pattern": "needle",
         "path": dir.to_str().unwrap(),
         "files_with_matches": true
     }));
@@ -111,7 +111,7 @@ fn context_lines_have_stable_shape() {
     fs::write(dir.join("a.txt"), "one\ntwo\nneedle\nfour\nfive\n").unwrap();
 
     let res = search(json!({
-        "query": "needle",
+        "pattern": "needle",
         "path": dir.to_str().unwrap(),
         "context": 1
     }));
@@ -140,12 +140,12 @@ fn include_and_exclude_globs() {
     let path = dir.to_str().unwrap();
 
     // Include by path glob.
-    let res = search(json!({ "query": "needle", "path": path, "include": ["**/*.rs"] }));
+    let res = search(json!({ "pattern": "needle", "path": path, "include": ["**/*.rs"] }));
     assert_eq!(texts(&res).len(), 2);
 
     // Exclude wins over include.
     let res = search(json!({
-        "query": "needle",
+        "pattern": "needle",
         "path": path,
         "include": ["**/*.rs"],
         "exclude": ["**/src/**"]
@@ -160,7 +160,7 @@ fn include_and_exclude_globs() {
     assert!(paths[0].ends_with("other/c.rs"));
 
     // A slashless pattern matches the basename.
-    let res = search(json!({ "query": "needle", "path": path, "include": ["*.txt"] }));
+    let res = search(json!({ "pattern": "needle", "path": path, "include": ["*.txt"] }));
     assert_eq!(texts(&res).len(), 1);
 
     fs::remove_dir_all(dir).ok();
@@ -171,11 +171,11 @@ fn fixed_strings_are_literal() {
     let dir = temp_dir("fixed");
     fs::write(dir.join("a.txt"), "a.b\naXb\n").unwrap();
 
-    let regex = search(json!({ "query": "a.b", "path": dir.to_str().unwrap() }));
+    let regex = search(json!({ "pattern": "a.b", "path": dir.to_str().unwrap() }));
     assert_eq!(texts(&regex).len(), 2);
 
     let fixed = search(json!({
-        "query": "a.b",
+        "pattern": "a.b",
         "path": dir.to_str().unwrap(),
         "fixed_strings": true
     }));
@@ -191,12 +191,12 @@ fn case_sensitivity_toggles() {
     let path = dir.to_str().unwrap();
 
     assert_eq!(
-        texts(&search(json!({ "query": "foo", "path": path }))).len(),
+        texts(&search(json!({ "pattern": "foo", "path": path }))).len(),
         1
     );
     assert_eq!(
         texts(&search(
-            json!({ "query": "foo", "path": path, "case_sensitive": false })
+            json!({ "pattern": "foo", "path": path, "case_sensitive": false })
         ))
         .len(),
         2
@@ -211,7 +211,7 @@ fn invert_returns_non_matching_lines() {
     fs::write(dir.join("a.txt"), "keep\nskip\n").unwrap();
 
     let res = search(json!({
-        "query": "skip",
+        "pattern": "skip",
         "path": dir.to_str().unwrap(),
         "invert": true
     }));
@@ -225,7 +225,7 @@ fn line_endings_are_normalized() {
     let dir = temp_dir("eol");
     fs::write(dir.join("a.txt"), "a\r\nb\r\nc").unwrap();
 
-    let res = search(json!({ "query": "^.", "path": dir.to_str().unwrap() }));
+    let res = search(json!({ "pattern": "^.", "path": dir.to_str().unwrap() }));
     let matches = res["matches"].as_array().unwrap();
     let lines: Vec<(u64, &str)> = matches
         .iter()
@@ -241,7 +241,7 @@ fn invalid_utf8_text_is_lossy() {
     let dir = temp_dir("lossy");
     fs::write(dir.join("a.txt"), b"bad\xff\n").unwrap();
 
-    let res = search(json!({ "query": "bad", "path": dir.to_str().unwrap() }));
+    let res = search(json!({ "pattern": "bad", "path": dir.to_str().unwrap() }));
     let m = &res["matches"][0];
     assert_eq!(m["text_lossy"], true);
     assert!(m["text"].as_str().unwrap().starts_with("bad"));
@@ -258,7 +258,7 @@ fn invalid_utf8_paths_are_skipped() {
     let name = std::ffi::OsStr::from_bytes(b"bad\xff.txt");
     fs::write(dir.join(name), "needle\n").unwrap();
 
-    let res = search(json!({ "query": "needle", "path": dir.to_str().unwrap() }));
+    let res = search(json!({ "pattern": "needle", "path": dir.to_str().unwrap() }));
     assert_eq!(res["matches"].as_array().unwrap().len(), 0);
     assert_eq!(res["skipped_non_utf8_paths"], 1);
 
@@ -272,7 +272,7 @@ fn offset_and_limit_paginate() {
     fs::write(dir.join("a.txt"), body).unwrap();
     let path = dir.to_str().unwrap();
 
-    let page = search(json!({ "query": "^line", "path": path, "limit": 2, "offset": 2 }));
+    let page = search(json!({ "pattern": "^line", "path": path, "limit": 2, "offset": 2 }));
     assert_eq!(texts(&page), vec!["line3", "line4"]);
     assert_eq!(page["total_matches"], 2);
     assert_eq!(page["next_offset"], 4);
@@ -285,12 +285,12 @@ fn offset_and_limit_paginate() {
             .any(|r| r == "match_limit")
     );
 
-    let last = search(json!({ "query": "^line", "path": path, "limit": 2, "offset": 4 }));
+    let last = search(json!({ "pattern": "^line", "path": path, "limit": 2, "offset": 4 }));
     assert_eq!(texts(&last), vec!["line5"]);
     assert_eq!(last["truncated"], false);
     assert!(last.get("next_offset").is_none());
 
-    let beyond = search(json!({ "query": "^line", "path": path, "offset": 100 }));
+    let beyond = search(json!({ "pattern": "^line", "path": path, "offset": 100 }));
     assert_eq!(beyond["total_matches"], 0);
     assert_eq!(beyond["truncated"], false);
     assert!(beyond.get("next_offset").is_none());
@@ -305,7 +305,7 @@ fn output_limit_trims_the_page() {
     fs::write(dir.join("a.txt"), body).unwrap();
 
     let res = run(
-        request(json!({ "query": "needle", "path": dir.to_str().unwrap() })),
+        request(json!({ "pattern": "needle", "path": dir.to_str().unwrap() })),
         None,
         800,
     )
@@ -329,7 +329,7 @@ fn binary_files_are_skipped_with_hint() {
     let dir = temp_dir("binary");
     fs::write(dir.join("a.txt"), b"needle\x00\n").unwrap();
 
-    let res = search(json!({ "query": "needle", "path": dir.to_str().unwrap() }));
+    let res = search(json!({ "pattern": "needle", "path": dir.to_str().unwrap() }));
     assert_eq!(res["matches"].as_array().unwrap().len(), 0);
     assert_eq!(res["skipped_binary_files"], 1);
     assert!(res["hint"].as_str().unwrap().contains("binary"));
@@ -340,14 +340,14 @@ fn binary_files_are_skipped_with_hint() {
 #[test]
 fn invalid_arguments_are_rejected() {
     for args in [
-        json!({ "query": "x", "limit": 0 }),
-        json!({ "query": "x", "limit": 1001 }),
-        json!({ "query": "x", "offset": 10_001 }),
-        json!({ "query": "x", "context": 11 }),
-        json!({ "query": "x", "include": ["["] }),
-        json!({ "query": "x", "files_with_matches": "yes" }),
-        json!({ "query": "x", "path": "" }),
-        json!({ "query": 1 }),
+        json!({ "pattern": "x", "limit": 0 }),
+        json!({ "pattern": "x", "limit": 1001 }),
+        json!({ "pattern": "x", "offset": 10_001 }),
+        json!({ "pattern": "x", "context": 11 }),
+        json!({ "pattern": "x", "include": ["["] }),
+        json!({ "pattern": "x", "files_with_matches": "yes" }),
+        json!({ "pattern": "x", "path": "" }),
+        json!({ "pattern": 1 }),
     ] {
         let err = parse_err(args);
         assert!(
@@ -358,17 +358,20 @@ fn invalid_arguments_are_rejected() {
 }
 
 #[test]
-fn invalid_queries_are_rejected() {
+fn invalid_patterns_are_rejected() {
     for q in ["", "(?s)", "a\\nb", "(?=x)"] {
-        let err = parse_err(json!({ "query": q }));
-        assert!(err.contains("[INVALID_QUERY]"), "{q:?}: {err}");
-        assert!(!err.contains(q) || q.is_empty(), "must not echo the query");
+        let err = parse_err(json!({ "pattern": q }));
+        assert!(err.contains("[INVALID_PATTERN]"), "{q:?}: {err}");
+        assert!(
+            !err.contains(q) || q.is_empty(),
+            "must not echo the pattern"
+        );
     }
 }
 
 #[test]
 fn dot_git_is_rejected() {
-    let err = run(request(json!({ "query": "x", "path": ".git" })), None, 0)
+    let err = run(request(json!({ "pattern": "x", "path": ".git" })), None, 0)
         .unwrap_err()
         .to_string();
     assert!(err.contains("[SECURITY_VIOLATION]"), "{err}");
@@ -380,4 +383,245 @@ fn search_module_spawns_no_process() {
     for needle in ["Command::new", "run_captured", "std::process"] {
         assert!(!src.contains(needle), "search must not use {needle}");
     }
+}
+
+fn replace(args: Value) -> Value {
+    let request = ReplaceRequest::parse(&args).unwrap();
+    run_replace(request, None, 0).unwrap()
+}
+
+fn replace_err(args: Value) -> String {
+    match ReplaceRequest::parse(&args) {
+        Err(e) => e.to_string(),
+        Ok(request) => match run_replace(request, None, 0) {
+            Ok(_) => panic!("expected an error"),
+            Err(e) => e.to_string(),
+        },
+    }
+}
+
+#[test]
+fn replace_rewrites_every_match() {
+    let dir = temp_dir("replace_basic");
+    let file = dir.join("a.rs");
+    fs::write(&file, "let old_name = 1;\nlet x = old_name;\n").unwrap();
+
+    let res = replace(json!({
+        "pattern": "old_name",
+        "replacement": "new_name",
+        "path": dir.to_str().unwrap()
+    }));
+    assert_eq!(res["files_changed"], 1);
+    assert_eq!(res["replacements"], 2);
+    assert_eq!(res["dry_run"], false);
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "let new_name = 1;\nlet x = new_name;\n"
+    );
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn replace_dry_run_writes_nothing() {
+    let dir = temp_dir("replace_dry");
+    let file = dir.join("a.txt");
+    fs::write(&file, "alpha alpha\n").unwrap();
+
+    let res = replace(json!({
+        "pattern": "alpha",
+        "replacement": "beta",
+        "path": dir.to_str().unwrap(),
+        "dry_run": true
+    }));
+    assert_eq!(res["dry_run"], true);
+    assert_eq!(res["replacements"], 2);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "alpha alpha\n");
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn replace_keeps_line_endings_and_can_insert_lines() {
+    let dir = temp_dir("replace_crlf");
+    let file = dir.join("a.txt");
+    fs::write(&file, b"one\r\ntwo\r\n").unwrap();
+
+    replace(json!({
+        "pattern": "two",
+        "replacement": "TWO\nthree",
+        "path": file.to_str().unwrap()
+    }));
+    assert_eq!(fs::read(&file).unwrap(), b"one\r\nTWO\nthree\r\n");
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn replace_fixed_strings_keeps_dollar_literal() {
+    let dir = temp_dir("replace_literal");
+    let file = dir.join("a.txt");
+    fs::write(&file, "cost\n").unwrap();
+
+    replace(json!({
+        "pattern": "cost",
+        "replacement": "$HOME",
+        "fixed_strings": true,
+        "path": file.to_str().unwrap()
+    }));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "$HOME\n");
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn replace_expands_capture_groups_and_rejects_unknown_ones() {
+    let dir = temp_dir("replace_groups");
+    let file = dir.join("a.txt");
+    fs::write(&file, "ab\n").unwrap();
+
+    replace(json!({
+        "pattern": "(a)(b)",
+        "replacement": "$2$1",
+        "path": file.to_str().unwrap()
+    }));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "ba\n");
+
+    // `$1` with no group would expand to an empty string.
+    let err = replace_err(json!({ "pattern": "a+", "replacement": "$1" }));
+    assert!(err.contains("[INVALID_ARGUMENTS]"), "{err}");
+    let err = replace_err(json!({ "pattern": "a", "replacement": "cost $HOME" }));
+    assert!(err.contains("[INVALID_ARGUMENTS]"), "{err}");
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn replace_anchors_match_each_line() {
+    let dir = temp_dir("replace_anchor");
+    let file = dir.join("a.txt");
+    fs::write(&file, "foo\r\nbar\r\n").unwrap();
+
+    // `search_text` sees two lines; `^foo$` must match the first on both LF
+    // and CRLF files, exactly like the search view.
+    let res = replace(json!({
+        "pattern": "^foo$",
+        "replacement": "baz",
+        "path": file.to_str().unwrap()
+    }));
+    assert_eq!(res["replacements"], 1);
+    assert_eq!(fs::read(&file).unwrap(), b"baz\r\nbar\r\n");
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn replace_expands_the_whole_match_as_dollar_zero() {
+    let dir = temp_dir("replace_zero");
+    let file = dir.join("a.txt");
+    fs::write(&file, "id=42\n").unwrap();
+
+    // Group 0 is the whole match, so `$0` / `${0}` are valid without any group.
+    replace(json!({
+        "pattern": "\\d+",
+        "replacement": "<$0|${0}>",
+        "path": file.to_str().unwrap()
+    }));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "id=<42|42>\n");
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn replace_skips_binary_files() {
+    let dir = temp_dir("replace_binary");
+    let file = dir.join("a.bin");
+    fs::write(&file, b"needle\x00\n").unwrap();
+
+    let res = replace(json!({
+        "pattern": "needle",
+        "replacement": "x",
+        "path": dir.to_str().unwrap()
+    }));
+    assert_eq!(res["files_changed"], 0);
+    assert_eq!(res["skipped_binary_files"], 1);
+    assert_eq!(fs::read(&file).unwrap(), b"needle\x00\n");
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn replace_refuses_to_write_past_the_hit_limit() {
+    let dir = temp_dir("replace_limit");
+    let file = dir.join("big.txt");
+    let content = "needle\n".repeat(MAX_REPLACE_HITS + 1);
+    fs::write(&file, &content).unwrap();
+
+    let err = replace_err(json!({
+        "pattern": "needle",
+        "replacement": "x",
+        "path": file.to_str().unwrap()
+    }));
+    assert!(err.contains("[INVALID_ARGUMENTS]"), "{err}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), content);
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn replace_rejects_search_only_arguments() {
+    for args in [
+        json!({ "pattern": "a", "replacement": "b", "limit": 1 }),
+        json!({ "pattern": "a", "replacement": "b", "offset": 0 }),
+        json!({ "pattern": "a", "replacement": "b", "context": 1 }),
+        json!({ "pattern": "a", "replacement": "b", "invert": true }),
+        json!({ "pattern": "a", "replacement": "b", "input": "a" }),
+        json!({ "pattern": "a" }),
+        json!({ "pattern": "", "replacement": "b" }),
+        json!({ "pattern": "(?s)a", "replacement": "b" }),
+    ] {
+        let err = replace_err(args);
+        assert!(
+            err.contains("[INVALID_ARGUMENTS]")
+                || err.contains("[INVALID_PATTERN]")
+                || err.contains("[MISSING_PARAMETER]"),
+            "{err}"
+        );
+    }
+}
+
+/// The old `query` key must fail loudly instead of rewriting nothing.
+#[test]
+fn both_text_tools_reject_the_old_query_key() {
+    let err = parse_err(json!({ "query": "x" }));
+    assert!(err.contains("[MISSING_PARAMETER]"), "{err}");
+
+    let err = replace_err(json!({ "query": "x", "replacement": "y" }));
+    assert!(err.contains("[MISSING_PARAMETER]"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn replace_keeps_file_mode_and_skips_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = temp_dir("replace_mode");
+    let file = dir.join("run.sh");
+    fs::write(&file, "echo needle\n").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    let link = dir.join("link.sh");
+    symlink(&file, &link).unwrap();
+
+    replace(json!({
+        "pattern": "needle",
+        "replacement": "stone",
+        "path": dir.to_str().unwrap()
+    }));
+
+    let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755, "mode must survive the rewrite");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "echo stone\n");
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+
+    fs::remove_dir_all(dir).ok();
 }

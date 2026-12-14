@@ -121,7 +121,8 @@ fn is_tool_enabled_all_tools_when_unset() {
         "read_file",
         "write_file",
         "str_replace_editor",
-        "grep_search",
+        "search_text",
+        "replace_text",
         "fetch_web",
         "data_search",
         "data_schema",
@@ -235,15 +236,14 @@ fn system_message_full_when_all_enabled() {
             .contains("## 2. Tools (your interface to the workspace and the outside world)")
     );
     assert!(!msg.content.contains("## 2-1. Command Execution"));
-    assert!(
-        msg.content
-            .contains("## 2-2. File Operations (read_file, str_replace_editor, write_file)")
-    );
+    assert!(msg.content.contains(
+        "## 2-2. File Operations (read_file, str_replace_editor, replace_text, write_file)"
+    ));
     assert!(
         msg.content
             .contains("- str_replace_editor: Replace one exact string block; prefer it over write_file for partial edits.")
     );
-    assert!(msg.content.contains("## 2-3. Information Retrieval (list_directory, grep_search, json_query, text_inspect, stat_file, diff_files, fetch_web, data_search, data_schema"));
+    assert!(msg.content.contains("## 2-3. Information Retrieval (list_directory, search_text, json_query, text_inspect, stat_file, diff_files, fetch_web, data_search, data_schema"));
     #[cfg(feature = "kb")]
     {
         assert!(
@@ -272,7 +272,7 @@ fn system_message_omits_disabled_tools() {
     let config = cfg(vec![
         ToolName::ReadFile,
         ToolName::ListDirectory,
-        ToolName::GrepSearch,
+        ToolName::SearchText,
     ]);
     let msg = system_message(&config);
     assert!(msg.content.contains("## 1. Workspace Context"));
@@ -280,7 +280,7 @@ fn system_message_omits_disabled_tools() {
     assert!(msg.content.contains("## 2-2. File Operations (read_file)"));
     assert!(
         msg.content
-            .contains("## 2-3. Information Retrieval (list_directory, grep_search)")
+            .contains("## 2-3. Information Retrieval (list_directory, search_text)")
     );
     assert!(msg.content.contains("## 3. Response Style"));
     assert!(!msg.content.contains("## 2-1."));

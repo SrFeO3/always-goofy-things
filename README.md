@@ -61,9 +61,9 @@ Options can be set via environment variables or command-line flags (flags take p
 | `--max-reasoning-llm-errors <NUM>` | `MAX_REASONING_LLM_ERRORS` | Retry transient LLM connection/API errors with exponential backoff (1s -> 30s); stop after N consecutive failures (`0` = unlimited). | `5` |
 | `--max-reasoning-turns <NUM>` | `MAX_REASONING_TURNS` | Max LLM calls per user message (`0` = unlimited). | `30` |
 | `--max-replan-attempts <NUM>` | `MAX_REPLAN_ATTEMPTS` | Todo mode 2: stop after N consecutive replan rounds without reducing unchecked tasks (`0` = unlimited). | `3` |
-| `--max-tool-result-bytes <NUM>` | `MAX_TOOL_RESULT_BYTES` | Maximum bytes per tool result (`read_file` content, `grep_search` output, `json_query` values, `text_inspect` head/tail/sort/uniq pages, `stat_file` entries, `diff_files` patches; `execute_bash` per stream: stdout/stderr each; git patches/bodies; `0` = unlimited). Most excess output keeps the tail; git patches, `diff_files` patches, `json_query`, `stat_file` entries, and `text_inspect` head/sort/uniq pages keep the head. `read_file` text is capped at a line boundary and larger non-text reads are rejected. `mini_python_interpreter` applies it to stdout+stderr combined. | `131072` |
+| `--max-tool-result-bytes <NUM>` | `MAX_TOOL_RESULT_BYTES` | Maximum bytes per tool result (`read_file` content, `search_text`/`replace_text` output, `json_query` values, `text_inspect` head/tail/sort/uniq pages, `stat_file` entries, `diff_files` patches; `execute_bash` per stream: stdout/stderr each; git patches/bodies; `0` = unlimited). Most excess output keeps the tail; git patches, `diff_files` patches, `json_query`, `stat_file` entries, and `text_inspect` head/sort/uniq pages keep the head. `read_file` text is capped at a line boundary and larger non-text reads are rejected. `mini_python_interpreter` applies it to stdout+stderr combined. | `131072` |
 | `--max-bash-output-bytes <NUM>` | `MAX_BASH_OUTPUT_BYTES` | Maximum visible bytes per stream (stdout/stderr each) returned by `execute_bash` (`0` = unlimited). Excess keeps the tail and is marked truncated. Capture is still bounded by `--max-tool-result-bytes`. | `4096` |
-| `--tool-timeout-secs <NUM>` | `TOOL_TIMEOUT_SECS` | Wall-clock timeout in seconds for `execute_bash` / `grep_search` (`0` = unlimited). `json_query` is additionally bounded by its child CPU limit (min of 10s and this value). | `30` |
+| `--tool-timeout-secs <NUM>` | `TOOL_TIMEOUT_SECS` | Wall-clock timeout in seconds for `execute_bash` / `search_text` (`0` = unlimited). `json_query` is additionally bounded by its child CPU limit (min of 10s and this value). | `30` |
 | `-R, --tool-result-format <FORMAT>` | `TOOL_RESULT_FORMAT` | How tool results are structured when sent to the LLM. | `json_string` |
 | `--only-tools <NAMES>` | `ONLY_TOOLS` | Only these AI tools are enabled (comma-separated or repeated). Unset = all tools. Disabled tools are hidden from the LLM and refuse to execute. | (all) |
 | `-v, --verbose-level <LEVEL>` | `VERBOSE_LEVEL` | LLM API traffic verbosity (`0`-`4`). | `1` |
@@ -79,7 +79,7 @@ Options can be set via environment variables or command-line flags (flags take p
 
 | CLI Flag | Env Var | Description | Default |
 | :--- | :--- | :--- | :--- |
-| `--unsafe-grant-file <MASK>` | `AGT_GRANT_FILE` | Grant for `list_directory`, `read_file`, `write_file`, `str_replace_editor`, `grep_search`, `json_query`, `text_inspect`, `stat_file`, `diff_files`, `calc`. | `rwx` |
+| `--unsafe-grant-file <MASK>` | `AGT_GRANT_FILE` | Grant for `list_directory`, `read_file`, `write_file`, `str_replace_editor`, `replace_text`, `search_text`, `json_query`, `text_inspect`, `stat_file`, `diff_files`, `calc`. | `rwx` |
 | `--unsafe-grant-net <MASK>` | `AGT_GRANT_NET` | Grant for `fetch_web` (network reads). | `r--` |
 | `--unsafe-grant-data <MASK>` | `AGT_GRANT_DATA` | Grant for `data_search` / `data_schema` (read-only). | `r--` |
 | `--unsafe-grant-kb <MASK>` | `AGT_GRANT_KB` | Grant for `kb_search`, `kb_schema`, `kb_read`, `kb_insert`, `kb_update`. | `rw-` |
@@ -120,7 +120,7 @@ cargo run -- --unsafe-grant-dev rust:R-X
 the config file; the optional `:MASK` (default `rwx`) uses `x` to decide whether each call
 asks or runs automatically. The argv is fixed, so there is no shell, no extra options, and
 no globbing: the LLM only picks an `action` (plus a `target` for actions declared with
-`{target}`). `post_process` filters one output stream with `text_inspect`, `grep_search`,
+`{target}`). `post_process` filters one output stream with `text_inspect`, `search_text`,
 or `json_query`.
 
 ```toml
@@ -152,7 +152,7 @@ url = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 [ui]
 verbose-level = 2
 [tools]
-only-tools = ["read_file", "grep_search"]
+only-tools = ["read_file", "search_text"]
 ```
 
 Secrets, the `--unsafe-grant-*` settings and per-run options (`-w`, `-o`, `--session-label`) cannot be stored there. Unknown keys and tables are warned about (except `[dev_commands.*]`); invalid values abort startup.
@@ -189,7 +189,7 @@ Restricts which AI tools the LLM can use. When unset, all tools are enabled. Whe
 
 | Grant family | Tool names |
 | :-- | :-- |
-| `file` | `list_directory`, `read_file`, `write_file`, `str_replace_editor`, `grep_search`, `json_query`, `text_inspect`, `stat_file`, `diff_files`, `calc` |
+| `file` | `list_directory`, `read_file`, `write_file`, `str_replace_editor`, `replace_text`, `search_text`, `json_query`, `text_inspect`, `stat_file`, `diff_files`, `calc` |
 | `net` | `fetch_web` |
 | `data` | `data_search`, `data_schema` |
 | `kb` | `kb_search`, `kb_schema`, `kb_read`, `kb_insert`, `kb_update` |
@@ -202,7 +202,7 @@ The `repo_*` tools are only available when the working directory is inside a git
 
 ```bash
 # Read-only exploration session
-cargo run -- --only-tools read_file,list_directory,grep_search
+cargo run -- --only-tools read_file,list_directory,search_text
 ```
 
 - `data_search` / `data_schema` additionally require `--db-type`.

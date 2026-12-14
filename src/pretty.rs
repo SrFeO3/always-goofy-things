@@ -19,8 +19,12 @@
 //!     - Preview: Show a modern, single-pane red/green code diff for user confirmation (multi-line), on preview error, show full `old_string` and `new_string` with error message.
 //!     - Success: Modification summary with changed line numbers and match stage label (1 line)
 //!     - Error: Error reason (1 line)
-//! - `grep_search`: Search for text patterns across files in the workspace.
-//!     - Preview: Show the query, path, and `[files only]` mode (1 line)
+//! - `replace_text`: Replace every regex match across workspace files.
+//!     - Preview: Show the pattern, replacement, scope, and `[dry run]` (1 line)
+//!     - Success: Changed files with counts and a total (multi-line)
+//!     - Error: Error reason (1 line)
+//! - `search_text`: Search for text patterns across files in the workspace.
+//!     - Preview: Show the pattern, path, and `[files only]` mode (1 line)
 //!     - Success: Minimal, `grep`-like terminal output; adds `, truncated` and a hint when capped (multi-line)
 //!     - Error: Error reason (1 line)
 //! - `list_directory`: List the contents of a directory to explore the project structure.
@@ -603,7 +607,7 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
                 }
             }
         }
-        "grep_search" => {
+        "search_text" => {
             let truncated = obj
                 .get("truncated")
                 .and_then(|v| v.as_bool())
@@ -643,6 +647,60 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
                     if total != 1 { "es" } else { "" },
                     truncated_suffix
                 );
+            }
+            if let Some(hint) = obj.get("hint").and_then(|v| v.as_str()) {
+                println!("({})", hint);
+            }
+        }
+        "replace_text" => {
+            let changed = obj
+                .get("files_changed")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let replacements = obj
+                .get("replacements")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if let Some(files) = obj.get("files").and_then(|v| v.as_array()) {
+                for file in files {
+                    let path = file.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+                    let hits = file
+                        .get("replacements")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    println!(" - {} ({})", path, hits);
+                }
+            }
+            let suffix = if obj
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                " (dry run)"
+            } else {
+                ""
+            };
+            println!(
+                "[{} {} in {} {}{}]",
+                replacements,
+                if replacements == 1 {
+                    "replacement"
+                } else {
+                    "replacements"
+                },
+                changed,
+                if changed == 1 { "file" } else { "files" },
+                suffix
+            );
+            for error in obj
+                .get("errors")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+            {
+                let path = error.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+                let message = error.get("error").and_then(|v| v.as_str()).unwrap_or("");
+                println!("{}! {}: {}{}", C_RED, path, message, RESET);
             }
             if let Some(hint) = obj.get("hint").and_then(|v| v.as_str()) {
                 println!("({})", hint);
@@ -1188,6 +1246,26 @@ pub fn pretty_print_broken_tool_call(
     println!("\x1b[91m----------------------------------------------\x1b[0m\n");
 }
 
+/// One-line value for the approval preview: control characters are escaped and
+/// long text is cut, so an unvalidated argument stays on one terminal line.
+fn short_one_line(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+        if out.chars().count() >= 60 {
+            out.push_str("...");
+            break;
+        }
+    }
+    out
+}
+
 /// One-line summary of `list_directory` scope for the approval preview.
 /// Returns `None` when no scope flag or filter is set. Values come from the
 /// unvalidated LLM call, so names are debug-formatted (no raw control
@@ -1305,12 +1383,45 @@ pub fn pretty_print_command(name: &str, args: &Value) {
             }
             println!("{}", line);
         }
-        "grep_search" => {
-            let query = match args.get("query").and_then(|v| v.as_str()) {
-                Some(q) => q.to_string(),
-                None => return,
+        "replace_text" => {
+            let Some(pattern) = args.get("pattern").and_then(|v| v.as_str()) else {
+                return;
             };
-            let mut line = format!("-- Grep: {}{}{}", C_YELLOW, query, RESET);
+            let replacement = args
+                .get("replacement")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let mut line = format!(
+                "-- Replace: {}{}{} -> {}{}{}",
+                C_YELLOW,
+                short_one_line(pattern),
+                RESET,
+                C_YELLOW,
+                short_one_line(replacement),
+                RESET
+            );
+            if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+                line.push_str(&format!(" (in {}{}{})", C_YELLOW, path, RESET));
+            }
+            if args
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                line.push_str(" [dry run]");
+            }
+            println!("{}", line);
+        }
+        "search_text" => {
+            let Some(pattern) = args.get("pattern").and_then(|v| v.as_str()) else {
+                return;
+            };
+            let mut line = format!(
+                "-- Search: {}{}{}",
+                C_YELLOW,
+                short_one_line(pattern),
+                RESET
+            );
             if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
                 line.push_str(&format!(" (in {}{}{})", C_YELLOW, path, RESET));
             }

@@ -3,7 +3,7 @@
 //! Runs in-process (no shell, PATH, or child process) over a workspace file or
 //! inline input and returns structured JSON: head/tail/sort/uniq lines,
 //! line/word/byte/char counts, or md5/sha256 digests. Line rendering is shared
-//! with `grep_search` through [`crate::tools_text`].
+//! with `search_text` through [`crate::tools_text`].
 
 use std::fs;
 use std::io::Read;

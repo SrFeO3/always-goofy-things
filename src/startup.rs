@@ -421,7 +421,7 @@ pub struct Config {
     pub max_replan_attempts: u32,
 
     /// Maximum bytes per tool result (read_file content, execute_bash /
-    /// grep_search output, mini_python stdout+stderr). Excess keeps the tail;
+    /// search_text output, mini_python stdout+stderr). Excess keeps the tail;
     /// read_file text is capped at a line boundary and larger non-text reads
     /// are rejected (0 = unlimited).
     #[arg(
@@ -438,7 +438,7 @@ pub struct Config {
     #[arg(long, env = "MAX_BASH_OUTPUT_BYTES", default_value_t = 4096)]
     pub max_bash_output_bytes: usize,
 
-    /// Wall-clock timeout in seconds for execute_bash / grep_search (0 = unlimited).
+    /// Wall-clock timeout in seconds for execute_bash / search_text (0 = unlimited).
     #[arg(long, env = "TOOL_TIMEOUT_SECS", default_value_t = 30)]
     pub tool_timeout_secs: u64,
 
@@ -627,6 +627,12 @@ fn base_system_sections(
             "- str_replace_editor: Replace one exact string block; prefer it over write_file for partial edits. old_string must match the file exactly, including whitespace and indentation.",
         );
     }
+    if is_enabled("replace_text") {
+        file_names.push("replace_text");
+        file_lines.push(
+            "- replace_text: Replace every regex match across files (like `sed -i`, but one line at a time). Use it for mechanical edits in many files or for all occurrences in one file; use dry_run first when unsure.",
+        );
+    }
     if is_enabled("write_file") {
         file_names.push("write_file");
         file_lines.push(
@@ -649,10 +655,10 @@ fn base_system_sections(
             "- list_directory: List files and directories (optionally recursive) to explore the project structure. Prefer file_name_ends_with / file_name_contains over a full recursive dump when looking for a file by name.",
         );
     }
-    if is_enabled("grep_search") {
-        retrieval_names.push("grep_search");
+    if is_enabled("search_text") {
+        retrieval_names.push("search_text");
         retrieval_lines.push(
-            "- grep_search: Search workspace files with a Rust regex; respects .gitignore, skips .git/hidden/binary, and supports include/exclude globs, context lines, case_sensitive, fixed_strings, invert, and limit/offset paging.",
+            "- search_text: Search workspace files with a Rust regex; respects .gitignore, skips .git/hidden/binary, and supports include/exclude globs, context lines, case_sensitive, fixed_strings, invert, and limit/offset paging.",
         );
     }
     if is_enabled("json_query") {
@@ -853,7 +859,7 @@ pub fn system_message_kb_extract(config: &Config) -> crate::model::Message {
 pub(crate) const TODO_PLANNER_TOOLS: &[&str] = &[
     "list_directory",
     "read_file",
-    "grep_search",
+    "search_text",
     "json_query",
     "text_inspect",
     "stat_file",
@@ -876,7 +882,8 @@ pub(crate) const TODO_EXEC_TOOLS: &[&str] = &[
     "read_file",
     "write_file",
     "str_replace_editor",
-    "grep_search",
+    "replace_text",
+    "search_text",
     "json_query",
     "text_inspect",
     "stat_file",

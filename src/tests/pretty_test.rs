@@ -195,25 +195,25 @@ fn test_pretty_print_result_write_file_error() {
 }
 
 #[test]
-fn test_pretty_print_result_grep_files_mode() {
+fn test_pretty_print_result_search_files_mode() {
     let result = serde_json::json!({
         "files": ["src/a.rs", "src/b.rs"],
         "total_files": 2,
         "truncated": false
     });
     // Must select the files branch instead of printing "0 matches".
-    pretty_print_result("grep_search", &result, None);
+    pretty_print_result("search_text", &result, None);
 
     let empty = serde_json::json!({
         "files": [],
         "total_files": 0,
         "truncated": false
     });
-    pretty_print_result("grep_search", &empty, None);
+    pretty_print_result("search_text", &empty, None);
 }
 
 #[test]
-fn test_pretty_print_result_grep_truncated_hint() {
+fn test_pretty_print_result_search_truncated_hint() {
     let result = serde_json::json!({
         "matches": [{"path": "src/a.rs", "line": 1, "text": "x"}],
         "total_matches": 1,
@@ -222,17 +222,58 @@ fn test_pretty_print_result_grep_truncated_hint() {
         "hint": "Results capped at 1024 bytes; narrow the path or query."
     });
     // The summary and hint must not be dropped when results were cut short.
-    pretty_print_result("grep_search", &result, None);
+    pretty_print_result("search_text", &result, None);
 }
 
 #[test]
-fn test_pretty_print_command_grep_files_only() {
+fn test_pretty_print_command_search_files_only() {
     let args = serde_json::json!({
-        "query": "fn main",
+        "pattern": "fn main",
         "path": "src",
         "files_with_matches": true
     });
-    pretty_print_command("grep_search", &args);
+    pretty_print_command("search_text", &args);
+}
+
+#[test]
+fn test_pretty_print_replace_result_and_command() {
+    let result = serde_json::json!({
+        "dry_run": false,
+        "files_changed": 1,
+        "replacements": 3,
+        "files": [{"path": "src/a.rs", "replacements": 3}],
+        "truncated": false
+    });
+    pretty_print_result("replace_text", &result, None);
+
+    // A partial failure keeps the success summary, so the per-file errors must
+    // be printed as well.
+    let partial = serde_json::json!({
+        "dry_run": false,
+        "files_changed": 1,
+        "replacements": 3,
+        "files": [{"path": "src/a.rs", "replacements": 3}],
+        "errors": [{"path": "src/b.rs", "error": "[FILE_WRITE_FAILED] denied"}],
+        "truncated": false
+    });
+    pretty_print_result("replace_text", &partial, None);
+
+    let args = serde_json::json!({
+        "pattern": "old_name",
+        "replacement": "new_name\n// note",
+        "path": "src",
+        "dry_run": true
+    });
+    pretty_print_command("replace_text", &args);
+}
+
+#[test]
+fn short_one_line_stays_on_one_line() {
+    let text = short_one_line("a\nb\tc").to_string();
+    assert!(!text.contains('\n'));
+    let long = short_one_line(&"x".repeat(200));
+    assert!(long.ends_with("..."), "{long}");
+    assert!(long.chars().count() <= 63, "{long}");
 }
 
 #[test]
@@ -282,9 +323,9 @@ fn test_list_directory_filter_summary() {
 
 #[test]
 fn test_pretty_print_result_tool_failure() {
-    let result = serde_json::json!({ "error": "[GREP_FAILED] search failed." });
+    let result = serde_json::json!({ "error": "[SEARCH_FAILED] search failed." });
     // Must not fall through to a success-shaped "[0 matches]" summary.
-    pretty_print_result("grep_search", &result, None);
+    pretty_print_result("search_text", &result, None);
     pretty_print_result("execute_bash", &result, None);
 }
 

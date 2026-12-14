@@ -1005,7 +1005,8 @@ pub(crate) const ANALYZE_EXEC_TOOLS: &[&str] = &[
     "list_directory",
     "read_file",
     "write_file",
-    "grep_search",
+    "replace_text",
+    "search_text",
     "json_query",
     "text_inspect",
     "stat_file",
@@ -1018,7 +1019,7 @@ pub(crate) const ANALYZE_EXEC_TOOLS: &[&str] = &[
 const ANALYZE_PLANNER_TOOLS: &[&str] = &[
     "list_directory",
     "read_file",
-    "grep_search",
+    "search_text",
     "json_query",
     "text_inspect",
     "stat_file",

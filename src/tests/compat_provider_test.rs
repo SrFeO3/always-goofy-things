@@ -1324,29 +1324,57 @@ fn test_anthropic_block_accumulator_returns_partial_blocks_when_truncated() {
 }
 
 #[test]
-fn test_render_grep_files_as_text() {
+fn test_render_search_files_as_text() {
     let result = json!({
         "files": ["src/a.rs", "src/b.rs"],
         "total_files": 2,
         "truncated": false
     });
     assert_eq!(
-        render_tool_text(&result, "grep_search").unwrap(),
+        render_tool_text(&result, "search_text").unwrap(),
         "src/a.rs\nsrc/b.rs\n\u{2192} 2 files"
     );
 
     let empty = json!({"files": [], "total_files": 0, "truncated": false});
     assert_eq!(
-        render_tool_text(&empty, "grep_search").unwrap(),
+        render_tool_text(&empty, "search_text").unwrap(),
         "No matching files."
     );
 
     let truncated = json!({"files": [], "total_files": 0, "truncated": true});
     assert!(
-        render_tool_text(&truncated, "grep_search")
+        render_tool_text(&truncated, "search_text")
             .unwrap()
             .contains("truncated")
     );
+}
+
+#[test]
+fn test_render_replace_as_text() {
+    let result = json!({
+        "dry_run": false,
+        "files_changed": 2,
+        "replacements": 7,
+        "files": [
+            {"path": "src/a.rs", "replacements": 3},
+            {"path": "src/b.rs", "replacements": 4}
+        ],
+        "truncated": false
+    });
+    assert_eq!(
+        render_tool_text(&result, "replace_text").unwrap(),
+        "src/a.rs (3)\nsrc/b.rs (4)\n\u{2192} 7 replacements in 2 files"
+    );
+
+    let dry = json!({
+        "dry_run": true,
+        "files_changed": 1,
+        "replacements": 2,
+        "files": [{"path": "a.txt", "replacements": 2}],
+        "truncated": false
+    });
+    let text = render_tool_text(&dry, "replace_text").unwrap();
+    assert!(text.contains("dry run"), "{text}");
 }
 
 #[test]

@@ -39,7 +39,7 @@ async fn test_tool_smoke_read_file_and_grep() {
         .filter_map(|d| d["function"]["name"].as_str())
         .collect::<Vec<_>>();
     assert!(names.contains(&"read_file"));
-    assert!(names.contains(&"grep_search"));
+    assert!(names.contains(&"search_text"));
 
     // read_file reads a text file.
     let context = crate::tools::ToolExecutionContext::new(None, None, None, |_| true);
@@ -53,10 +53,10 @@ async fn test_tool_smoke_read_file_and_grep() {
     .unwrap();
     assert!(res.to_string().contains("unique_probe_token_42"));
 
-    // grep_search finds the token in the temp dir.
+    // search_text finds the token in the temp dir.
     let res = crate::tools::execute_tool(
-        "grep_search",
-        &serde_json::json!({ "query": "unique_probe_token_42", "path": dirname }),
+        "search_text",
+        &serde_json::json!({ "pattern": "unique_probe_token_42", "path": dirname }),
         &context,
         None,
     )

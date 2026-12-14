@@ -6,9 +6,6 @@
 
 use crate::grant::Class;
 
-/// Shared byte cap for grep patterns.
-pub(crate) const MAX_GREP_PATTERN_BYTES: usize = 1024;
-
 /// Commands whose primary effect is reading.
 const READ_COMMANDS: &[&str] = &[
     "ls",
