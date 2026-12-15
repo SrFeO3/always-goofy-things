@@ -28,7 +28,7 @@ Images set `HOME=/tmp`, a clean `PS1`, and `HISTCONTROL=ignoreboth`.
 
 ```bash
 export LLM_URL="https://opencode.ai/inference/go/openai/v1/chat/completions"
-export LLM_MODEL="seaglass-alpha-free"
+export LLM_MODEL="muse-ember-1.1-free"
  export LLM_API_KEY="..."   # leading space: kept out of history (HISTCONTROL=ignoreboth)
 ```
 
