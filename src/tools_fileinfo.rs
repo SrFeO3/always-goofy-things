@@ -1,10 +1,10 @@
-//! Read-only file utilities: `stat_file` and `diff_files`.
+//! Tools: `stat_file`, `diff_files`.
 //!
-//! `stat_file` reports lstat metadata (type, size, mode, mtime, symlink target)
-//! and a text/binary/empty hint with a magic-number format guess. `diff_files`
-//! renders a unified diff between two regular files. Both validate every path
-//! with [`resolve_workspace_path`] and never follow or open symlinks, FIFOs, or
-//! devices.
+//! Reports lstat metadata (`stat_file`: type, size, mode, mtime, symlink
+//! target, plus a text/binary/empty hint with a magic-number format guess) and
+//! renders unified diffs (`diff_files`) between two regular files. Both
+//! validate paths with [`resolve_workspace_path`] and never follow or open
+//! symlinks, FIFOs, or devices.
 
 use std::fs;
 use std::io::Read;

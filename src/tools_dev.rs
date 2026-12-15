@@ -1,9 +1,9 @@
-//! Predefined development commands (`execute_dev_command`).
+//! Tools: `execute_dev_command`.
 //!
-//! The argv is fixed by the user; the LLM only picks an `action` (and, for
-//! actions declared with `{target}`, one argument). There is no shell, so no
-//! option, glob, or injection can be added. Actions come from the built-in
-//! presets or the `[dev_commands.<profile>]` tables in `config.toml`.
+//! Runs user-defined development commands with fixed argv; the LLM chooses
+//! only an `action` (and an optional `{target}` argument). No shell, so no
+//! option, glob, or injection can be added. Actions come from built-in presets
+//! or `[dev_commands.<profile>]` in `config.toml`.
 
 use std::sync::OnceLock;
 use std::time::Duration;

@@ -1,11 +1,10 @@
-//! Git tools backed by `gix` (gitoxide).
+//! Tools: `repo_status`, `repo_diff`, `repo_log`, `repo_show`,
+//! `repo_list_branches`, `repo_create_branch`, `repo_add`, `repo_reset`,
+//! `repo_restore`, `repo_commit`.
 //!
-//! Read tools expose status, diff, log, show, and branch listing. Write tools
-//! update only objects, the index, and refs (branch creation, staging,
-//! resetting, unstaging, and committing); the worktree is never modified. The
-//! repository is opened with isolated config/attributes/env permissions and
-//! with external filter and diff drivers disabled, so no helper programs
-//! (clean/smudge/process, textconv, external diff, fsmonitor) are spawned.
+//! Manages local git repositories through `gix` (gitoxide). Write tools update
+//! only objects, the index, and refs; the worktree is never modified. Helper
+//! programs (filters, diff drivers, fsmonitor) are disabled.
 
 use std::fs;
 use std::ops::ControlFlow;

@@ -1,11 +1,9 @@
-//! Sandboxed Python interpreter tool: mini_python_interpreter.
+//! Tools: `mini_python_interpreter`.
 //!
-//! Runs LLM-supplied Python in the in-process Monty interpreter. The sandbox
-//! gets no network, environment, or process authority; its only host
-//! capability is one mount of the workspace root at `/work`, confined by a
-//! directory descriptor so no path can leave it. Time, recursion,
-//! suspensions, memory, and output are bounded per run; a crash or a memory
-//! balloon can still take the host process down.
+//! Runs LLM-supplied Python in the sandboxed in-process Monty interpreter. No
+//! network, environment, or process authority; the only host capability is a
+//! workspace mount at `/work`, bounded in time, recursion, memory, and output.
+//! A crash or memory balloon can still take the host process down.
 
 use std::panic::AssertUnwindSafe;
 use std::path::Path;

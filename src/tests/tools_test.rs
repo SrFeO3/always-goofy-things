@@ -1,11 +1,16 @@
 use super::*;
 use std::fs;
 
-use crate::grant::Mask;
+use regex::Regex;
+use serde_json::json;
 
-fn execute_str_replace(args: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
-    super::execute_str_replace(args)
-}
+use crate::grant::Mask;
+use crate::tools_bash::{cap_bash_stream, execute_bash};
+use crate::tools_fetch::{execute_fetch_web, strip_html_tags};
+use crate::tools_file::{
+    build_fuzzy_mismatch_report, execute_list_directory, execute_read_file, execute_str_replace,
+    execute_write_file, slice_lines_capped,
+};
 
 async fn execute_search_text(args: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
     crate::tools_search::execute_search_text(args).await
@@ -1401,7 +1406,7 @@ fn test_cap_bash_stream_keeps_multibyte_tail() {
     let mut content = "x".repeat(100_000);
     content.push_str(&"─".repeat(100_000));
     let (text, omitted, marked) =
-        super::cap_bash_stream(content, 4096, "[... Output truncated ...]", false);
+        cap_bash_stream(content, 4096, "[... Output truncated ...]", false);
     assert!(marked);
     assert!(omitted > 0);
     assert!(text.len() <= 4096, "got {} bytes", text.len());
@@ -1418,7 +1423,7 @@ fn test_cap_bash_stream_keeps_multibyte_tail() {
 #[test]
 fn test_cap_bash_stream_keeps_tail_within_budget() {
     let marker = "[... Output truncated ...]";
-    let (text, omitted, marked) = super::cap_bash_stream("x".repeat(5000), 100, marker, false);
+    let (text, omitted, marked) = cap_bash_stream("x".repeat(5000), 100, marker, false);
     assert!(marked);
     assert!(text.starts_with(marker));
     assert!(text.ends_with("xxxx"));
@@ -1426,13 +1431,13 @@ fn test_cap_bash_stream_keeps_tail_within_budget() {
     assert_eq!(omitted, 5000 - (text.len() - marker.len() - 1));
 
     // A capture-side truncation still gets a marker when the display fits.
-    let (text, omitted, marked) = super::cap_bash_stream("abc".to_string(), 100, "M", true);
+    let (text, omitted, marked) = cap_bash_stream("abc".to_string(), 100, "M", true);
     assert!(marked);
     assert_eq!(text, "M\nabc");
     assert_eq!(omitted, 0);
 
     // 0 = unlimited.
-    let (text, omitted, marked) = super::cap_bash_stream("abc".to_string(), 0, "M", false);
+    let (text, omitted, marked) = cap_bash_stream("abc".to_string(), 0, "M", false);
     assert!(!marked);
     assert_eq!(text, "abc");
     assert_eq!(omitted, 0);
@@ -2343,13 +2348,13 @@ fn test_slice_lines_capped_keeps_whole_lines_and_utf8_boundaries() {
     let lines = ["ああああ", "bbbb"];
 
     // 5 bytes cuts inside the multi-byte first line -> a 3-byte prefix.
-    let (content, end, capped, partial) = super::slice_lines_capped(&lines, 1, 2, 5);
+    let (content, end, capped, partial) = slice_lines_capped(&lines, 1, 2, 5);
     assert!(capped && partial);
     assert_eq!(end, 1);
     assert_eq!(content, "あ");
 
     // 13 bytes fit the first line but not the second -> whole first line only.
-    let (content, end, capped, partial) = super::slice_lines_capped(&lines, 1, 2, 13);
+    let (content, end, capped, partial) = slice_lines_capped(&lines, 1, 2, 13);
     assert!(capped && !partial);
     assert_eq!(end, 1);
     assert_eq!(content, "ああああ");

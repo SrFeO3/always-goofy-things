@@ -1,11 +1,9 @@
-//! In-process workspace search and replacement for `search_text` /
-//! `replace_text`.
+//! Tools: `search_text`, `replace_text`.
 //!
-//! The walker (`ignore`) is `.gitignore`-aware and the matcher (`regex`) runs
-//! in-process, so a pattern never reaches a shell, `PATH`, or another program.
-//! Patterns cannot match a line terminator (`validate_shape` rejects control
-//! characters), so replacement is line-local and keeps CRLF and non-UTF-8
-//! bytes intact.
+//! Searches and replaces text in-process with a `.gitignore`-aware walker, so
+//! patterns never reach a shell or `PATH`. Patterns cannot match line
+//! terminators; replacement is line-local and keeps CRLF and non-UTF-8 bytes
+//! intact.
 
 use std::borrow::Cow;
 use std::ffi::OsStr;

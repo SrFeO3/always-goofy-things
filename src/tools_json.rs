@@ -1,10 +1,9 @@
-//! Read-only JSON query tool for `json_query`.
+//! Tools: `json_query`.
 //!
-//! Runs jq-compatible filters over workspace JSON/NDJSON. The parent validates
-//! arguments and reads the input, then self-executes the same binary as a
-//! hidden child. The child runs `jaq-core` under OS resource limits (CPU,
-//! address space) and a wall-clock timeout, with an empty environment and no
-//! file access; an AST deny-list blocks ambient I/O (env/input/debug/time).
+//! Queries workspace JSON/NDJSON with jq-compatible filters. The parent reads
+//! the input and self-executes the binary as a hidden child running `jaq-core`
+//! under CPU/memory/time limits, with an empty environment, no file access,
+//! and an AST deny-list for ambient I/O.
 
 use std::io::Read;
 use std::time::Duration;

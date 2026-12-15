@@ -1,16 +1,10 @@
-//! Deterministic expression evaluator: calc.
+//! Tools: `calc`.
 //!
-//! The LLM sends a BATCH of expression strings and receives one result
-//! element per expression, in the same order. Expressions are pure: no
-//! assignment, no loops, no file or network access. Arithmetic follows
-//! IEEE 754 double; integer literals are kept as exact `i64` values so that
-//! epoch (ns) conversions stay exact even beyond 2^53.
-//!
-//! The reasoning loop (`run_reasoning_loop`) supplies a `CalcLedger`; this
-//! module assigns `calc_id`s (C-0001, C-0002, ...) and appends one structured
-//! record per expression to the ledger: todo jobs append under
-//! `<workspace>/artifacts/`, other sessions to the session data dir (same root
-//! as the session JSONL files).
+//! Evaluates pure expressions in batches (one result per input, in order). No
+//! assignment, loops, file, or network access; IEEE 754 double arithmetic with
+//! exact `i64` literals for epoch conversions. Assigns `calc_id`s and appends
+//! records to the `CalcLedger`: todo jobs under `<workspace>/artifacts/`, other
+//! sessions to the session data dir.
 
 use std::fs::OpenOptions;
 use std::io::Write as _;

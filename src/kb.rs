@@ -1,10 +1,9 @@
-//! Knowledge Base (KB) feature: the `kb_*` tools and the `/kb` command.
+//! Knowledge Base (KB) feature: `kb_search`, `kb_schema`, `kb_read`,
+//! `kb_insert`, `kb_update`.
 //!
-//! Executes the five KB tools (read: `kb_search` / `kb_schema` /
-//! `kb_read`, write: `kb_insert` / `kb_update`) and the `/kb` command
-//! (add / list / delete / sync / backup / restore) against the single SQLite file
-//! `<kb>/db/library.sqlite`. KB tools are KB-dedicated, with an approval
-//! gate independent of `reflex` (`tools::confirm_execute_tool`).
+//! Provides the `/kb` command (add / list / delete / sync / backup / restore)
+//! against one SQLite file, `<kb>/db/library.sqlite`. KB tools are KB-dedicated
+//! and approved through `tools::confirm_execute_tool`.
 
 use std::cell::Cell;
 use std::collections::HashMap;

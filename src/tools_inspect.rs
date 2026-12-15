@@ -1,9 +1,8 @@
-//! Read-only text inspection for `text_inspect`.
+//! Tools: `text_inspect`.
 //!
-//! Runs in-process (no shell, PATH, or child process) over a workspace file or
-//! inline input and returns structured JSON: head/tail/sort/uniq lines,
-//! line/word/byte/char counts, or md5/sha256 digests. Line rendering is shared
-//! with `search_text` through [`crate::tools_text`].
+//! Inspects text in-process (no shell or child process): head/tail/sort/uniq
+//! lines, line/word/byte/char counts, or md5/sha256 digests as structured
+//! JSON. Line rendering is shared with `search_text` via [`crate::tools_text`].
 
 use std::fs;
 use std::io::Read;
