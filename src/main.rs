@@ -44,6 +44,7 @@ mod kb;
 mod kb_analyze;
 #[cfg(feature = "kb")]
 mod kb_schema;
+mod literal_check;
 mod llm_stats;
 mod model;
 mod paths;
@@ -53,7 +54,6 @@ mod pretty_data;
 #[cfg(feature = "kb")]
 mod pretty_kb;
 mod reasoning;
-mod reflex_literal;
 mod runtime;
 mod secret;
 mod session;

@@ -47,18 +47,19 @@ fn masks_change_at_runtime() {
     let mut settings = Settings::from_config(&config);
     crate::runtime::init(crate::runtime::Policy::from_config(&config));
 
-    apply_runtime("kb Rw-", &mut settings).expect("kb mask");
-    assert_eq!(crate::runtime::get().kb, Mask::parse("Rw-").unwrap());
+    apply_runtime("kb Rw--", &mut settings).expect("kb mask");
+    assert_eq!(crate::runtime::get().kb, Mask::parse("Rw--").unwrap());
 
-    apply_runtime("file Rw-", &mut settings).expect("file mask");
-    assert_eq!(crate::runtime::get().file, Mask::parse("Rw-").unwrap());
+    apply_runtime("file Rw--", &mut settings).expect("file mask");
+    assert_eq!(crate::runtime::get().file, Mask::parse("Rw--").unwrap());
 
-    apply_runtime("net R--", &mut settings).expect("net mask");
-    assert_eq!(crate::runtime::get().net, Mask::parse("R--").unwrap());
+    apply_runtime("net N", &mut settings).expect("net mask");
+    assert_eq!(crate::runtime::get().net, Mask::parse("N").unwrap());
 
-    apply_runtime("python -WX", &mut settings).expect("python mask");
-    assert_eq!(crate::runtime::get().python, Mask::parse("-WX").unwrap());
+    apply_runtime("python -WX-", &mut settings).expect("python mask");
+    assert_eq!(crate::runtime::get().python, Mask::parse("-WX-").unwrap());
 
+    apply_runtime("net r", &mut settings).expect_err("letter net does not use");
     apply_runtime("file nope", &mut settings).expect_err("bad mask");
     apply_runtime("nonsense rwx", &mut settings).expect_err("unknown key");
 

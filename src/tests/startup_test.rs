@@ -33,18 +33,27 @@ fn cfg(only_tools: Vec<ToolName>) -> Config {
         no_config: false,
         no_log: false,
         kb_max_bytes: 65536,
-        grant_file: crate::grant::Mask::parse("rwx").unwrap(),
-        grant_net: crate::grant::Mask::parse("r--").unwrap(),
-        grant_data: crate::grant::Mask::parse("r--").unwrap(),
-        grant_kb: crate::grant::Mask::parse("rw-").unwrap(),
-        grant_python: crate::grant::Mask::parse("-wx").unwrap(),
-        grant_git: crate::grant::Mask::parse("r--").unwrap(),
-        grant_bash: crate::grant::Mask::parse("rwx").unwrap(),
+        grant_file: crate::grant::Mask::parse("rwx-").unwrap(),
+        grant_net: crate::grant::Mask::parse("n").unwrap(),
+        grant_data: crate::grant::Mask::parse("r---").unwrap(),
+        grant_kb: crate::grant::Mask::parse("rw--").unwrap(),
+        grant_python: crate::grant::Mask::parse("rwx-").unwrap(),
+        grant_git: crate::grant::Mask::parse("r---").unwrap(),
+        grant_bash: crate::grant::Mask::parse("----").unwrap(),
         grant_dev: Vec::new(),
         git_available: false,
         only_tools,
         command: None,
     }
+}
+
+#[test]
+fn dev_grant_masks_default_to_x_and_reject_other_letters() {
+    let grant = DevGrant::parse("rust").expect("default dev grant");
+    assert_eq!(grant.mask, crate::grant::Mask::parse("--x-").unwrap());
+    assert!(DevGrant::parse("rust:--X-").is_ok());
+    let err = DevGrant::parse("rust:rwx").unwrap_err();
+    assert!(err.contains("uses only 'x'"), "{err}");
 }
 
 #[test]
@@ -79,7 +88,7 @@ fn git_tools_require_available_repo() {
 
     // The local update tools appear once the git grant allows writes.
     let write_policy = crate::runtime::Policy {
-        git: crate::grant::Mask::parse("rw-").unwrap(),
+        git: crate::grant::Mask::parse("rw--").unwrap(),
         ..Default::default()
     };
     let defs = crate::tools::get_tool_definitions(None, false, &write_policy, |_| true);

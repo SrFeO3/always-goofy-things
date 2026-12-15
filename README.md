@@ -9,7 +9,7 @@ To demonstrate the core mechanics of iterative LLM function-calling, this lightw
 
 ## Features
 - **Tool-Augmented Iteration**: Interleaves LLM calls with local computer operations; results feed back into the next call. Long work is split into a sequence of tasks, each in a fresh LLM session, and the LLM replans on its own between them to see it through.
-- **Open Standards & User-Controlled Safety**: Supports Ollama, OpenAI (Chat Completions / Responses), and Anthropic-compatible APIs with streaming reasoning; each tool family accepts an `r`/`w`/`x` grant the user sets (deny, confirm, or automatic per capability).
+- **Open Standards & User-Controlled Safety**: Supports Ollama, OpenAI (Chat Completions / Responses), and Anthropic-compatible APIs with streaming reasoning; each tool grant accepts an `r`/`w`/`x`/`n` mask the user sets (deny, confirm, or automatic per capability).
 - **Local KB (`--features kb`)**: an optional local document library you can search and analyze with the AI. See [docs/kb.md](docs/kb.md).
 
 ## Requirements
@@ -79,45 +79,45 @@ Options can be set via environment variables or command-line flags (flags take p
 
 | CLI Flag | Env Var | Description | Default |
 | :--- | :--- | :--- | :--- |
-| `--unsafe-grant-file <MASK>` | `AGT_GRANT_FILE` | Grant for `list_directory`, `read_file`, `write_file`, `str_replace_editor`, `replace_text`, `search_text`, `json_query`, `text_inspect`, `stat_file`, `diff_files`, `calc`. | `rwx` |
-| `--unsafe-grant-net <MASK>` | `AGT_GRANT_NET` | Grant for `fetch_web` (network reads). | `r--` |
-| `--unsafe-grant-data <MASK>` | `AGT_GRANT_DATA` | Grant for `data_search` / `data_schema` (read-only). | `r--` |
-| `--unsafe-grant-kb <MASK>` | `AGT_GRANT_KB` | Grant for `kb_search`, `kb_schema`, `kb_read`, `kb_insert`, `kb_update`. | `rw-` |
-| `--unsafe-grant-python <MASK>` | `AGT_GRANT_PYTHON` | Grant for `mini_python_interpreter`; `w` selects the read-only / read-write workspace mount. | `-wx` |
-| `--unsafe-grant-git <MASK>` | `AGT_GRANT_GIT` | Grant for the local git tools: `repo_status`, `repo_diff`, `repo_log`, `repo_show`, `repo_list_branches` (read) and `repo_create_branch`, `repo_add`, `repo_reset`, `repo_restore`, `repo_commit` (write). Update tools exist only when `w` is granted. | `r--` |
-| `--unsafe-grant-bash <MASK>` | `AGT_GRANT_BASH` | Grant for `execute_bash`; every command is classified as `r`, `w`, or `x` first. | `rwx` |
-| `--unsafe-grant-dev <PROFILE[:MASK]>` | `AGT_GRANT_DEV` | Grant for development command profiles exposed through `execute_dev_command` (repeatable or comma-separated). Built-in profiles: `rust`, `go`, `c`. | (none) |
+| `--unsafe-grant-file <MASK>` | `AGT_GRANT_FILE` | Grant for `list_directory`, `read_file`, `write_file`, `str_replace_editor`, `replace_text`, `search_text`, `json_query`, `text_inspect`, `stat_file`, `diff_files`, `calc`. | `rwx-` |
+| `--unsafe-grant-net <MASK>` | `AGT_GRANT_NET` | Grant for `fetch_web` (network reach). | `---n` |
+| `--unsafe-grant-data <MASK>` | `AGT_GRANT_DATA` | Grant for `data_search` / `data_schema` (read-only). | `r---` |
+| `--unsafe-grant-kb <MASK>` | `AGT_GRANT_KB` | Grant for `kb_search`, `kb_schema`, `kb_read`, `kb_insert`, `kb_update`. | `rw--` |
+| `--unsafe-grant-python <MASK>` | `AGT_GRANT_PYTHON` | Grant for `mini_python_interpreter`; `r` mounts the workspace read-only, `w` writable (implies `r`), neither mounts nothing. | `rwx-` |
+| `--unsafe-grant-git <MASK>` | `AGT_GRANT_GIT` | Grant for the local git tools: `repo_status`, `repo_diff`, `repo_log`, `repo_show`, `repo_list_branches` (read) and `repo_create_branch`, `repo_add`, `repo_reset`, `repo_restore`, `repo_commit` (write). Update tools exist only when `w` is granted. | `r---` |
+| `--unsafe-grant-bash <MASK>` | `AGT_GRANT_BASH` | Grant for `execute_bash` (only `x` is read; hidden until granted). | `(none)` |
+| `--unsafe-grant-dev <PROFILE[:MASK]>` | `AGT_GRANT_DEV` | Grant for development command profiles exposed through `execute_dev_command` (repeatable or comma-separated). Built-in profiles: `rust`, `go`, `c`. | `(none)` |
 
 ### Unsafe Autonomy
 
-By default the agent asks `y/N` before executing a tool; a grant replaces that with a policy - convenient, and dangerous if you grant too much. Each mask covers three capabilities, ordered `r` `w` `x`:
+By default the agent asks `y/N` before executing a tool; a grant replaces that with a policy - convenient, and dangerous if you grant too much. Each mask covers four capabilities, ordered `r` `w` `x` `n` (read, write, execute, network reach):
 
 | Character | Capability | Human confirmation |
 | :-- | :-- | :-- |
 | `-` | denied | - |
-| `r` `w` `x` | permitted | required |
-| `R` `W` `X` | permitted | not required (automatic) |
+| `r` `w` `x` `n` | permitted | required |
+| `R` `W` `X` `N` | permitted | not required (automatic) |
 
-Lowercase and uppercase permit the same capability; only the case decides whether confirmation is required. A tool whose needed capability is denied is hidden.
+Lowercase and uppercase permit the same capability; only the case decides whether confirmation is required. A tool whose needed capability is denied is hidden. Letters may be omitted (`-` is ignored): `rwx` is `rwx-`, and `n` is `---n`.
 
-Examples: `rwx` asks for everything; `Rw-` runs reads automatically and still asks for
-writes; `RW-` runs reads and writes automatically; `--X` runs execution automatically with
-writes denied (mini-python then gets a read-only mount).
+Examples: `rwx-` asks for every file tool; `Rw--` runs reads automatically and still asks for
+writes; `RW--` runs reads and writes automatically; `---N` fetches web pages automatically.
+For the python grant, `R-X-` runs code automatically with a read-only workspace mount, and
+`--X-` runs it with no filesystem at all.
 
 When something is automatic, startup prints `[Warning] no confirmation for: …`, and every
-change is logged. Bash commands are classified `r` / `w` / `x` before the grant applies;
-that classification is an approval heuristic, not a sandbox.
+change is logged. A family's grant uses only the letters it can enforce; any other letter is a startup error. Bash has no sandbox and reads only `x`: the allowlist is what limits what may run.
 
 ### Development Commands (`execute_dev_command`)
 
 Granting a profile gives the LLM one tool that runs only the commands you defined:
 
 ```bash
-cargo run -- --unsafe-grant-dev rust:R-X
+cargo run -- --unsafe-grant-dev rust:--X-
 ```
 
 `PROFILE` is a built-in preset (`rust`, `go`, `c`) or a `[dev_commands.<PROFILE>]` table in
-the config file; the optional `:MASK` (default `rwx`) uses `x` to decide whether each call
+the config file; the optional `:MASK` (default `--x-`) uses `x` to decide whether each call
 asks or runs automatically. The argv is fixed, so there is no shell, no extra options, and
 no globbing: the LLM only picks an `action` (plus a `target` for actions declared with
 `{target}`). `post_process` filters one output stream with `text_inspect`, `search_text`,
@@ -157,7 +157,7 @@ only-tools = ["read_file", "search_text"]
 
 Secrets, the `--unsafe-grant-*` settings and per-run options (`-w`, `-o`, `--session-label`) cannot be stored there. Unknown keys and tables are warned about (except `[dev_commands.*]`); invalid values abort startup.
 
-Unsafe autonomy can still be changed **for the current run** with `/config <family> <MASK>` (e.g. `/config kb Rw-`, `/config file RWX`); those changes are never written to the file and are logged to the application log.
+Unsafe autonomy can still be changed **for the current run** with `/config <grant> <MASK>` (e.g. `/config kb Rw--`, `/config file RWX-`); those changes are never written to the file and are logged to the application log.
 
 Inside the app, `/config` lists the effective values with their origin (`cli` / `env` / `config`), `/config save <key> [<value>]` persists a setting, `/config unset <key>` removes one, `/config reset` reloads the file, and `/config path` prints the file in use. `--config <PATH>` (or `AGT_CONFIG`) selects another file; `--no-config` disables configuration.
 
@@ -185,9 +185,9 @@ Controls how tool results are structured when sent back to the LLM.
 
 Restricts which AI tools the LLM can use. When unset, all tools are enabled. When set (comma-separated or repeated), **only** the listed tools are enabled; disabled tools are hidden from the LLM and refuse to execute even if called.
 
-`--only-tools` takes tool names. They are grouped below by the grant family that controls them (the left column is the family, not a value):
+`--only-tools` takes tool names. They are grouped below by the grant that controls them (the left column is the grant, not a tool):
 
-| Grant family | Tool names |
+| Grant | Tool names |
 | :-- | :-- |
 | `file` | `list_directory`, `read_file`, `write_file`, `str_replace_editor`, `replace_text`, `search_text`, `json_query`, `text_inspect`, `stat_file`, `diff_files`, `calc` |
 | `net` | `fetch_web` |
@@ -199,6 +199,8 @@ Restricts which AI tools the LLM can use. When unset, all tools are enabled. Whe
 | `dev` | `execute_dev_command` |
 
 The `repo_*` tools are only available when the working directory is inside a git worktree; otherwise they are hidden and cannot be enabled. The update tools additionally require the git write grant (`--unsafe-grant-git` with `w`).
+
+See [docs/tools.md](docs/tools.md) for every tool and the capability it needs.
 
 ```bash
 # Read-only exploration session

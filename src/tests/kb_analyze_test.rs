@@ -545,9 +545,9 @@ fn extract_system_forbids_self_declared_analyzed() {
 #[test]
 fn write_approval_requires_rw() {
     use crate::grant::Mask;
-    assert!(require_write_approval(Mask::parse("RW-").unwrap()).is_ok());
-    assert!(require_write_approval(Mask::parse("Rw-").unwrap()).is_err());
-    assert!(require_write_approval(Mask::parse("---").unwrap()).is_err());
+    assert!(require_write_approval(Mask::parse("RW--").unwrap()).is_ok());
+    assert!(require_write_approval(Mask::parse("Rw--").unwrap()).is_err());
+    assert!(require_write_approval(Mask::parse("----").unwrap()).is_err());
 }
 
 fn test_cli_config() -> crate::startup::Config {

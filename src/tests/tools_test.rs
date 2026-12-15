@@ -1170,7 +1170,10 @@ fn cargo_is_not_whitelisted_for_bash() {
         "rustdoc src/lib.rs",
         "rustc --version",
     ] {
-        assert!(!super::is_allowed_command(cmd), "must not allow {cmd}");
+        assert!(
+            !crate::literal_check::is_allowed_command(cmd, super::ALLOW_COMMAND_LIST),
+            "must not allow {cmd}"
+        );
     }
 }
 
@@ -1185,7 +1188,10 @@ fn metadata_and_rev_parse_are_rejected() {
         "git rev-parse --verify HEAD",
         "git rev-parse HEAD",
     ] {
-        assert!(!super::is_allowed_command(cmd), "must not allow {cmd}");
+        assert!(
+            !crate::literal_check::is_allowed_command(cmd, super::ALLOW_COMMAND_LIST),
+            "must not allow {cmd}"
+        );
     }
 }
 
@@ -1227,7 +1233,10 @@ fn replaced_commands_do_not_reappear() {
         "grep -rn token src",
         "rg token src",
     ] {
-        assert!(!super::is_allowed_command(cmd), "must not allow {cmd}");
+        assert!(
+            !crate::literal_check::is_allowed_command(cmd, super::ALLOW_COMMAND_LIST),
+            "must not allow {cmd}"
+        );
     }
 }
 
@@ -1235,7 +1244,10 @@ fn replaced_commands_do_not_reappear() {
 fn jq_is_not_whitelisted() {
     // jq is replaced by the `json_query` tool; bash no longer runs it.
     for cmd in ["jq . src/x.json", "jq -r . src/x.json"] {
-        assert!(!super::is_allowed_command(cmd), "must not allow: {cmd}");
+        assert!(
+            !crate::literal_check::is_allowed_command(cmd, super::ALLOW_COMMAND_LIST),
+            "must not allow: {cmd}"
+        );
     }
 }
 
@@ -1244,7 +1256,10 @@ fn which_and_touch_are_not_whitelisted() {
     // `which` adds nothing to a fixed allowlist, and `touch` is covered by
     // write_file (including empty files and missing parent directories).
     for cmd in ["which cargo", "touch src/new.rs", "touch -a src/tools.rs"] {
-        assert!(!super::is_allowed_command(cmd), "must not allow: {cmd}");
+        assert!(
+            !crate::literal_check::is_allowed_command(cmd, super::ALLOW_COMMAND_LIST),
+            "must not allow: {cmd}"
+        );
     }
 }
 
@@ -1264,7 +1279,10 @@ fn replaced_commands_are_not_whitelisted() {
         "md5sum src/tools.rs",
         "sha256sum src/tools.rs",
     ] {
-        assert!(!super::is_allowed_command(cmd), "must not allow: {cmd}");
+        assert!(
+            !crate::literal_check::is_allowed_command(cmd, super::ALLOW_COMMAND_LIST),
+            "must not allow: {cmd}"
+        );
     }
 }
 
@@ -1673,12 +1691,12 @@ fn mask(text: &str) -> Mask {
 fn policy(file: &str, kb: &str, python: &str, git: &str) -> crate::runtime::Policy {
     crate::runtime::Policy {
         file: mask(file),
-        net: mask("r--"),
-        data: mask("r--"),
+        net: mask("n"),
+        data: mask("r---"),
         kb: mask(kb),
         python: mask(python),
         git: mask(git),
-        bash: mask("rwx"),
+        bash: mask("x"),
     }
 }
 
@@ -1720,26 +1738,26 @@ async fn unknown_tool_call_is_rejected() {
 #[test]
 fn tool_registration_follows_masks() {
     // file r--: reads exist, writes and exec do not.
-    let p = policy("r--", "rw-", "-wx", "r--");
+    let p = policy("r---", "rw--", "-wx-", "r---");
     assert!(crate::tools::tool_allowed(&p, "read_file"));
     assert!(!crate::tools::tool_allowed(&p, "write_file"));
     assert!(!crate::tools::tool_allowed(&p, "calc"));
 
     // kb R--: reads exist, writes do not.
-    let p = policy("rwx", "R--", "-wx", "r--");
+    let p = policy("rwx-", "R---", "-wx-", "r---");
     assert!(crate::tools::tool_allowed(&p, "kb_search"));
     assert!(!crate::tools::tool_allowed(&p, "kb_insert"));
 
     // bash is not registered while the built-in allowlist is empty, regardless
     // of the grant.
     assert!(!crate::tools::tool_allowed(
-        &policy_bash("r--"),
+        &policy_bash("x"),
         "execute_bash"
     ));
     assert!(!crate::tools::bash_available());
 
     // python without x is hidden.
-    let p = policy("rwx", "rw-", "---", "r--");
+    let p = policy("rwx-", "rw--", "----", "r---");
     assert!(!crate::tools::tool_allowed(&p, "mini_python_interpreter"));
 }
 
@@ -1747,12 +1765,12 @@ fn tool_registration_follows_masks() {
 #[test]
 fn text_tools_follow_their_file_class() {
     // Read only: search exists, replace does not.
-    let p = policy("r--", "rw-", "-wx", "r--");
+    let p = policy("r---", "rw--", "-wx-", "r---");
     assert!(crate::tools::tool_allowed(&p, "search_text"));
     assert!(!crate::tools::tool_allowed(&p, "replace_text"));
 
     // Write only: the reverse.
-    let p = policy("-w-", "rw-", "-wx", "r--");
+    let p = policy("-w--", "rw--", "-wx-", "r---");
     assert!(!crate::tools::tool_allowed(&p, "search_text"));
     assert!(crate::tools::tool_allowed(&p, "replace_text"));
 }
@@ -1765,7 +1783,7 @@ async fn replace_text_follows_the_file_write_level() {
     let decision = confirm_execute_tool(
         "replace_text",
         &args,
-        &policy("rW-", "rw-", "-wx", "r--"),
+        &policy("rW--", "rw--", "-wx-", "r---"),
         |_| true,
     )
     .await;
@@ -1777,7 +1795,7 @@ async fn replace_text_follows_the_file_write_level() {
     let decision = confirm_execute_tool(
         "replace_text",
         &args,
-        &policy("r--", "rw-", "-wx", "r--"),
+        &policy("r---", "rw--", "-wx-", "r---"),
         |_| true,
     )
     .await;
@@ -1816,12 +1834,12 @@ async fn replace_text_dispatches_through_execute_tool() {
 #[test]
 fn fetch_web_follows_the_net_mask() {
     // File denied, net allowed: only the network tool survives.
-    let p = policy_file_net("---", "r--");
+    let p = policy_file_net("----", "n");
     assert!(!crate::tools::tool_allowed(&p, "read_file"));
     assert!(crate::tools::tool_allowed(&p, "fetch_web"));
 
     // Net denied, file allowed: the reverse.
-    let p = policy_file_net("rwx", "---");
+    let p = policy_file_net("rwx-", "----");
     assert!(crate::tools::tool_allowed(&p, "read_file"));
     assert!(!crate::tools::tool_allowed(&p, "fetch_web"));
 }
@@ -1831,7 +1849,7 @@ async fn fetch_web_auto_confirm_reports_the_net_grant() {
     let decision = confirm_execute_tool(
         "fetch_web",
         &json!({ "url": "https://example.com" }),
-        &policy_file_net("rwx", "R--"),
+        &policy_file_net("rwx-", "N"),
         |_| true,
     )
     .await;
@@ -1859,11 +1877,11 @@ fn execute_bash_is_hidden_with_empty_allowlist() {
 
 #[test]
 fn file_utility_tools_follow_file_read_mask() {
-    let p = policy("r--", "rw-", "---", "---");
+    let p = policy("r---", "rw--", "----", "----");
     assert!(crate::tools::tool_allowed(&p, "stat_file"));
     assert!(crate::tools::tool_allowed(&p, "diff_files"));
 
-    let p = policy("---", "rw-", "---", "---");
+    let p = policy("----", "rw--", "----", "----");
     assert!(!crate::tools::tool_allowed(&p, "stat_file"));
     assert!(!crate::tools::tool_allowed(&p, "diff_files"));
 }
@@ -2024,35 +2042,28 @@ fn name_inference_detects_diff_files() {
 }
 
 #[tokio::test]
-async fn bash_commands_are_gated_by_class() {
-    // R--: read commands auto-approve, writes are denied, exec is denied.
-    let p = policy_bash("R--");
-    let read = confirm_execute_tool("execute_bash", &json!({ "command": "ls -la" }), &p, |_| {
-        true
-    })
-    .await;
-    assert!(read.proceed);
-    assert_eq!(read.kind, ToolRunDecisionKind::AutoConfirm);
-
-    let write = confirm_execute_tool(
+async fn bash_commands_follow_the_bash_x_grant() {
+    // `x` automatic: a command runs without a prompt.
+    let p = policy_bash("X");
+    let decision = confirm_execute_tool(
         "execute_bash",
         &json!({ "command": "rm -rf x" }),
         &p,
         |_| true,
     )
     .await;
-    assert!(!write.proceed);
-    assert_eq!(write.kind, ToolRunDecisionKind::SystemError);
+    assert!(decision.proceed);
+    assert_eq!(decision.kind, ToolRunDecisionKind::AutoConfirm);
 
-    let exec = confirm_execute_tool(
-        "execute_bash",
-        &json!({ "command": "cargo build" }),
-        &p,
-        |_| true,
-    )
-    .await;
-    assert!(!exec.proceed);
-    assert_eq!(exec.kind, ToolRunDecisionKind::SystemError);
+    // `x` denied: rejected before any prompt.
+    let p = policy_bash("----");
+    let decision =
+        confirm_execute_tool("execute_bash", &json!({ "command": "ls -la" }), &p, |_| {
+            true
+        })
+        .await;
+    assert!(!decision.proceed);
+    assert_eq!(decision.kind, ToolRunDecisionKind::SystemError);
 }
 
 #[tokio::test]
@@ -2061,7 +2072,7 @@ async fn test_confirm_execute_tool_rejects_disabled_without_prompt() {
     let decision = confirm_execute_tool(
         "execute_bash",
         &json!({ "command": "ls" }),
-        &policy("RWX", "RW-", "-WX", "R--"),
+        &policy("RWX-", "RW--", "-WX-", "R---"),
         |_| false,
     )
     .await;
@@ -2080,7 +2091,7 @@ async fn test_confirm_execute_tool_git_auto_approves_reads() {
     let decision = confirm_execute_tool(
         "repo_status",
         &json!({}),
-        &policy("rwx", "rw-", "-wx", "R--"),
+        &policy("rwx-", "rw--", "-wx-", "R---"),
         |_| true,
     )
     .await;
@@ -2093,7 +2104,7 @@ async fn test_confirm_execute_tool_calc_auto_when_exec_is_automatic() {
     let decision = confirm_execute_tool(
         "calc",
         &json!({ "expressions": ["1 + 1"] }),
-        &policy("RWX", "rw-", "-wx", "r--"),
+        &policy("RWX-", "rw--", "-wx-", "r---"),
         |_| true,
     )
     .await;
@@ -2106,7 +2117,7 @@ async fn test_confirm_execute_tool_list_directory_tolerates_trailing_slash() {
     let decision = confirm_execute_tool(
         "list_directory",
         &json!({ "path": "artifacts/" }),
-        &policy("R--", "rw-", "-wx", "r--"),
+        &policy("R---", "rw--", "-wx-", "r---"),
         |_| true,
     )
     .await;
@@ -2125,7 +2136,7 @@ async fn kb_approval_gate_follows_its_mask() {
     let read = confirm_execute_tool(
         "kb_search",
         &json!({ "query": "SELECT 1" }),
-        &policy("rwx", "Rw-", "-wx", "r--"),
+        &policy("rwx-", "Rw--", "-wx-", "r---"),
         |_| true,
     )
     .await;
@@ -2135,7 +2146,7 @@ async fn kb_approval_gate_follows_its_mask() {
     let denied_write = confirm_execute_tool(
         "kb_update",
         &json!({ "target_type": "documents", "target_id": "x" }),
-        &policy("rwx", "R--", "-wx", "r--"),
+        &policy("rwx-", "R---", "-wx-", "r---"),
         |_| true,
     )
     .await;
@@ -2145,7 +2156,7 @@ async fn kb_approval_gate_follows_its_mask() {
     let write = confirm_execute_tool(
         "kb_update",
         &json!({ "target_type": "documents", "target_id": "x" }),
-        &policy("rwx", "RW-", "-wx", "r--"),
+        &policy("rwx-", "RW--", "-wx-", "r---"),
         |_| true,
     )
     .await;
@@ -2346,22 +2357,22 @@ fn test_slice_lines_capped_keeps_whole_lines_and_utf8_boundaries() {
 
 #[test]
 fn repo_write_tools_require_the_write_grant() {
-    let mut policy = policy("rwx", "rw-", "-wx", "r--");
+    let mut policy = policy("rwx-", "rw--", "-wx-", "r---");
     assert!(!crate::tools::tool_allowed(&policy, "repo_commit"));
     assert!(!crate::tools::tool_allowed(&policy, "repo_add"));
     assert!(crate::tools::tool_allowed(&policy, "repo_status"));
 
-    policy.git = mask("rw-");
+    policy.git = mask("rw--");
     assert!(crate::tools::tool_allowed(&policy, "repo_commit"));
     assert!(crate::tools::tool_allowed(&policy, "repo_add"));
 
-    policy.git = mask("rW-");
+    policy.git = mask("rW--");
     assert!(crate::tools::tool_allowed(&policy, "repo_commit"));
 }
 
 #[test]
 fn name_inference_ignores_repo_write_tools() {
-    let policy = policy("rwx", "rw-", "-wx", "rw-");
+    let policy = policy("rwx-", "rw--", "-wx-", "rw--");
     let defs = get_tool_definitions(None, false, &policy, |_| true);
     let has = |name: &str| {
         defs.iter().any(|def| {
@@ -2390,7 +2401,9 @@ fn named_call(name: &str, arguments: serde_json::Value) -> crate::model::ToolCal
 
 #[test]
 fn nameless_calls_never_inherit_write_tools() {
-    let defs = get_tool_definitions(None, false, &policy("rwx", "rw-", "-wx", "rw-"), |_| true);
+    let defs = get_tool_definitions(None, false, &policy("rwx-", "rw--", "-wx-", "rw--"), |_| {
+        true
+    });
 
     // Even directly after a write call, a nameless call must not become one;
     // its arguments (`content`) do not fit any read tool, so it is dropped.

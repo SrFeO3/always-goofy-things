@@ -27,13 +27,14 @@ pub(crate) struct DevGrant {
 impl DevGrant {
     fn parse(text: &str) -> Result<Self, String> {
         let (profile, mask) = match text.split_once(':') {
-            Some((profile, mask)) => (profile.trim(), mask.trim()),
-            None => (text.trim(), "rwx"),
+            Some((profile, mask)) => (profile.trim(), Mask::parse(mask.trim())?),
+            None => (text.trim(), crate::grant::DEV_DEFAULT),
         };
         validate_profile(profile)?;
+        crate::grant::validate_grant("dev", mask)?;
         Ok(Self {
             profile: profile.to_string(),
-            mask: Mask::parse(mask)?,
+            mask,
         })
     }
 }
@@ -246,23 +247,25 @@ pub struct Config {
     )]
     pub llm_api_key: Option<String>,
 
-    /// Capability mask for the file tools: r/w/x, each `-`, lowercase
-    /// (confirm) or uppercase (automatic)
+    /// Capability mask for the file tools: `r`/`w`/`x`/`n`, each letter
+    /// lowercase (confirm), uppercase (automatic), or omitted; `-` is ignored
     #[arg(
         long = "unsafe-grant-file",
         value_name = "MASK",
         env = "AGT_GRANT_FILE",
-        default_value = "rwx",
+        default_value = "rwx-",
+        allow_hyphen_values = true,
         value_parser = Mask::parse
     )]
     pub grant_file: Mask,
 
-    /// Capability mask for fetch_web (network reads)
+    /// Capability mask for fetch_web (network reach)
     #[arg(
         long = "unsafe-grant-net",
         value_name = "MASK",
         env = "AGT_GRANT_NET",
-        default_value = "r--",
+        default_value = "---n",
+        allow_hyphen_values = true,
         value_parser = Mask::parse
     )]
     pub grant_net: Mask,
@@ -272,7 +275,8 @@ pub struct Config {
         long = "unsafe-grant-data",
         value_name = "MASK",
         env = "AGT_GRANT_DATA",
-        default_value = "r--",
+        default_value = "r---",
+        allow_hyphen_values = true,
         value_parser = Mask::parse
     )]
     pub grant_data: Mask,
@@ -282,17 +286,19 @@ pub struct Config {
         long = "unsafe-grant-kb",
         value_name = "MASK",
         env = "AGT_GRANT_KB",
-        default_value = "rw-",
+        default_value = "rw--",
+        allow_hyphen_values = true,
         value_parser = Mask::parse
     )]
     pub grant_kb: Mask,
 
-    /// Capability mask for mini_python_interpreter (`w` selects the mount)
+    /// Capability mask for mini_python_interpreter (`r`/`w` select the mount)
     #[arg(
         long = "unsafe-grant-python",
         value_name = "MASK",
         env = "AGT_GRANT_PYTHON",
-        default_value = "-wx",
+        default_value = "rwx-",
+        allow_hyphen_values = true,
         value_parser = Mask::parse
     )]
     pub grant_python: Mask,
@@ -302,17 +308,19 @@ pub struct Config {
         long = "unsafe-grant-git",
         value_name = "MASK",
         env = "AGT_GRANT_GIT",
-        default_value = "r--",
+        default_value = "r---",
+        allow_hyphen_values = true,
         value_parser = Mask::parse
     )]
     pub grant_git: Mask,
 
-    /// Capability mask for execute_bash (commands are classified r/w/x)
+    /// Capability mask for execute_bash (only `x` is read)
     #[arg(
         long = "unsafe-grant-bash",
         value_name = "MASK",
         env = "AGT_GRANT_BASH",
-        default_value = "rwx",
+        default_value = "----",
+        allow_hyphen_values = true,
         value_parser = Mask::parse
     )]
     pub grant_bash: Mask,
@@ -533,6 +541,17 @@ impl Config {
             config::validate_dev_profile(&store, &grant.profile)?;
         }
         crate::tools_dev::resolve(&store, &config.grant_dev)?;
+        for (family, mask) in [
+            ("file", config.grant_file),
+            ("net", config.grant_net),
+            ("data", config.grant_data),
+            ("kb", config.grant_kb),
+            ("python", config.grant_python),
+            ("git", config.grant_git),
+            ("bash", config.grant_bash),
+        ] {
+            crate::grant::validate_grant(family, mask).map_err(|e| anyhow!(e))?;
+        }
 
         let mut origins = BTreeMap::new();
         for spec in config::KEYS {
@@ -990,13 +1009,16 @@ pub fn print_startup_info(
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "(disabled)".to_string())
     );
-    println!("  grant-file         : {}", config.grant_file);
-    println!("  grant-net          : {}", config.grant_net);
-    println!("  grant-data         : {}", config.grant_data);
-    println!("  grant-kb           : {}", config.grant_kb);
-    println!("  grant-python       : {}", config.grant_python);
-    println!("  grant-git          : {}", config.grant_git);
-    println!("  grant-bash         : {}", config.grant_bash);
+    println!("  grant-file         : {}", config.grant_file.grant_text());
+    println!("  grant-net          : {}", config.grant_net.grant_text());
+    println!("  grant-data         : {}", config.grant_data.grant_text());
+    println!("  grant-kb           : {}", config.grant_kb.grant_text());
+    println!(
+        "  grant-python       : {}",
+        config.grant_python.grant_text()
+    );
+    println!("  grant-git          : {}", config.grant_git.grant_text());
+    println!("  grant-bash         : {}", config.grant_bash.grant_text());
     if !config.grant_dev.is_empty() {
         println!(
             "  grant-dev          : {}",

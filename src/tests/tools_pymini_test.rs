@@ -19,7 +19,7 @@ fn temp_workspace(name: &str) -> PathBuf {
 /// Run `code` in a fresh workspace with default policy (read-write).
 fn run_rw(name: &str, code: &str) -> MiniPythonResponse {
     let root = temp_workspace(name);
-    run(code, &root, true, &MiniPolicy::default())
+    run(code, &root, MountPlan::ReadWrite, &MiniPolicy::default())
 }
 
 fn completed(resp: &MiniPythonResponse) -> &CodeOutput {
@@ -35,17 +35,21 @@ fn completed(resp: &MiniPythonResponse) -> &CodeOutput {
 #[tokio::test]
 async fn schema_rejects_invalid_requests() {
     // `code` is required and must be a string.
-    let resp = execute(&serde_json::json!({}), true).await;
+    let resp = execute(&serde_json::json!({}), MountPlan::ReadWrite).await;
     assert_eq!(resp.status, MiniPythonStatus::Error);
     let err = resp.error.unwrap();
     assert_eq!(err.code, MiniPythonErrorCode::InvalidInput);
 
-    let resp = execute(&serde_json::json!({ "code": 123 }), true).await;
+    let resp = execute(&serde_json::json!({ "code": 123 }), MountPlan::ReadWrite).await;
     assert_eq!(resp.status, MiniPythonStatus::Error);
 
     // Unknown fields are rejected (deny_unknown_fields): no omission-default
     // may become a security boundary.
-    let resp = execute(&serde_json::json!({ "code": "1", "timeout": 1 }), true).await;
+    let resp = execute(
+        &serde_json::json!({ "code": "1", "timeout": 1 }),
+        MountPlan::ReadWrite,
+    )
+    .await;
     assert_eq!(resp.status, MiniPythonStatus::Error);
     let err = resp.error.unwrap();
     assert_eq!(err.code, MiniPythonErrorCode::InvalidInput);
@@ -54,12 +58,20 @@ async fn schema_rejects_invalid_requests() {
 #[tokio::test]
 async fn source_size_and_nul_limits() {
     let oversized = format!("print({})", "x".repeat(MAX_CODE_BYTES + 1));
-    let resp = execute(&serde_json::json!({ "code": oversized }), true).await;
+    let resp = execute(
+        &serde_json::json!({ "code": oversized }),
+        MountPlan::ReadWrite,
+    )
+    .await;
     assert_eq!(resp.status, MiniPythonStatus::Error);
     assert_eq!(resp.error.unwrap().code, MiniPythonErrorCode::InvalidInput);
 
     let with_nul = "print('a\u{0}b')".to_string();
-    let resp = execute(&serde_json::json!({ "code": with_nul }), true).await;
+    let resp = execute(
+        &serde_json::json!({ "code": with_nul }),
+        MountPlan::ReadWrite,
+    )
+    .await;
     assert_eq!(resp.status, MiniPythonStatus::Error);
     assert_eq!(resp.error.unwrap().code, MiniPythonErrorCode::InvalidInput);
 }
@@ -94,12 +106,40 @@ fn stdlib_subset_imports_work() {
 }
 
 #[test]
+fn no_mount_denies_all_file_access() {
+    let root = temp_workspace("none");
+    std::fs::write(root.join("x.txt"), "hi").unwrap();
+    let resp = run(
+        "print(open('x.txt').read())",
+        &root,
+        MountPlan::None,
+        &MiniPolicy::default(),
+    );
+    assert_eq!(resp.status, MiniPythonStatus::Completed);
+    assert!(
+        completed(&resp).stderr.contains("PermissionError"),
+        "expected PermissionError traceback, got: {}",
+        completed(&resp).stderr
+    );
+
+    // Pure computation still works without a filesystem.
+    let resp = run(
+        "print(1 + 1)",
+        &root,
+        MountPlan::None,
+        &MiniPolicy::default(),
+    );
+    assert_eq!(resp.status, MiniPythonStatus::Completed);
+    assert_eq!(completed(&resp).stdout.trim(), "2");
+}
+
+#[test]
 fn ro_mode_denies_writes_structurally() {
     let root = temp_workspace("ro");
     let resp = run(
         "open('x.txt', 'w').write('hi')",
         &root,
-        false,
+        MountPlan::ReadOnly,
         &MiniPolicy::default(),
     );
     assert_eq!(resp.status, MiniPythonStatus::Completed);
@@ -130,7 +170,7 @@ Path('old.tmp').unlink()
 Path('out.txt').rename('renamed.txt')
 print('done')
 "#;
-    let resp = run(code, &root, true, &MiniPolicy::default());
+    let resp = run(code, &root, MountPlan::ReadWrite, &MiniPolicy::default());
     assert_eq!(resp.status, MiniPythonStatus::Completed, "{:?}", resp);
     assert_eq!(
         std::fs::read_to_string(root.join("renamed.txt")).unwrap(),
@@ -159,7 +199,7 @@ fn write_bytes_limit_surfaces_as_sandbox_oserror() {
     let resp = run(
         "open('big.txt', 'w').write('x' * 100)",
         &root,
-        true,
+        MountPlan::ReadWrite,
         &policy,
     );
     assert_eq!(resp.status, MiniPythonStatus::Completed);
@@ -179,7 +219,7 @@ fn suspension_limit_is_enforced_host_side() {
         ..MiniPolicy::default()
     };
     let code = "from pathlib import Path\nfor i in range(20):\n    Path('nope').exists()\nprint('unreachable')";
-    let resp = run(code, &root, true, &policy);
+    let resp = run(code, &root, MountPlan::ReadWrite, &policy);
     assert_eq!(resp.status, MiniPythonStatus::Error);
     let err = resp.error.unwrap();
     assert_eq!(err.code, MiniPythonErrorCode::ResourceLimit);
@@ -199,7 +239,7 @@ fn infinite_loop_hits_time_budget() {
         feed_duration: Duration::from_millis(200),
         ..MiniPolicy::default()
     };
-    let resp = run("while True: pass", &root, true, &policy);
+    let resp = run("while True: pass", &root, MountPlan::ReadWrite, &policy);
     assert_eq!(resp.status, MiniPythonStatus::Error);
     let err = resp.error.unwrap();
     assert_eq!(err.code, MiniPythonErrorCode::Timeout);
@@ -215,7 +255,7 @@ fn wall_clock_is_pinned_to_utc() {
     let resp = run(
         "import time, datetime\nprint(time.timezone)\nprint(time.tzname)\nprint(datetime.datetime.now().hour == time.gmtime(time.time()).tm_hour)",
         &root,
-        true,
+        MountPlan::ReadWrite,
         &MiniPolicy::default(),
     );
     assert_eq!(resp.status, MiniPythonStatus::Completed, "{:?}", resp);
@@ -248,7 +288,7 @@ fn script_raised_timeout_error_stays_completed() {
     let resp = run(
         "print('before')\nraise TimeoutError('my own timeout')",
         &root,
-        true,
+        MountPlan::ReadWrite,
         &policy,
     );
     assert_eq!(resp.status, MiniPythonStatus::Completed, "{:?}", resp);
@@ -279,7 +319,7 @@ fn budget_timeout_cannot_be_caught_by_the_script() {
     let resp = run(
         "try:\n    while True: pass\nexcept TimeoutError:\n    print('caught')",
         &root,
-        true,
+        MountPlan::ReadWrite,
         &policy,
     );
     assert_eq!(resp.status, MiniPythonStatus::Error, "{:?}", resp);
@@ -304,7 +344,7 @@ fn predictable_huge_allocation_hits_soft_memory_limit() {
     let resp = run(
         "x = b'x' * (2 * 1024 * 1024)\nprint('unreachable')",
         &root,
-        true,
+        MountPlan::ReadWrite,
         &policy,
     );
     assert_eq!(resp.status, MiniPythonStatus::Completed);
@@ -328,7 +368,7 @@ fn growing_container_hits_soft_memory_limit() {
     let resp = run(
         "a = []\nwhile True:\n    a.append(1)\nprint('unreachable')",
         &root,
-        true,
+        MountPlan::ReadWrite,
         &policy,
     );
     assert_eq!(resp.status, MiniPythonStatus::Completed);
@@ -351,7 +391,7 @@ fn oversized_output_keeps_tail_and_flags_truncation() {
         output_cap: 1024,
         ..MiniPolicy::default()
     };
-    let resp = run("print('A' * 5000)", &root, true, &policy);
+    let resp = run("print('A' * 5000)", &root, MountPlan::ReadWrite, &policy);
     assert_eq!(resp.status, MiniPythonStatus::Completed);
     let co = completed(&resp);
     assert!(co.stdout.len() <= 1024, "stdout len {}", co.stdout.len());
@@ -368,7 +408,12 @@ fn oversized_output_keeps_tail_and_flags_truncation() {
 fn unavailable_when_workspace_cannot_be_opened() {
     let missing = temp_workspace("unavail");
     std::fs::remove_dir_all(&missing).unwrap();
-    let resp = run("print(1)", &missing, true, &MiniPolicy::default());
+    let resp = run(
+        "print(1)",
+        &missing,
+        MountPlan::ReadWrite,
+        &MiniPolicy::default(),
+    );
     assert_eq!(resp.status, MiniPythonStatus::Error);
     assert_eq!(resp.error.unwrap().code, MiniPythonErrorCode::Unavailable);
 }
@@ -389,7 +434,7 @@ for path in ['/etc/passwd', '/tmp', '../secret']:
         pass
 print('done')
 "#;
-    let resp = run(code, &root, true, &MiniPolicy::default());
+    let resp = run(code, &root, MountPlan::ReadWrite, &MiniPolicy::default());
     assert_eq!(resp.status, MiniPythonStatus::Completed);
     let co = completed(&resp);
     assert!(
@@ -412,7 +457,7 @@ fn absolute_symlink_escape_is_refused() {
     let resp = run(
         "print(open('link.txt').read())",
         &root,
-        true,
+        MountPlan::ReadWrite,
         &MiniPolicy::default(),
     );
     assert_eq!(resp.status, MiniPythonStatus::Completed);
@@ -476,7 +521,7 @@ fn guard_files_are_modifiable_by_design() {
     let resp = run(
         "open('todo.md', 'w').write('# overwritten\\n')",
         &root,
-        true,
+        MountPlan::ReadWrite,
         &MiniPolicy::default(),
     );
     assert_eq!(resp.status, MiniPythonStatus::Completed);
@@ -493,7 +538,7 @@ fn host_paths_do_not_leak_into_output() {
     let resp = run(
         "print(__file__)\nraise ValueError('boom')",
         &root,
-        true,
+        MountPlan::ReadWrite,
         &MiniPolicy::default(),
     );
     assert_eq!(resp.status, MiniPythonStatus::Completed);
@@ -570,7 +615,7 @@ fn python_policy(python: &str) -> crate::runtime::Policy {
 
 #[test]
 fn tool_definitions_carry_the_mini_tool() {
-    let defs = crate::tools::get_tool_definitions(None, false, &python_policy("-wx"), |_| true);
+    let defs = crate::tools::get_tool_definitions(None, false, &python_policy("rwx-"), |_| true);
     let mini = defs
         .iter()
         .find(|d| d["function"]["name"] == "mini_python_interpreter")
@@ -581,16 +626,24 @@ fn tool_definitions_carry_the_mini_tool() {
         serde_json::json!(["code"])
     );
 
-    // A mask without `w` gets the read-only description (no write examples).
-    let defs = crate::tools::get_tool_definitions(None, false, &python_policy("--X"), |_| true);
+    // A read-only mount gets the read-only description (no write examples).
+    let defs = crate::tools::get_tool_definitions(None, false, &python_policy("r-X-"), |_| true);
     let mini = defs
         .iter()
         .find(|d| d["function"]["name"] == "mini_python_interpreter")
         .unwrap();
     assert_eq!(mini["function"]["description"], TOOL_DESCRIPTION_RO);
 
+    // No filesystem at all: neither `r` nor `w` is allowed.
+    let defs = crate::tools::get_tool_definitions(None, false, &python_policy("--X-"), |_| true);
+    let mini = defs
+        .iter()
+        .find(|d| d["function"]["name"] == "mini_python_interpreter")
+        .unwrap();
+    assert_eq!(mini["function"]["description"], TOOL_DESCRIPTION_NONE);
+
     // The tool respects --only-tools filtering like every other tool.
-    let defs = crate::tools::get_tool_definitions(None, false, &python_policy("-wx"), |n| {
+    let defs = crate::tools::get_tool_definitions(None, false, &python_policy("rwx-"), |n| {
         n != "mini_python_interpreter"
     });
     assert!(
@@ -604,32 +657,43 @@ async fn mini_python_uses_its_own_gate_only() {
     use crate::tools::{ToolRunDecisionKind, confirm_execute_tool};
     let args = &serde_json::json!({ "code": "print(1)" });
 
-    // x without w: auto-approved, read-only mount.
+    // r and x automatic, w denied: auto-approved, read-only mount.
     let d = confirm_execute_tool(
         "mini_python_interpreter",
         args,
-        &python_policy("--X"),
+        &python_policy("R-X-"),
         |_| true,
     )
     .await;
     assert!(d.proceed);
     assert_eq!(d.kind, ToolRunDecisionKind::AutoConfirm);
-    assert_eq!(d.mini_python_write, Some(false));
+    assert_eq!(d.mini_python_mount, Some(MountPlan::ReadOnly));
 
-    // x and w automatic: read-write mount.
+    // x and w automatic: read-write mount (w implies r).
     let d = confirm_execute_tool(
         "mini_python_interpreter",
         args,
-        &python_policy("-WX"),
+        &python_policy("-WX-"),
         |_| true,
     )
     .await;
     assert!(d.proceed);
-    assert_eq!(d.mini_python_write, Some(true));
+    assert_eq!(d.mini_python_mount, Some(MountPlan::ReadWrite));
+
+    // x only: no workspace filesystem.
+    let d = confirm_execute_tool(
+        "mini_python_interpreter",
+        args,
+        &python_policy("--X-"),
+        |_| true,
+    )
+    .await;
+    assert!(d.proceed);
+    assert_eq!(d.mini_python_mount, Some(MountPlan::None));
 
     // Non-mini tools carry no mini decision.
-    let mut policy = python_policy("-wx");
-    policy.file = crate::grant::Mask::parse("RWX").unwrap();
+    let mut policy = python_policy("rwx-");
+    policy.file = crate::grant::Mask::parse("RWX-").unwrap();
     let d = confirm_execute_tool(
         "calc",
         &serde_json::json!({ "expressions": ["1 + 1"] }),
@@ -638,7 +702,7 @@ async fn mini_python_uses_its_own_gate_only() {
     )
     .await;
     assert!(d.proceed);
-    assert_eq!(d.mini_python_write, None);
+    assert_eq!(d.mini_python_mount, None);
 }
 
 #[test]

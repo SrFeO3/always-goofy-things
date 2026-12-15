@@ -1888,17 +1888,12 @@ fn parse_required_paths(args: &Value) -> Result<Vec<String>> {
 /// Resolve a workspace-relative path without following a trailing symlink, so
 /// staging a link records the link itself even if it points outside.
 fn resolve_add_path(workspace: &Path, path: &str) -> Result<PathBuf> {
-    let mut depth: i32 = 0;
-    for component in Path::new(path).components() {
-        match component {
-            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
-                return Err(path_outside(format!("'{path}' is absolute")));
-            }
-            std::path::Component::ParentDir => depth -= 1,
-            std::path::Component::Normal(_) => depth += 1,
-            std::path::Component::CurDir => {}
+    match crate::literal_check::check_relative_path(path) {
+        Ok(()) => {}
+        Err(crate::literal_check::PathViolation::Absolute) => {
+            return Err(path_outside(format!("'{path}' is absolute")));
         }
-        if depth < 0 {
+        Err(crate::literal_check::PathViolation::Traversal) => {
             return Err(path_outside(format!("'{path}' escapes the workspace")));
         }
     }

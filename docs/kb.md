@@ -54,7 +54,7 @@ All optional - the KB works with none of them:
 
 | Option | Env var | What it does |
 |---|---|---|
-| `--unsafe-grant-kb <MASK>` | `AGT_GRANT_KB` | Grant for the five KB tools, ordered `r`/`w`/`x` (`x` is unused). `-` denies, lowercase asks, uppercase is automatic: `Rw-` = reads automatic and writes still ask, `RW-` = both automatic, `r--` = reads ask and writes denied. |
+| `--unsafe-grant-kb <MASK>` | `AGT_GRANT_KB` | Grant for the five KB tools (reads `r` and `w` only). `-` denies, lowercase asks, uppercase is automatic: `Rw--` = reads automatic and writes still ask, `RW--` = both automatic, `r---` = reads ask and writes denied. |
 | `--kb-max-bytes <num>` | `KB_MAX_BYTES` | Maximum bytes of a `kb_search` / `kb_read` result before truncation (default: 65536 = 64KB). |
 
 ### The KB folder and `-w, --working-dir`
@@ -68,11 +68,11 @@ All optional - the KB works with none of them:
 
 ### Tool confirmation (`kb_*`)
 
-- Reads (`kb_search` / `kb_schema` / `kb_read`) ask `y/N`; make them automatic with `--unsafe-grant-kb Rw-` (or `RW-`).
-- Writes (`kb_insert` / `kb_update`) ask too; `--unsafe-grant-kb RW-` runs them automatically.
-- To make writes impossible, deny `w`: `--unsafe-grant-kb r--` (or `R--`).
+- Reads (`kb_search` / `kb_schema` / `kb_read`) ask `y/N`; make them automatic with `--unsafe-grant-kb Rw--` (or `RW--`).
+- Writes (`kb_insert` / `kb_update`) ask too; `--unsafe-grant-kb RW--` runs them automatically.
+- To make writes impossible, deny `w`: `--unsafe-grant-kb r---` (or `R---`).
 - `/kb extract` and `/kb analyze` write knowledge rows, so they require KB writes to be automatic
-  (`--unsafe-grant-kb RW-`) up front and refuse to start otherwise.
+  (`--unsafe-grant-kb RW--`) up front and refuse to start otherwise.
 - The KB grant is independent: the `file` grant never applies to the KB tools.
 - `--only-tools` treats them like any other tool: omitted names are hidden from the LLM and
   refused. `/kb` is a CLI command, not a tool - `--only-tools` does not disable it.
@@ -202,7 +202,7 @@ path inside `data/`, e.g. `rfc9110.txt`); use that value verbatim in commands. C
 #### 1-3. Analyze it
 
 Extract the document with the job (it writes knowledge rows, so start the app with
-`--unsafe-grant-kb RW-`):
+`--unsafe-grant-kb RW--`):
 
 ```text
 /kb extract rfc9110.txt
@@ -312,7 +312,7 @@ near-duplicates.
 | `/kb` or `kb_*` are missing | Build with `--features kb` (the KB then lives under the app data directory: `<data dir>/kb/`) |
 | `/kb list` still shows `pending` | Expected: run `/kb extract` (How analysis works). Questions don't change the status |
 | Extract stops with `(MaxTurns); rerun to resume` | Rerun: finished chunks are skipped. Each chunk gets a turn budget scaled to its unit count; if it recurs, lower `--chunk-units` |
-| Writes keep pausing | Press `y` in interactive mode, or make the KB calls automatic with `--unsafe-grant-kb Rw-` (reads) or `RW-` (reads + writes); the `file` grant does not apply to KB tools |
+| Writes keep pausing | Press `y` in interactive mode, or make the KB calls automatic with `--unsafe-grant-kb Rw--` (reads) or `RW--` (reads + writes); the `file` grant does not apply to KB tools |
 | You changed a document | Replace the file and run `/kb sync` (same content -> skipped; changes -> a new version, old ones kept as history) |
 | Remove a document | `/kb delete rfc9110.txt` (current version) or `/kb delete rfc9110.txt --all-versions` |
 | Make a backup | `/kb backup` (writes `my-doc-library/db/backup/library-<timestamp>.sqlite` via `VACUUM INTO`) |

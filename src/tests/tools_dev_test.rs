@@ -38,7 +38,7 @@ fn tool_definition_lists_granted_actions() {
     // ignored by design, so nothing else may rely on the empty state.
     set_profiles(vec![DevProfile {
         name: "rust".to_string(),
-        mask: Mask::parse("r-X").unwrap(),
+        mask: Mask::parse("X").unwrap(),
         actions: preset("rust").unwrap(),
     }]);
 
@@ -54,7 +54,7 @@ fn tool_definition_lists_granted_actions() {
     assert!(enabled());
     assert_eq!(
         decision("test"),
-        Some((Mask::parse("r-X").unwrap(), Level::Auto))
+        Some((Mask::parse("X").unwrap(), Level::Auto))
     );
     assert_eq!(decision("missing"), None);
 }
@@ -106,8 +106,8 @@ fn selected_profiles_must_have_distinct_actions() {
         "collision",
         "[dev_commands.alpha]\nbuild = [\"true\"]\n\n[dev_commands.beta]\nbuild = [\"false\"]\n",
     );
-    let err = resolve(&store, &[grant("alpha", "rwx"), grant("beta", "rwx")])
-        .expect_err("colliding actions");
+    let err =
+        resolve(&store, &[grant("alpha", "x"), grant("beta", "x")]).expect_err("colliding actions");
     assert!(err.to_string().contains("[DEV_CONFIG_ERROR]"), "{err}");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -115,7 +115,7 @@ fn selected_profiles_must_have_distinct_actions() {
 #[test]
 fn selected_profile_must_exist() {
     let (dir, store) = store_with("missing", "");
-    let err = resolve(&store, &[grant("gamma", "rwx")]).expect_err("undefined profile");
+    let err = resolve(&store, &[grant("gamma", "x")]).expect_err("undefined profile");
     assert!(err.to_string().contains("[DEV_CONFIG_ERROR]"), "{err}");
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -206,7 +206,7 @@ pub(crate) fn summary() -> Vec<(String, Mask, usize)> {
         .collect()
 }
 
-/// Rendering of [`summary`] for one line: `rust:rwx (10 actions)`.
+/// Rendering of [`summary`] for one line: `rust:--x- (10 actions)`.
 pub(crate) fn summary_text() -> String {
     let entries: Vec<String> = summary()
         .into_iter()

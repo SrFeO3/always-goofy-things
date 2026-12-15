@@ -637,7 +637,7 @@ fn handle_config(
         println!("  \x1b[1mGrants (runtime only, never saved):\x1b[0m");
         println!("    \x1b[36mfile|net|data|kb|python|git|bash\x1b[0m  MASK");
         println!(
-            "    \x1b[90mMASK = r/w/x; '-' denied, lowercase confirmed, UPPERCASE automatic\x1b[0m"
+            "    \x1b[90mMASK = r/w/x/n (letters optional, order free); '-' denied, lowercase confirmed, UPPERCASE automatic\x1b[0m"
         );
         return Ok(());
     }
@@ -683,13 +683,13 @@ fn list_config(settings: &Settings, ctx: &ConfigCtx<'_>) -> Result<()> {
         println!("    {:<34}: {}{}", spec.toml, value, note);
     }
     let policy = crate::runtime::get();
-    println!("    {:<34}: {}", "grant-file", policy.file);
-    println!("    {:<34}: {}", "grant-net", policy.net);
-    println!("    {:<34}: {}", "grant-data", policy.data);
-    println!("    {:<34}: {}", "grant-kb", policy.kb);
-    println!("    {:<34}: {}", "grant-python", policy.python);
-    println!("    {:<34}: {}", "grant-git", policy.git);
-    println!("    {:<34}: {}", "grant-bash", policy.bash);
+    println!("    {:<34}: {}", "grant-file", policy.file.grant_text());
+    println!("    {:<34}: {}", "grant-net", policy.net.grant_text());
+    println!("    {:<34}: {}", "grant-data", policy.data.grant_text());
+    println!("    {:<34}: {}", "grant-kb", policy.kb.grant_text());
+    println!("    {:<34}: {}", "grant-python", policy.python.grant_text());
+    println!("    {:<34}: {}", "grant-git", policy.git.grant_text());
+    println!("    {:<34}: {}", "grant-bash", policy.bash.grant_text());
     println!(
         "    {:<34}: {}",
         "grant-dev",
@@ -995,6 +995,7 @@ fn apply_runtime(arg_str: &str, settings: &mut Settings) -> Result<()> {
         "file" | "net" | "data" | "kb" | "python" | "git" | "bash" => {
             let mask = crate::grant::Mask::parse(&kv.1).map_err(|e| anyhow!(e))?;
             let family = kv.0.clone();
+            crate::grant::validate_grant(&family, mask).map_err(|e| anyhow!(e))?;
             crate::runtime::update(|policy| match family.as_str() {
                 "file" => policy.file = mask,
                 "net" => policy.net = mask,

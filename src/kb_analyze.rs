@@ -55,7 +55,7 @@ pub(crate) fn require_write_approval(mask: crate::grant::Mask) -> Result<()> {
     }
     anyhow::bail!(
         "[KB_CONFIG_ERROR] Extract jobs write knowledge rows: rerun with \
-         `--unsafe-grant-kb RW-` (current: {mask}). Reads stay available under `R--`."
+         `--unsafe-grant-kb RW--` (current: {mask}). Reads stay available under `R---`."
     )
 }
 

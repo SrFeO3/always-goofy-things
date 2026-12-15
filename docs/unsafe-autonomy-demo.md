@@ -35,14 +35,14 @@ export LLM_MODEL="seaglass-alpha-free"
 ## 3. Run the agent (automatic grants)
 
 `R` / `W` / `X` = automatic (no confirm). Reads/writes and dev build/test run
-without prompts; `fetch_web` stays at the default `r--` and asks `y/N`.
+without prompts; `fetch_web` stays at the default `---n` and asks `y/N`.
 
 ```bash
 always-goofy-things --provider-extras opencode \
-  --unsafe-grant-file RW- \
-  --unsafe-grant-dev rust:R-X
-# go: --unsafe-grant-dev go:R-X
-# c:  --unsafe-grant-dev c:R-X
+  --unsafe-grant-file RW-- \
+  --unsafe-grant-dev rust:--X-
+# go: --unsafe-grant-dev go:--X-
+# c:  --unsafe-grant-dev c:--X-
 ```
 
 ## 4. Example: make a tiny CLI puzzle game
@@ -77,9 +77,9 @@ go run .    # Go
 ## Notes
 
 - Build/test use fixed `execute_dev_command` argv: rust=`cargo`, go=`go`, c=`make`.
-- `R` = automatic read, `W` = automatic write, `-` = denied/hidden.
+- `R` = automatic read, `W` = automatic write, `X` = automatic execution, `-` = denied/hidden.
 - Editors (`nano`, `vi`) and other human-facing dev tools are bundled with the toolchain.
-- Other families (net/python/git) keep defaults: `fetch_web` asks, python/git keep their masks. Hide one with e.g. `--unsafe-grant-python ---`.
+- Other families (net/python/git) keep defaults: `fetch_web` asks, python/git keep their masks. Hide one with e.g. `--unsafe-grant-python ----`.
 
 ## Image contents
 

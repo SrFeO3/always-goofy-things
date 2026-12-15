@@ -62,6 +62,17 @@ pub(crate) const MAX_CODE_BYTES: usize = 64 * 1024;
 /// Sandbox cwd (virtual) and mount point.
 const MOUNT_PATH: &str = "/work";
 
+/// Workspace mount mode for one sandbox run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MountPlan {
+    /// No workspace mount: file access fails.
+    None,
+    /// Mounted at `/work`, read-only.
+    ReadOnly,
+    /// Mounted at `/work`, read-write.
+    ReadWrite,
+}
+
 // ---------------------------------------------------------------------------
 // Tool definition
 // ---------------------------------------------------------------------------
@@ -69,19 +80,22 @@ const MOUNT_PATH: &str = "/work";
 /// `description` shown to the LLM for the default (`ask` / `rw`) capability.
 pub(crate) const TOOL_DESCRIPTION_RW: &str = "Execute a self-contained Python 3.14-subset program in a lightweight sandbox. Combine many operations into one script with loops and conditionals instead of making many small tool calls. The workspace root is the current directory: file paths are relative to the workspace root (e.g. open('data.csv'), Path('artifacts/report.json').write_text(data)). Do not start with '/' or '../', and paths outside the workspace do not exist. Use print() for the results you need; the value of the last expression is discarded. There is no network and no environment variables. The only built-in modules are json, re, math, collections, datetime, itertools, functools, pathlib, asyncio, dataclasses, base64, binascii, copy, os, random, time, typing, sys, and unicodedata. No other standard-library modules (csv, hashlib, struct, io, uuid, sqlite3) or third-party packages (numpy, pandas) exist.";
 
-/// `description` shown when the session runs read-only (`--mini-python-auto-confirm=ro`):
+/// `description` shown when the workspace is mounted read-only (`r`, no `w`):
 /// the path examples only read, and writes are announced as denied.
 pub(crate) const TOOL_DESCRIPTION_RO: &str = "Execute a self-contained Python 3.14-subset program in a lightweight sandbox. Combine many operations into one script with loops and conditionals instead of making many small tool calls. The workspace root is the current directory: file paths are relative to the workspace root (e.g. open('data.csv'), Path('src/main.rs').read_text()). Do not start with '/' or '../', and paths outside the workspace do not exist. Use print() for the results you need; the value of the last expression is discarded. There is no network and no environment variables. The only built-in modules are json, re, math, collections, datetime, itertools, functools, pathlib, asyncio, dataclasses, base64, binascii, copy, os, random, time, typing, sys, and unicodedata. No other standard-library modules (csv, hashlib, struct, io, uuid, sqlite3) or third-party packages (numpy, pandas) exist. File writes are denied in this session.";
 
+/// `description` shown when neither `r` nor `w` is allowed: no filesystem.
+pub(crate) const TOOL_DESCRIPTION_NONE: &str = "Execute a self-contained Python 3.14-subset program in a lightweight sandbox. Combine many operations into one script with loops and conditionals instead of making many small tool calls. There is no workspace filesystem in this session: file paths do not exist. Use print() for the results you need; the value of the last expression is discarded. There is no network and no environment variables. The only built-in modules are json, re, math, collections, datetime, itertools, functools, pathlib, asyncio, dataclasses, base64, binascii, copy, os, random, time, typing, sys, and unicodedata. No other standard-library modules (csv, hashlib, struct, io, uuid, sqlite3) or third-party packages (numpy, pandas) exist.";
+
 pub(crate) const CODE_PARAM_DESCRIPTION: &str = "A self-contained Python program. Use paths relative to the workspace root for files and print() the results you need. State does not persist between calls.";
 
-/// The `description` for the current capability: writes are denied in `ro`
-/// sessions and the tool definition must not promise them.
-pub(crate) fn tool_description(write: bool) -> &'static str {
-    if write {
-        TOOL_DESCRIPTION_RW
-    } else {
-        TOOL_DESCRIPTION_RO
+/// The `description` for the mount mode: the tool definition must not promise
+/// capabilities the sandbox does not have.
+pub(crate) fn tool_description(mount: MountPlan) -> &'static str {
+    match mount {
+        MountPlan::ReadWrite => TOOL_DESCRIPTION_RW,
+        MountPlan::ReadOnly => TOOL_DESCRIPTION_RO,
+        MountPlan::None => TOOL_DESCRIPTION_NONE,
     }
 }
 
@@ -240,10 +254,10 @@ enum RunOutcome {
 // Entry points
 // ---------------------------------------------------------------------------
 
-/// Execute one `mini_python_interpreter` call. `write` selects the mount mode
-/// (`ReadWrite` / `ReadOnly`) and comes from the per-call approval decision,
-/// never from the request.
-pub(crate) async fn execute(args: &serde_json::Value, write: bool) -> MiniPythonResponse {
+/// Execute one `mini_python_interpreter` call. `mount` selects the workspace
+/// mount mode and comes from the per-call approval decision, never from the
+/// request.
+pub(crate) async fn execute(args: &serde_json::Value, mount: MountPlan) -> MiniPythonResponse {
     let request: MiniPythonRequest = match serde_json::from_value(args.clone()) {
         Ok(request) => request,
         Err(_) => {
@@ -263,7 +277,7 @@ pub(crate) async fn execute(args: &serde_json::Value, write: bool) -> MiniPython
     let policy = MiniPolicy::default();
     tokio::task::spawn_blocking(move || {
         std::panic::catch_unwind(AssertUnwindSafe(|| {
-            run(&request.code, &root, write, &policy)
+            run(&request.code, &root, mount, &policy)
         }))
         .unwrap_or_else(|_| MiniPythonResponse::error(MiniPythonError::internal(), None))
     })
@@ -290,22 +304,29 @@ fn validate(request: &MiniPythonRequest) -> Option<MiniPythonError> {
 
 /// Synchronous core: build the sandbox, run `code` to completion, and
 /// normalize the result. Testable directly with a temporary workspace.
-pub(crate) fn run(code: &str, root: &Path, write: bool, policy: &MiniPolicy) -> MiniPythonResponse {
+pub(crate) fn run(
+    code: &str,
+    root: &Path,
+    mount: MountPlan,
+    policy: &MiniPolicy,
+) -> MiniPythonResponse {
     // 1. Workspace mount: the only host capability granted. Writes fail
     //    structurally on a ReadOnly mount; paths outside /work are
-    //    unreachable in both modes.
+    //    unreachable in both modes. MountPlan::None mounts nothing.
     let mut table = MountTable::new();
-    let mode = if write {
-        MountMode::ReadWrite
-    } else {
-        MountMode::ReadOnly
-    };
-    let mount = match Mount::new(MOUNT_PATH, root, mode, Some(policy.write_bytes_limit)) {
-        Ok(mount) => mount.with_memory_usage_limit(policy.mount_memory_limit),
-        Err(_) => return MiniPythonResponse::error(MiniPythonError::unavailable(), None),
-    };
-    if table.push_mount(mount).is_err() {
-        return MiniPythonResponse::error(MiniPythonError::unavailable(), None);
+    if mount != MountPlan::None {
+        let mode = if mount == MountPlan::ReadWrite {
+            MountMode::ReadWrite
+        } else {
+            MountMode::ReadOnly
+        };
+        let workspace = match Mount::new(MOUNT_PATH, root, mode, Some(policy.write_bytes_limit)) {
+            Ok(workspace) => workspace.with_memory_usage_limit(policy.mount_memory_limit),
+            Err(_) => return MiniPythonResponse::error(MiniPythonError::unavailable(), None),
+        };
+        if table.push_mount(workspace).is_err() {
+            return MiniPythonResponse::error(MiniPythonError::unavailable(), None);
+        }
     }
 
     // 2. OsPolicy: system wall clock pinned to UTC, sleeps return immediately,

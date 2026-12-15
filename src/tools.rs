@@ -29,7 +29,6 @@ use std::fs;
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -118,68 +117,6 @@ pub(crate) fn bash_available() -> bool {
 }
 
 pub(crate) const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10MB
-
-/// Rejected shell metacharacters (including `|`, so pipelines are disallowed).
-const DENY_SHELL_METACHAR_LIST: &[char] = &[
-    ';', '&', '|', '<', '>', '$', '`', '(', ')', '{', '}', '~', '\'', '"', '\\', '\n', '\r',
-];
-
-/// Programs that must never run (interactive / session-taking).
-const INTERACTIVE_COMMAND_LIST: &[&str] = &[
-    "nano", "vim", "vi", "emacs", "less", "more", "top", "htop", "ssh", "tmux", "screen",
-];
-
-static ALLOW_COMMAND_LIST_RE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    ALLOW_COMMAND_LIST
-        .iter()
-        .map(|&pattern| {
-            // Require a word boundary so `^diff` does not also match `diffstat`.
-            let regex = match pattern.strip_suffix('$') {
-                Some(stem) => format!("{stem}\\s*$"),
-                None => format!("{pattern}(\\s|$)"),
-            };
-            Regex::new(&regex).unwrap()
-        })
-        .collect()
-});
-
-static ABSOLUTE_PATH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|[\s=])/").unwrap());
-
-static PATH_TRAVERSAL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(^|[\s=])\.\.($|[\s/])|/\.\.($|[\s/])").unwrap());
-
-fn has_shell_metachar(command: &str) -> bool {
-    command
-        .chars()
-        .any(|c| DENY_SHELL_METACHAR_LIST.contains(&c))
-}
-
-fn is_allowed_command(command: &str) -> bool {
-    ALLOW_COMMAND_LIST_RE.iter().any(|re| re.is_match(command))
-}
-
-/// A leading `NAME=value` can hijack `PATH` (or another lookup) for the command.
-fn has_env_assignment(command: &str) -> bool {
-    let head = command.split_whitespace().next().unwrap_or("");
-    match head.split_once('=') {
-        Some((name, _)) => {
-            !name.is_empty()
-                && name
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        }
-        None => false,
-    }
-}
-
-fn is_interactive_command(command: &str) -> bool {
-    command
-        .split_whitespace()
-        .next()
-        .is_some_and(|program| INTERACTIVE_COMMAND_LIST.contains(&program))
-}
 
 /// Canonicalized workspace root, registered once at startup (CLI / GUI).
 static WORKSPACE_ROOT: OnceLock<PathBuf> = OnceLock::new();
@@ -287,9 +224,9 @@ pub struct ToolRunDecision {
     pub proceed: bool,
     pub kind: ToolRunDecisionKind,
     pub reason: Option<String>,
-    /// `Some(write)` when a `mini_python_interpreter` call is approved,
+    /// `Some(mode)` when a `mini_python_interpreter` call is approved,
     /// `None` for all other tools. Filled by the dedicated mini gate only.
-    pub mini_python_write: Option<bool>,
+    pub mini_python_mount: Option<crate::tools_pymini::MountPlan>,
 }
 
 impl ToolRunDecision {
@@ -299,7 +236,7 @@ impl ToolRunDecision {
             proceed,
             kind,
             reason,
-            mini_python_write: None,
+            mini_python_mount: None,
         }
     }
 }
@@ -711,9 +648,7 @@ pub fn get_tool_definitions(
             "type": "function",
             "function": {
                 "name": "mini_python_interpreter",
-                "description": crate::tools_pymini::tool_description(
-                    policy.python.allows(Class::Write)
-                ),
+                "description": crate::tools_pymini::tool_description(python_mount(policy)),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -769,7 +704,7 @@ pub(crate) async fn execute_tool<F>(
     name: &str,
     args: &serde_json::Value,
     context: &ToolExecutionContext<'_, F>,
-    mini_python_write: Option<bool>,
+    mini_python_mount: Option<crate::tools_pymini::MountPlan>,
 ) -> Result<serde_json::Value>
 where
     F: Fn(&str) -> bool,
@@ -884,13 +819,13 @@ where
         "mini_python_interpreter" => {
             // Mount mode comes from the per-call approval decision, never the
             // request; a missing decision is an internal bug.
-            let Some(write) = mini_python_write else {
+            let Some(mount) = mini_python_mount else {
                 return Ok(serde_json::to_value(
                     crate::tools_pymini::MiniPythonResponse::internal_error_response(),
                 )?);
             };
             Ok(serde_json::to_value(
-                crate::tools_pymini::execute(args, write).await,
+                crate::tools_pymini::execute(args, mount).await,
             )?)
         }
         _ => Err(anyhow::anyhow!("[INVALID_TOOL] Unknown tool: {}", name)),
@@ -912,23 +847,14 @@ pub(crate) fn workspace_root_or_cwd() -> PathBuf {
 /// canonicalized result must stay under `root` (symlinks are resolved).
 /// Missing files are allowed as long as their parent resolves inside `root`.
 pub(crate) fn resolve_workspace_path(root: &Path, path: &str) -> Result<PathBuf> {
-    let mut depth: i32 = 0;
-    for component in Path::new(path).components() {
-        match component {
-            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
-                return Err(anyhow!(
-                    "[SECURITY_VIOLATION] Absolute paths are forbidden."
-                ));
-            }
-            std::path::Component::ParentDir => {
-                depth -= 1;
-            }
-            std::path::Component::Normal(_) => {
-                depth += 1;
-            }
-            std::path::Component::CurDir => {}
+    match crate::literal_check::check_relative_path(path) {
+        Ok(()) => {}
+        Err(crate::literal_check::PathViolation::Absolute) => {
+            return Err(anyhow!(
+                "[SECURITY_VIOLATION] Absolute paths are forbidden."
+            ));
         }
-        if depth < 0 {
+        Err(crate::literal_check::PathViolation::Traversal) => {
             return Err(anyhow!(
                 "[SECURITY_VIOLATION] Directory traversal outside workspace is forbidden."
             ));
@@ -1004,7 +930,7 @@ fn family_and_class(name: &str) -> Option<(Family, Class)> {
         | "stat_file" | "diff_files" => Some((Family::File, Class::Read)),
         "write_file" | "str_replace_editor" | "replace_text" => Some((Family::File, Class::Write)),
         "calc" => Some((Family::File, Class::Exec)),
-        "fetch_web" => Some((Family::Net, Class::Read)),
+        "fetch_web" => Some((Family::Net, Class::Network)),
         "data_search" | "data_schema" => Some((Family::Data, Class::Read)),
         "kb_search" | "kb_schema" | "kb_read" => Some((Family::Kb, Class::Read)),
         "kb_insert" | "kb_update" => Some((Family::Kb, Class::Write)),
@@ -1037,6 +963,20 @@ fn mask_of(policy: &crate::runtime::Policy, family: Family) -> Mask {
     }
 }
 
+/// Workspace mount mode chosen by the python grant: `r` read-only, `w`
+/// writable (implies `r`), neither no filesystem at all.
+fn python_mount(policy: &crate::runtime::Policy) -> crate::tools_pymini::MountPlan {
+    let read = policy.python.allows(Class::Read);
+    let write = policy.python.allows(Class::Write);
+    if write {
+        crate::tools_pymini::MountPlan::ReadWrite
+    } else if read {
+        crate::tools_pymini::MountPlan::ReadOnly
+    } else {
+        crate::tools_pymini::MountPlan::None
+    }
+}
+
 /// Whether the policy lets this tool exist at all (registration filter).
 /// Bash is additionally gated by `bash_available()`: with an empty allowlist
 /// there is nothing to run, so it is not registered.
@@ -1048,15 +988,10 @@ pub(crate) fn tool_allowed(policy: &crate::runtime::Policy, name: &str) -> bool 
         return false;
     };
     let mask = mask_of(policy, family);
-    match family {
-        Family::Bash => {
-            bash_available()
-                && (mask.allows(Class::Read)
-                    || mask.allows(Class::Write)
-                    || mask.allows(Class::Exec))
-        }
-        _ => mask.allows(class),
+    if family == Family::Bash && !bash_available() {
+        return false;
     }
+    mask.allows(class)
 }
 
 /// Confirms tool execution (via user interaction or auto-rules).
@@ -1087,7 +1022,7 @@ pub async fn confirm_execute_tool(
     let always_auto = matches!(name, "json_query" | "text_inspect");
 
     // Development commands use the grant of the profile that owns the action.
-    let (level, python_write, family_label, mask_text) = if name == "execute_dev_command" {
+    let (level, python_mount_plan, family_label, mask_text) = if name == "execute_dev_command" {
         let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
         match crate::tools_dev::decision(action) {
             Some((mask, level)) => (level, None, "dev", mask.to_string()),
@@ -1110,21 +1045,16 @@ pub async fn confirm_execute_tool(
             );
         };
         let mut classes = vec![base_class];
-        let mut python_write = None;
-        match family {
-            Family::Bash => {
-                let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                classes = vec![crate::reflex_literal::classify_command(command)];
+        let mut python_mount_plan = None;
+        if family == Family::Python {
+            // `r` mounts the workspace read-only, `w` writable (implies `r`).
+            if policy.python.allows(Class::Read) {
+                classes.push(Class::Read);
             }
-            Family::Python => {
-                // `w` decides the sandbox mount: read-only or read-write.
-                let write = policy.python.allows(Class::Write);
-                if write {
-                    classes.push(Class::Write);
-                }
-                python_write = Some(write);
+            if policy.python.allows(Class::Write) {
+                classes.push(Class::Write);
             }
-            _ => {}
+            python_mount_plan = Some(python_mount(policy));
         }
 
         let mask = mask_of(policy, family);
@@ -1132,7 +1062,7 @@ pub async fn confirm_execute_tool(
             Level::Ask if always_auto => Level::Auto,
             level => level,
         };
-        (level, python_write, family.label(), mask.to_string())
+        (level, python_mount_plan, family.label(), mask.to_string())
     };
     match level {
         Level::Deny => {
@@ -1151,7 +1081,7 @@ pub async fn confirm_execute_tool(
                 reason: Some(format!(
                     "allowed automatically by the {family_label} grant ({mask_text})"
                 )),
-                mini_python_write: python_write,
+                mini_python_mount: python_mount_plan,
             };
         }
         Level::Ask => {}
@@ -1187,7 +1117,7 @@ pub async fn confirm_execute_tool(
             proceed: true,
             kind: ToolRunDecisionKind::UserConfirm,
             reason: None,
-            mini_python_write: python_write,
+            mini_python_mount: python_mount_plan,
         }
     } else {
         ToolRunDecision::new(false, ToolRunDecisionKind::UserCancel, None)
@@ -2198,22 +2128,24 @@ async fn execute_bash(args: &serde_json::Value) -> Result<serde_json::Value> {
         .ok_or_else(|| anyhow!("[MISSING_PARAMETER] command is required"))?;
     let cmd_trim = command.trim();
 
-    if is_interactive_command(cmd_trim) {
+    if crate::literal_check::is_interactive_command(cmd_trim) {
         return Err(anyhow!(
             "[BASH_INTERACTIVE] Interactive commands are not allowed."
         ));
     }
 
-    let allowed = !has_shell_metachar(cmd_trim)
-        && !has_env_assignment(cmd_trim)
-        && is_allowed_command(cmd_trim);
+    let allowed = !crate::literal_check::has_shell_metachar(cmd_trim)
+        && !crate::literal_check::has_env_assignment(cmd_trim)
+        && crate::literal_check::is_allowed_command(cmd_trim, ALLOW_COMMAND_LIST);
 
     if !allowed {
         return Err(anyhow!("[BASH_NOT_WHITELISTED] Command not in whitelist."));
     }
 
     // Robust check for absolute paths and directory traversal
-    if ABSOLUTE_PATH_RE.is_match(cmd_trim) || PATH_TRAVERSAL_RE.is_match(cmd_trim) {
+    if crate::literal_check::has_absolute_path_token(cmd_trim)
+        || crate::literal_check::has_traversal_token(cmd_trim)
+    {
         return Err(anyhow!(
             "[SECURITY_VIOLATION] Absolute paths or directory traversal detected in bash command."
         ));

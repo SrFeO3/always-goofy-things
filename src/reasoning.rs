@@ -684,7 +684,7 @@ pub(crate) async fn run_reasoning_loop<'a>(
                         &call.function.name,
                         &args,
                         &tool_context,
-                        tool_call_decision.mini_python_write,
+                        tool_call_decision.mini_python_mount,
                     )
                     .await
                     {
