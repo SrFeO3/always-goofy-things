@@ -34,6 +34,7 @@ fn cfg(only_tools: Vec<ToolName>) -> Config {
         no_log: false,
         kb_max_bytes: 65536,
         grant_file: crate::grant::Mask::parse("rwx-").unwrap(),
+        grant_fs_delete: crate::grant::Mask::parse("----").unwrap(),
         grant_net: crate::grant::Mask::parse("n").unwrap(),
         grant_data: crate::grant::Mask::parse("r---").unwrap(),
         grant_kb: crate::grant::Mask::parse("rw--").unwrap(),
@@ -136,11 +137,14 @@ fn is_tool_enabled_all_tools_when_unset() {
         "data_search",
         "data_schema",
         "calc",
+        "move_file",
     ] {
         assert!(config.is_tool_enabled(name), "expected '{}' enabled", name);
     }
     // execute_bash is unavailable while the built-in allowlist is empty.
     assert!(!config.is_tool_enabled("execute_bash"));
+    // delete_file is opt-in via --unsafe-grant-fs-delete.
+    assert!(!config.is_tool_enabled("delete_file"));
 }
 
 #[test]
@@ -183,6 +187,39 @@ fn only_tools_accepts_file_utility_names() {
         config.only_tools,
         vec![ToolName::StatFile, ToolName::DiffFiles]
     );
+
+    let config = Config::try_parse_from(["agt", "--only-tools", "delete_file,move_file"]).unwrap();
+    assert_eq!(
+        config.only_tools,
+        vec![ToolName::DeleteFile, ToolName::MoveFile]
+    );
+}
+
+#[test]
+fn fs_delete_grant_defaults_to_none_and_parses() {
+    let config = Config::try_parse_from(["agt"]).unwrap();
+    assert_eq!(
+        config.grant_fs_delete,
+        crate::grant::Mask::parse("----").unwrap()
+    );
+
+    let config = Config::try_parse_from(["agt", "--unsafe-grant-fs-delete", "W"]).unwrap();
+    assert_eq!(
+        config.grant_fs_delete,
+        crate::grant::Mask::parse("W").unwrap()
+    );
+}
+
+#[test]
+fn file_operations_section_lists_enabled_move_and_delete() {
+    let enabled = |n: &str| matches!(n, "move_file" | "delete_file");
+    let sections = base_system_sections(enabled, false).join("\n\n");
+    assert!(
+        sections.contains("## 2-2. File Operations (move_file, delete_file)"),
+        "{sections}"
+    );
+    assert!(sections.contains("- move_file:"));
+    assert!(sections.contains("- delete_file:"));
 }
 
 #[test]
@@ -246,8 +283,13 @@ fn system_message_full_when_all_enabled() {
     );
     assert!(!msg.content.contains("## 2-1. Command Execution"));
     assert!(msg.content.contains(
-        "## 2-2. File Operations (read_file, str_replace_editor, replace_text, write_file)"
+        "## 2-2. File Operations (read_file, str_replace_editor, replace_text, write_file, move_file)"
     ));
+    assert!(msg.content.contains("- move_file:"));
+    assert!(
+        !msg.content.contains("delete_file"),
+        "delete_file must stay hidden until fs_delete is granted"
+    );
     assert!(
         msg.content
             .contains("- str_replace_editor: Replace one exact string block; prefer it over write_file for partial edits.")

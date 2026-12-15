@@ -1696,6 +1696,7 @@ fn mask(text: &str) -> Mask {
 fn policy(file: &str, kb: &str, python: &str, git: &str) -> crate::runtime::Policy {
     crate::runtime::Policy {
         file: mask(file),
+        fs_delete: mask("----"),
         net: mask("n"),
         data: mask("r---"),
         kb: mask(kb),

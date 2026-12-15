@@ -641,6 +641,7 @@ fn forbidden_reason(path: &str) -> Option<&'static str> {
         | "auto-confirm"
         | "allow-unsafe-dev"
         | "grant-file"
+        | "grant-fs-delete"
         | "grant-net"
         | "grant-data"
         | "grant-kb"

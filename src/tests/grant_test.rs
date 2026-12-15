@@ -82,6 +82,7 @@ fn validate_grant_rejects_letters_a_family_does_not_use() {
     assert!(validate_grant("git", Mask::parse("rw").unwrap()).is_ok());
     assert!(validate_grant("bash", Mask::parse("x").unwrap()).is_ok());
     assert!(validate_grant("dev", Mask::parse("x").unwrap()).is_ok());
+    assert!(validate_grant("fs_delete", Mask::parse("w").unwrap()).is_ok());
 
     assert_eq!(
         validate_grant("bash", Mask::parse("r").unwrap()).unwrap_err(),
@@ -94,4 +95,8 @@ fn validate_grant_rejects_letters_a_family_does_not_use() {
     assert!(validate_grant("net", Mask::parse("r").unwrap()).is_err());
     assert!(validate_grant("python", Mask::parse("rwxn").unwrap()).is_err());
     assert!(validate_grant("dev", Mask::parse("w").unwrap()).is_err());
+    assert_eq!(
+        validate_grant("fs_delete", Mask::parse("r").unwrap()).unwrap_err(),
+        "the 'fs_delete' grant uses only 'w'; 'r' is not allowed"
+    );
 }

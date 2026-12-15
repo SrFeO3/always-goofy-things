@@ -57,6 +57,7 @@ fn secrets_and_dangerous_options_are_rejected() {
         "[kb]\nauto-confirm = \"rw\"\n",
         "grant-kb = \"RW-\"\n",
         "grant-file = \"RWX\"\n",
+        "grant-fs-delete = \"W--\"\n",
         "grant-net = \"R--\"\n",
         "[autonomy]\nfile = \"RWX\"\n",
     ] {

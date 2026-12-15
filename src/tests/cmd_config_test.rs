@@ -53,6 +53,11 @@ fn masks_change_at_runtime() {
     apply_runtime("file Rw--", &mut settings).expect("file mask");
     assert_eq!(crate::runtime::get().file, Mask::parse("Rw--").unwrap());
 
+    apply_runtime("fs-delete W--", &mut settings).expect("fs_delete mask");
+    assert_eq!(crate::runtime::get().fs_delete, Mask::parse("W--").unwrap());
+    apply_runtime("fs_delete w", &mut settings).expect("fs_delete alias");
+    assert_eq!(crate::runtime::get().fs_delete, Mask::parse("w").unwrap());
+
     apply_runtime("net N", &mut settings).expect("net mask");
     assert_eq!(crate::runtime::get().net, Mask::parse("N").unwrap());
 
@@ -60,6 +65,7 @@ fn masks_change_at_runtime() {
     assert_eq!(crate::runtime::get().python, Mask::parse("-WX-").unwrap());
 
     apply_runtime("net r", &mut settings).expect_err("letter net does not use");
+    apply_runtime("fs-delete r", &mut settings).expect_err("letter fs_delete does not use");
     apply_runtime("file nope", &mut settings).expect_err("bad mask");
     apply_runtime("nonsense rwx", &mut settings).expect_err("unknown key");
 

@@ -114,6 +114,8 @@ pub enum ToolName {
     TextInspect,
     StatFile,
     DiffFiles,
+    DeleteFile,
+    MoveFile,
     ExecuteBash,
     ExecuteDevCommand,
     FetchWeb,
@@ -152,6 +154,8 @@ impl ToolName {
             ToolName::TextInspect => "text_inspect",
             ToolName::StatFile => "stat_file",
             ToolName::DiffFiles => "diff_files",
+            ToolName::DeleteFile => "delete_file",
+            ToolName::MoveFile => "move_file",
             ToolName::ExecuteBash => "execute_bash",
             ToolName::ExecuteDevCommand => "execute_dev_command",
             ToolName::FetchWeb => "fetch_web",
@@ -404,6 +408,35 @@ pub fn get_tool_definitions(
                         "old_path": { "type": "string", "description": "Original file, relative to the workspace root." },
                         "new_path": { "type": "string", "description": "New file, relative to the workspace root." },
                         "context": { "type": "integer", "minimum": 0, "maximum": 10, "default": 3, "description": "Lines of context around each change (0-10)." }
+                    },
+                    "required": ["old_path", "new_path"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "delete_file",
+                "description": "Delete one regular file inside the workspace. Directories, symlinks, FIFOs, and devices are rejected; there is no recursive delete.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Path relative to the workspace root. Do not start with '/' or '../'." }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "move_file",
+                "description": "Move or rename one regular file inside the workspace. The destination must not already exist and its parent directory must already exist; parent directories are not created. Symlinks and directories are rejected.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "old_path": { "type": "string", "description": "Current path of the file, relative to the workspace root." },
+                        "new_path": { "type": "string", "description": "New path, relative to the workspace root. Must not exist." }
                     },
                     "required": ["old_path", "new_path"]
                 }
@@ -707,6 +740,8 @@ where
         "text_inspect" => crate::tools_inspect::execute_text_inspect(args).await,
         "stat_file" => crate::tools_fileinfo::execute_stat_file(args, context.max_result_bytes),
         "diff_files" => crate::tools_fileinfo::execute_diff_files(args, context.max_result_bytes),
+        "delete_file" => crate::tools_fileops::execute_delete_file(args),
+        "move_file" => crate::tools_fileops::execute_move_file(args),
         "list_directory" => {
             crate::tools_file::execute_list_directory(args, context.max_result_bytes)
         }
@@ -872,6 +907,7 @@ pub(crate) fn validate_path(path: &str) -> Result<()> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Family {
     File,
+    FsDelete,
     Net,
     Data,
     Kb,
@@ -884,6 +920,7 @@ impl Family {
     fn label(self) -> &'static str {
         match self {
             Family::File => "file",
+            Family::FsDelete => "fs_delete",
             Family::Net => "net",
             Family::Data => "data",
             Family::Kb => "kb",
@@ -900,7 +937,10 @@ fn family_and_class(name: &str) -> Option<(Family, Class)> {
     match name {
         "read_file" | "list_directory" | "search_text" | "json_query" | "text_inspect"
         | "stat_file" | "diff_files" => Some((Family::File, Class::Read)),
-        "write_file" | "str_replace_editor" | "replace_text" => Some((Family::File, Class::Write)),
+        "write_file" | "str_replace_editor" | "replace_text" | "move_file" => {
+            Some((Family::File, Class::Write))
+        }
+        "delete_file" => Some((Family::FsDelete, Class::Write)),
         "calc" => Some((Family::File, Class::Exec)),
         "fetch_web" => Some((Family::Net, Class::Network)),
         "data_search" | "data_schema" => Some((Family::Data, Class::Read)),
@@ -926,6 +966,7 @@ pub(crate) fn is_write_tool(name: &str) -> bool {
 fn mask_of(policy: &crate::runtime::Policy, family: Family) -> Mask {
     match family {
         Family::File => policy.file,
+        Family::FsDelete => policy.fs_delete,
         Family::Net => policy.net,
         Family::Data => policy.data,
         Family::Kb => policy.kb,

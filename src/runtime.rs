@@ -1,8 +1,8 @@
 //! Runtime safety policy, changeable with `/config` while the app runs.
 //!
-//! The policy is seven capability masks (file, net, data, kb, python, git,
-//! bash). It is never read from or written to `config.toml`; startup values come
-//! from the CLI or the environment.
+//! The policy is eight capability masks (file, fs_delete, net, data, kb,
+//! python, git, bash). It is never read from or written to `config.toml`;
+//! startup values come from the CLI or the environment.
 
 use std::sync::RwLock;
 
@@ -12,6 +12,7 @@ use crate::startup::Config;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Policy {
     pub(crate) file: Mask,
+    pub(crate) fs_delete: Mask,
     pub(crate) net: Mask,
     pub(crate) data: Mask,
     pub(crate) kb: Mask,
@@ -24,6 +25,7 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             file: crate::grant::FILE_DEFAULT,
+            fs_delete: crate::grant::FS_DELETE_DEFAULT,
             net: crate::grant::NET_DEFAULT,
             data: crate::grant::DATA_DEFAULT,
             kb: crate::grant::KB_DEFAULT,
@@ -39,6 +41,7 @@ impl Policy {
     pub(crate) fn from_config(config: &Config) -> Self {
         Self {
             file: config.grant_file,
+            fs_delete: config.grant_fs_delete,
             net: config.grant_net,
             data: config.grant_data,
             kb: config.grant_kb,

@@ -195,6 +195,29 @@ fn test_pretty_print_result_write_file_error() {
 }
 
 #[test]
+fn test_pretty_print_command_delete_and_move() {
+    pretty_print_command("delete_file", &serde_json::json!({ "path": "a.txt" }));
+    pretty_print_command(
+        "move_file",
+        &serde_json::json!({ "old_path": "a.txt", "new_path": "b.txt" }),
+    );
+}
+
+#[test]
+fn test_pretty_print_result_delete_and_move() {
+    pretty_print_result(
+        "delete_file",
+        &serde_json::json!({ "path": "a.txt", "deleted": true }),
+        None,
+    );
+    pretty_print_result(
+        "move_file",
+        &serde_json::json!({ "old_path": "a.txt", "new_path": "b.txt", "moved": true }),
+        None,
+    );
+}
+
+#[test]
 fn test_pretty_print_result_search_files_mode() {
     let result = serde_json::json!({
         "files": ["src/a.rs", "src/b.rs"],

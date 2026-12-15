@@ -584,6 +584,15 @@ pub fn pretty_print_result(name: &str, result: &Value, args_json: Option<&Value>
                 .unwrap_or(0);
             println!("[{} bytes ({})]", bytes, path);
         }
+        "delete_file" => {
+            let path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+            println!("[deleted ({})]", path);
+        }
+        "move_file" => {
+            let old = obj.get("old_path").and_then(|v| v.as_str()).unwrap_or("?");
+            let new = obj.get("new_path").and_then(|v| v.as_str()).unwrap_or("?");
+            println!("[moved ({} -> {})]", old, new);
+        }
         "str_replace_editor" => {
             let path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("?");
 
@@ -1511,6 +1520,18 @@ pub fn pretty_print_command(name: &str, args: &Value) {
             let new = args.get("new_path").and_then(|v| v.as_str()).unwrap_or("?");
             println!(
                 "-- Diff: {}{}{} {}{}{}",
+                C_YELLOW, old, RESET, C_YELLOW, new, RESET
+            );
+        }
+        "delete_file" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+            println!("-- Delete: {}{}{}", C_YELLOW, path, RESET);
+        }
+        "move_file" => {
+            let old = args.get("old_path").and_then(|v| v.as_str()).unwrap_or("?");
+            let new = args.get("new_path").and_then(|v| v.as_str()).unwrap_or("?");
+            println!(
+                "-- Move: {}{}{} -> {}{}{}",
                 C_YELLOW, old, RESET, C_YELLOW, new, RESET
             );
         }

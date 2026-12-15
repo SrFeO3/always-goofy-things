@@ -199,6 +199,7 @@ fn test_config() -> Config {
         no_log: false,
         kb_max_bytes: 1024,
         grant_file: crate::grant::Mask::parse("rwx-").unwrap(),
+        grant_fs_delete: crate::grant::Mask::parse("----").unwrap(),
         grant_net: crate::grant::Mask::parse("n").unwrap(),
         grant_data: crate::grant::Mask::parse("r---").unwrap(),
         grant_kb: crate::grant::Mask::parse("rw--").unwrap(),

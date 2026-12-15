@@ -158,6 +158,8 @@ impl FromStr for Mask {
 
 /// Default masks (CLI defaults).
 pub(crate) const FILE_DEFAULT: Mask = Mask::new([Level::Ask, Level::Ask, Level::Ask, Level::Deny]);
+pub(crate) const FS_DELETE_DEFAULT: Mask =
+    Mask::new([Level::Deny, Level::Deny, Level::Deny, Level::Deny]);
 pub(crate) const NET_DEFAULT: Mask = Mask::new([Level::Deny, Level::Deny, Level::Deny, Level::Ask]);
 pub(crate) const DATA_DEFAULT: Mask =
     Mask::new([Level::Ask, Level::Deny, Level::Deny, Level::Deny]);
@@ -174,6 +176,7 @@ pub(crate) const DEV_DEFAULT: Mask = Mask::new([Level::Deny, Level::Deny, Level:
 fn allowed_classes(name: &str) -> Option<&'static [Class]> {
     match name {
         "file" | "python" => Some(&[Class::Read, Class::Write, Class::Exec]),
+        "fs_delete" => Some(&[Class::Write]),
         "net" => Some(&[Class::Network]),
         "data" => Some(&[Class::Read]),
         "kb" | "git" => Some(&[Class::Read, Class::Write]),

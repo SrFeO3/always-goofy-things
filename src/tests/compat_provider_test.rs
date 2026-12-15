@@ -1427,6 +1427,21 @@ fn text_mode_shows_tool_errors_instead_of_success_text() {
 }
 
 #[test]
+fn text_mode_renders_delete_and_move_results() {
+    let deleted = json!({"path": "a.txt", "deleted": true});
+    assert_eq!(
+        render_tool_text(&deleted, "delete_file").unwrap(),
+        "Deleted a.txt"
+    );
+
+    let moved = json!({"old_path": "a.txt", "new_path": "b.txt", "moved": true});
+    assert_eq!(
+        render_tool_text(&moved, "move_file").unwrap(),
+        "Moved a.txt -> b.txt"
+    );
+}
+
+#[test]
 fn text_mode_renders_git_update_results() {
     // Same style as the read tools: tab-separated listings and one-line summaries.
     let add = json!({"staged": ["a.txt", "b.txt"], "removed": ["gone.txt"]});

@@ -69,6 +69,7 @@ mod tools_dev;
 mod tools_fetch;
 mod tools_file;
 mod tools_fileinfo;
+mod tools_fileops;
 mod tools_fuzzy;
 mod tools_git;
 mod tools_inspect;
@@ -157,6 +158,10 @@ async fn main() -> Result<()> {
             (
                 "grant_file",
                 serde_json::json!(runtime::get().file.to_string()),
+            ),
+            (
+                "grant_fs_delete",
+                serde_json::json!(runtime::get().fs_delete.to_string()),
             ),
             (
                 "grant_net",

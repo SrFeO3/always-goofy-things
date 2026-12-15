@@ -792,6 +792,21 @@ fn render_tool_text(result: &Value, tool_name: &str) -> Option<String> {
                 .unwrap_or(0);
             Some(format!("Written {} bytes to {}", bytes, path))
         }
+        "delete_file" => {
+            let path = result.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+            Some(format!("Deleted {}", path))
+        }
+        "move_file" => {
+            let old = result
+                .get("old_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            let new = result
+                .get("new_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            Some(format!("Moved {} -> {}", old, new))
+        }
         "str_replace_editor" => {
             let path = result.get("path").and_then(|v| v.as_str()).unwrap_or("?");
             let n = result

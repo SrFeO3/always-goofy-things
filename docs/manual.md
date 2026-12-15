@@ -64,7 +64,8 @@ When something is automatic, startup prints `[Warning] no confirmation for: …`
 
 | Family | Option | Env Var | Default | Used | Risk when automatic |
 | :-- | :-- | :-- | :-- | :-- | :-- |
-| `file` | `--unsafe-grant-file <MASK>` | `AGT_GRANT_FILE` | `rwx-` | `r` `w` `x` | workspace files can be read out or overwritten; there is no delete tool |
+| `file` | `--unsafe-grant-file <MASK>` | `AGT_GRANT_FILE` | `rwx-` | `r` `w` `x` | workspace files can be read out, overwritten, or moved |
+| `fs_delete` | `--unsafe-grant-fs-delete <MASK>` | `AGT_GRANT_FS_DELETE` | `(none)` | `w` | workspace files can be deleted without confirmation; there is no undo |
 | `net` | `--unsafe-grant-net <MASK>` | `AGT_GRANT_NET` | `---n` | `n` | page content enters the conversation unnoticed; private and loopback hosts are rejected |
 | `data` | `--unsafe-grant-data <MASK>` | `AGT_GRANT_DATA` | `r---` | `r` | whole tables can be pulled in; writes are rejected |
 | `kb` | `--unsafe-grant-kb <MASK>` | `AGT_GRANT_KB` | `rw--` | `r` `w` | knowledge can be added or silently annotated |
@@ -73,7 +74,7 @@ When something is automatic, startup prints `[Warning] no confirmation for: …`
 | `bash` | `--unsafe-grant-bash <MASK>` | `AGT_GRANT_BASH` | `(none)` | `x` | allow-listed commands run with your full privileges; there is no sandbox |
 | `dev` | `--unsafe-grant-dev <PROFILE[:MASK]>` | `AGT_GRANT_DEV` | `(none)` | `x` | every action you defined runs unanswered; the `argv` is not a sandbox |
 
-`dev` differs from the rest: each `--unsafe-grant-dev <PROFILE[:MASK]>` adds a profile with its own mask (default `--x-`), rather than one mask for the family. Both `bash` and `dev` show `(none)` and are hidden until you opt in: `bash`'s default mask denies every position (`----`), and `dev` has no profile until you name one.
+`dev` differs from the rest: each `--unsafe-grant-dev <PROFILE[:MASK]>` adds a profile with its own mask (default `--x-`), rather than one mask for the family. `bash`, `fs_delete`, and `dev` show `(none)` and are hidden until you opt in: `bash` and `fs_delete` default to masks that deny every position (`----`), and `dev` has no profile until you name one.
 
 ## Tools
 
@@ -87,6 +88,7 @@ Each table below is one family: the tools it covers, and the position each tool 
 | `read_file` | `r` | Read a file: text lines, images, audio, PDFs (`start`/`end` range) |
 | `write_file` | `w` | Create a file or replace the whole file |
 | `str_replace_editor` | `w` | Replace one exact string block (preferred for partial edits) |
+| `move_file` | `w` | Move or rename one regular file; destination must not exist and parent must exist |
 | `replace_text` | `w` | `sed -i` across files: every regex match, line-local; `dry_run` supported |
 | `search_text` | `r` | Regex search with globs, context lines, `invert`; respects `.gitignore` |
 | `json_query` | `r` | Query JSON/NDJSON with jq syntax (path or inline input) |
@@ -94,6 +96,12 @@ Each table below is one family: the tools it covers, and the position each tool 
 | `stat_file` | `r` | Type, size, mtime, mode, symlink target, text/binary/format hint |
 | `diff_files` | `r` | Unified diff of two files (like `diff -u`) with added/deleted counts |
 | `calc` | `x` | Deterministic arithmetic, unit/epoch conversion, decoding; accepts a list |
+
+### `fs_delete` family
+
+| Tool | Needs | Does |
+| :-- | :-- | :-- |
+| `delete_file` | `w` | Delete one regular file; directories, symlinks, and non-regular files are rejected |
 
 ### `net` family
 
@@ -154,6 +162,7 @@ Each table below is one family: the tools it covers, and the position each tool 
 ### Notes
 
 - `json_query` and `text_inspect` never prompt: they are side-effect free, so a granted `r` runs them automatically. Denying `r` still hides them.
+- `delete_file` is opt-in: its default `fs_delete` grant is `----` (`(none)`), and it needs `w` (e.g. `--unsafe-grant-fs-delete w`). `move_file` uses the `file` write grant.
 - `mini_python_interpreter` needs `x` to run. `r` mounts the workspace read-only, `w` mounts it writable (and implies `r`), and with neither the script has no filesystem at all. The default `rwx-` mounts it writable.
 - The `repo_*` tools exist only inside a git worktree, and the five write tools additionally need `w`.
 - `execute_bash` uses only `x`, and its default is `----`: the command's own reads, writes, and network use are not classified. The allowlist is what limits what may run, and it is empty today; when it is not, pass `--unsafe-grant-bash --x-` (or `--X-`).

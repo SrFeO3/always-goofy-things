@@ -635,7 +635,7 @@ fn handle_config(
         println!("    \x1b[36mle\x1b[0m  - max-reasoning-llm-errors (default: 5, 0 = unlimited)");
         println!("    \x1b[36mmodel\x1b[0m - llm-model");
         println!("  \x1b[1mGrants (runtime only, never saved):\x1b[0m");
-        println!("    \x1b[36mfile|net|data|kb|python|git|bash\x1b[0m  MASK");
+        println!("    \x1b[36mfile|fs-delete|net|data|kb|python|git|bash\x1b[0m  MASK");
         println!(
             "    \x1b[90mMASK = r/w/x/n (letters optional, order free); '-' denied, lowercase confirmed, UPPERCASE automatic\x1b[0m"
         );
@@ -684,6 +684,11 @@ fn list_config(settings: &Settings, ctx: &ConfigCtx<'_>) -> Result<()> {
     }
     let policy = crate::runtime::get();
     println!("    {:<34}: {}", "grant-file", policy.file.grant_text());
+    println!(
+        "    {:<34}: {}",
+        "grant-fs-delete",
+        policy.fs_delete.grant_text()
+    );
     println!("    {:<34}: {}", "grant-net", policy.net.grant_text());
     println!("    {:<34}: {}", "grant-data", policy.data.grant_text());
     println!("    {:<34}: {}", "grant-kb", policy.kb.grant_text());
@@ -992,9 +997,13 @@ fn apply_runtime(arg_str: &str, settings: &mut Settings) -> Result<()> {
             })?;
             settings.max_reasoning_llm_errors = val;
         }
-        "file" | "net" | "data" | "kb" | "python" | "git" | "bash" => {
+        "file" | "net" | "data" | "kb" | "python" | "git" | "bash" | "fs-delete" | "fs_delete" => {
             let mask = crate::grant::Mask::parse(&kv.1).map_err(|e| anyhow!(e))?;
-            let family = kv.0.clone();
+            let family = if kv.0 == "fs-delete" {
+                "fs_delete".to_string()
+            } else {
+                kv.0.clone()
+            };
             crate::grant::validate_grant(&family, mask).map_err(|e| anyhow!(e))?;
             crate::runtime::update(|policy| match family.as_str() {
                 "file" => policy.file = mask,
@@ -1004,9 +1013,17 @@ fn apply_runtime(arg_str: &str, settings: &mut Settings) -> Result<()> {
                 "python" => policy.python = mask,
                 "git" => policy.git = mask,
                 "bash" => policy.bash = mask,
+                "fs_delete" => policy.fs_delete = mask,
                 _ => unreachable!("family list and mask mapping must stay in sync"),
             });
-            log_policy_change(&family, &mask.to_string());
+            log_policy_change(
+                if family == "fs_delete" {
+                    "fs-delete"
+                } else {
+                    family.as_str()
+                },
+                &mask.to_string(),
+            );
         }
         _ => {
             return Err(anyhow!(

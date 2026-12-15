@@ -259,6 +259,17 @@ pub struct Config {
     )]
     pub grant_file: Mask,
 
+    /// Capability mask for delete_file (only `w` is read)
+    #[arg(
+        long = "unsafe-grant-fs-delete",
+        value_name = "MASK",
+        env = "AGT_GRANT_FS_DELETE",
+        default_value = "----",
+        allow_hyphen_values = true,
+        value_parser = Mask::parse
+    )]
+    pub grant_fs_delete: Mask,
+
     /// Capability mask for fetch_web (network reach)
     #[arg(
         long = "unsafe-grant-net",
@@ -543,6 +554,7 @@ impl Config {
         crate::tools_dev::resolve(&store, &config.grant_dev)?;
         for (family, mask) in [
             ("file", config.grant_file),
+            ("fs_delete", config.grant_fs_delete),
             ("net", config.grant_net),
             ("data", config.grant_data),
             ("kb", config.grant_kb),
@@ -656,6 +668,18 @@ fn base_system_sections(
         file_names.push("write_file");
         file_lines.push(
             "- write_file: Create a new file or fully replace an existing one; for new files and full rewrites only. Missing parent directories are created automatically.",
+        );
+    }
+    if is_enabled("move_file") {
+        file_names.push("move_file");
+        file_lines.push(
+            "- move_file: Move or rename one regular file inside the workspace (old_path, new_path). The destination must not exist and its parent directory must already exist; directories are not created.",
+        );
+    }
+    if is_enabled("delete_file") {
+        file_names.push("delete_file");
+        file_lines.push(
+            "- delete_file: Delete one regular file inside the workspace. Directories, symlinks, and non-regular files are rejected; there is no recursive delete.",
         );
     }
     if !file_names.is_empty() {
@@ -1010,6 +1034,10 @@ pub fn print_startup_info(
             .unwrap_or_else(|| "(disabled)".to_string())
     );
     println!("  grant-file         : {}", config.grant_file.grant_text());
+    println!(
+        "  grant-fs-delete    : {}",
+        config.grant_fs_delete.grant_text()
+    );
     println!("  grant-net          : {}", config.grant_net.grant_text());
     println!("  grant-data         : {}", config.grant_data.grant_text());
     println!("  grant-kb           : {}", config.grant_kb.grant_text());
@@ -1032,6 +1060,7 @@ pub fn print_startup_info(
     }
     let mut automatic: Vec<String> = [
         ("file", config.grant_file),
+        ("fs_delete", config.grant_fs_delete),
         ("net", config.grant_net),
         ("data", config.grant_data),
         ("kb", config.grant_kb),

@@ -9,6 +9,8 @@ fn from_config_copies_masks() {
         "agt",
         "--unsafe-grant-file",
         "Rw--",
+        "--unsafe-grant-fs-delete",
+        "W",
         "--unsafe-grant-net",
         "N",
         "--unsafe-grant-kb",
@@ -20,6 +22,7 @@ fn from_config_copies_masks() {
 
     let policy = Policy::from_config(&config);
     assert_eq!(policy.file, Mask::parse("Rw--").unwrap());
+    assert_eq!(policy.fs_delete, Mask::parse("W").unwrap());
     assert_eq!(policy.net, Mask::parse("N").unwrap());
     assert_eq!(policy.kb, Mask::parse("RW--").unwrap());
     assert_eq!(policy.bash, Mask::parse("X").unwrap());
@@ -45,6 +48,7 @@ fn leading_hyphen_masks_are_accepted() {
 fn defaults_are_confirm_first() {
     let policy = Policy::default();
     assert_eq!(policy.file.to_string(), "rwx-");
+    assert_eq!(policy.fs_delete.to_string(), "----");
     assert_eq!(policy.net.to_string(), "---n");
     assert_eq!(policy.data.to_string(), "r---");
     assert_eq!(policy.kb.to_string(), "rw--");
