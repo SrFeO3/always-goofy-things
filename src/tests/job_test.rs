@@ -1,7 +1,7 @@
 //! Tests for `src/job.rs`: check DSL, eval determinism, empty plan.
 
 use super::*;
-use crate::compat_provider::{LlmProvider, ProviderExtra};
+use crate::compat_provider::LlmProvider;
 use crate::compat_resilience::ToolResultFormat;
 use crate::llm_stats::Metrics;
 use crate::model::Settings;
@@ -180,7 +180,6 @@ fn test_config() -> Config {
         max_reasoning_llm_errors: 2,
         session_label: "job-test".to_string(),
         provider: None,
-        provider_extras: Vec::<ProviderExtra>::new(),
         tool_result_format: ToolResultFormat::JsonString,
         only_tools: Vec::<ToolName>::new(),
         output_file: None,

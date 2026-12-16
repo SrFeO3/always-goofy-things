@@ -10,7 +10,7 @@ use anyhow::{Result, anyhow};
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
-use crate::compat_provider::{LlmProvider, ProviderExtra};
+use crate::compat_provider::LlmProvider;
 use crate::compat_resilience::ToolResultFormat;
 use crate::config::{self, Origin};
 use crate::grant::Mask;
@@ -403,15 +403,6 @@ pub struct Config {
     #[arg(short = 'P', long, env = "LLM_PROVIDER", value_enum)]
     pub provider: Option<LlmProvider>,
 
-    /// Extra provider behaviors ("dialects") for gateways / non-major
-    /// providers (comma-separated or repeated).
-    #[arg(
-        long = "provider-extras",
-        env = "PROVIDER_EXTRAS",
-        value_delimiter = ','
-    )]
-    pub provider_extras: Vec<ProviderExtra>,
-
     /// How tool results are formatted when sent to the LLM
     #[arg(short = 'R', long, env = "TOOL_RESULT_FORMAT", value_enum, default_value_t = ToolResultFormat::JsonString)]
     pub tool_result_format: ToolResultFormat,
@@ -589,11 +580,6 @@ impl Config {
         selected
             && (self.git_available || !crate::tools_git::is_git_tool(name))
             && crate::tools::tool_allowed(&crate::runtime::get(), name)
-    }
-
-    /// Whether an extra provider behavior ("dialect") is enabled.
-    pub fn provider_extra_enabled(&self, extra: ProviderExtra) -> bool {
-        self.provider_extras.contains(&extra)
     }
 }
 

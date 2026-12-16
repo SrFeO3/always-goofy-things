@@ -20,7 +20,6 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::ValueEnum;
 
 use crate::config::{self, Origin};
 use crate::llm_stats::{Metrics, ModelTotals, fmt_ms};
@@ -794,7 +793,6 @@ fn copy_key(key: &str, source: &Config, target: &mut Config, settings: &mut Sett
             settings.llm_model = source.llm_model.clone();
         }
         "llm.provider" => target.provider = source.provider,
-        "llm.provider-extras" => target.provider_extras = source.provider_extras.clone(),
         "llm.tool-result-format" => target.tool_result_format = source.tool_result_format,
         "ui.verbose-level" => {
             target.verbose_level = source.verbose_level;
@@ -866,13 +864,6 @@ fn raw_value(key: &str, settings: &Settings, config: &Config) -> Option<String> 
         "llm.url" => config.llm_url.clone(),
         "llm.model" => settings.llm_model.clone(),
         "llm.provider" => config.provider.map(|p| p.to_string()).unwrap_or_default(),
-        "llm.provider-extras" => config
-            .provider_extras
-            .iter()
-            .filter_map(|p| p.to_possible_value())
-            .map(|v| v.get_name().to_string())
-            .collect::<Vec<_>>()
-            .join(","),
         "llm.tool-result-format" => config.tool_result_format.to_string(),
         "ui.verbose-level" => settings.verbose_level.to_string(),
         "ui.pretty-level" => settings.pretty_level.to_string(),
@@ -911,7 +902,6 @@ fn show_value(key: &str, settings: &Settings, config: &Config) -> String {
             .provider
             .map(|p| p.to_string())
             .unwrap_or_else(|| "(auto)".to_string()),
-        "llm.provider-extras" if config.provider_extras.is_empty() => "(none)".to_string(),
         "tools.only-tools" if config.only_tools.is_empty() => "all".to_string(),
         "db.type" if config.db_type.is_none() => "(none)".to_string(),
         "db.url" => match config.db_url.as_deref() {

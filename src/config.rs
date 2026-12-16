@@ -11,7 +11,7 @@ use clap::parser::ValueSource;
 use clap::{ArgMatches, ValueEnum};
 use toml_edit::{Array, DocumentMut, Item, Table, Value};
 
-use crate::compat_provider::{LlmProvider, ProviderExtra};
+use crate::compat_provider::LlmProvider;
 use crate::compat_resilience::ToolResultFormat;
 use crate::startup::{C_YELLOW, Config, RESET};
 use crate::tools::ToolName;
@@ -35,10 +35,6 @@ pub(crate) const KEYS: &[KeySpec] = &[
     KeySpec {
         toml: "llm.provider",
         arg: "provider",
-    },
-    KeySpec {
-        toml: "llm.provider-extras",
-        arg: "provider_extras",
     },
     KeySpec {
         toml: "llm.tool-result-format",
@@ -116,16 +112,7 @@ pub(crate) const KEYS: &[KeySpec] = &[
 
 /// Known tables and their allowed keys (for unknown-key warnings).
 const TABLES: &[(&str, &[&str])] = &[
-    (
-        "llm",
-        &[
-            "url",
-            "model",
-            "provider",
-            "provider-extras",
-            "tool-result-format",
-        ],
-    ),
+    ("llm", &["url", "model", "provider", "tool-result-format"]),
     ("ui", &["verbose-level", "pretty-level"]),
     (
         "limits",
@@ -339,12 +326,6 @@ fn set_field(config: &mut Config, key: &str, item: &Item) -> Result<()> {
         "llm.url" => config.llm_url = string(item, key)?.to_string(),
         "llm.model" => config.llm_model = string(item, key)?.to_string(),
         "llm.provider" => config.provider = Some(value_enum::<LlmProvider>(item, key)?),
-        "llm.provider-extras" => {
-            config.provider_extras = strings(item, key)?
-                .iter()
-                .map(|s| value_enum_str::<ProviderExtra>(s, key))
-                .collect::<Result<Vec<_>>>()?;
-        }
         "llm.tool-result-format" => {
             config.tool_result_format = value_enum::<ToolResultFormat>(item, key)?;
         }
@@ -420,7 +401,6 @@ pub(crate) fn canonical_key(raw: &str) -> String {
         "model" | "llm-model" => "llm.model",
         "llm-url" => "llm.url",
         "provider" | "llm-provider" => "llm.provider",
-        "provider-extras" => "llm.provider-extras",
         "tool-result-format" => "llm.tool-result-format",
         "only-tools" => "tools.only-tools",
         "db-type" => "db.type",
@@ -452,14 +432,6 @@ fn parse_value(key: &str, raw: &str) -> Result<Item> {
         "llm.tool-result-format" => {
             value_enum_str::<ToolResultFormat>(raw, key)?;
             Value::from(raw)
-        }
-        "llm.provider-extras" => {
-            let mut array = Array::new();
-            for part in split_list(raw) {
-                value_enum_str::<ProviderExtra>(&part, key)?;
-                array.push(part);
-            }
-            Value::Array(array)
         }
         "tools.only-tools" => {
             let mut array = Array::new();

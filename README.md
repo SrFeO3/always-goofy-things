@@ -35,7 +35,7 @@ export LLM_URL="https://generativelanguage.googleapis.com/v1beta/openai/chat/com
 cargo run -- -m gemini-3.5-flash-lite
 ```
 
-Other OpenAI-compatible gateways such as OpenRouter work the same way; `--llm-provider` selects the API format (OpenAI- or Anthropic-compatible), and [`--provider-extras`](docs/manual.md#provider-extras-provider_extras) adds extras like OpenCode Go.
+Other OpenAI-compatible gateways such as OpenRouter work the same way; `--llm-provider` selects the API format (OpenAI- or Anthropic-compatible). OpenCode's proprietary required session header is sent automatically.
 
 Try one of these queries:
 - "Who are you and what tools can you use?"
@@ -52,7 +52,7 @@ With OpenCode Go:
 ```bash
 export LLM_URL="https://opencode.ai/inference/go/openai/v1/chat/completions"
  export LLM_API_KEY="..."
-cargo run -- --provider-extras opencode -m muse-ember-1.1-free
+cargo run -- -m muse-ember-1.1-free
 ```
 
 ### Query Examples

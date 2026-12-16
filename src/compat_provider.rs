@@ -37,14 +37,6 @@ impl fmt::Display for LlmProvider {
     }
 }
 
-/// Extra provider behaviors ("dialects") for gateways / non-major providers.
-#[derive(Debug, Copy, Clone, PartialEq, clap::ValueEnum)]
-pub enum ProviderExtra {
-    /// OpenCode Go: send `x-opencode-session` with the stable per-conversation
-    /// session UUID (`Session.id`, UUIDv4; empty id => header skipped).
-    Opencode,
-}
-
 #[derive(Serialize)]
 struct OpenAiRequestDto {
     model: String,
@@ -106,6 +98,18 @@ struct AnthropicRequestDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     thinking: Option<serde_json::Value>,
     stream: bool,
+}
+
+/// Whether `url` targets OpenCode (`opencode.ai` or a subdomain).
+pub fn is_opencode_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "opencode.ai" || host.ends_with(".opencode.ai")
 }
 
 /// Detect LLM provider from URL

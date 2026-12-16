@@ -16,7 +16,6 @@ fn cfg(only_tools: Vec<ToolName>) -> Config {
         max_reasoning_llm_errors: 5,
         session_label: "default".to_string(),
         provider: None,
-        provider_extras: Vec::new(),
         tool_result_format: ToolResultFormat::JsonString,
         output_file: None,
         max_reasoning_turns: 30,
@@ -226,24 +225,6 @@ fn file_operations_section_lists_enabled_move_and_delete() {
 fn only_tools_rejects_unknown_name() {
     let result = Config::try_parse_from(["agt", "--only-tools", "rm_rf"]);
     assert!(result.is_err(), "unknown tool name must fail at parse time");
-}
-
-#[test]
-fn provider_extras_parses_and_enabled_check() {
-    let config = Config::try_parse_from(["agt", "--provider-extras", "opencode"]).unwrap();
-    assert!(config.provider_extra_enabled(ProviderExtra::Opencode));
-
-    let config = Config::try_parse_from(["agt"]).unwrap();
-    assert!(!config.provider_extra_enabled(ProviderExtra::Opencode));
-}
-
-#[test]
-fn provider_extras_rejects_unknown_name() {
-    let result = Config::try_parse_from(["agt", "--provider-extras", "magic"]);
-    assert!(
-        result.is_err(),
-        "unknown provider extra must fail at parse time"
-    );
 }
 
 #[test]

@@ -994,6 +994,20 @@ fn test_detect_provider_routes_deepseek_anthropic_endpoint() {
     );
 }
 
+#[test]
+fn opencode_url_matches_host_and_subdomains_only() {
+    assert!(is_opencode_url(
+        "https://opencode.ai/inference/go/openai/v1/chat/completions"
+    ));
+    assert!(is_opencode_url(
+        "https://api.opencode.ai/v1/chat/completions"
+    ));
+    assert!(!is_opencode_url("https://opencode.ai.example.com/v1"));
+    assert!(!is_opencode_url("https://notopencode.ai/v1"));
+    assert!(!is_opencode_url("http://localhost:11434/api/chat"));
+    assert!(!is_opencode_url("not a url"));
+}
+
 // ------------------------------------------------------------------
 // Anthropic thinking-block preservation (signatures / redacted_thinking)
 // ------------------------------------------------------------------

@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 use serde_json::json;
 
 use crate::attach::AttachedFile;
-use crate::compat_provider::{self, LlmProvider, ProviderExtra, convert_anth_to_openai_format};
+use crate::compat_provider::{self, LlmProvider, convert_anth_to_openai_format};
 use crate::compat_resilience;
 use crate::compat_resilience::{extract_msg_base, merge_tool_call_delta, post_process_tool_calls};
 use crate::llm_stats::{CallStatus, LlmCallRecord, LlmRequestInfo, Metrics, format_token_line};
@@ -1000,8 +1000,9 @@ pub(crate) async fn call_llm(
             builder
         };
 
-        // Extra provider behaviors ("dialects") - see `ProviderExtra`.
-        if config.provider_extra_enabled(ProviderExtra::Opencode)
+        // OpenCode expects a stable session ID in `x-opencode-session` for
+        // routing and prompt caching.
+        if compat_provider::is_opencode_url(&config.llm_url)
             && let Some(sid) = messages
                 .first()
                 .map(|m| m.session_id.as_str())

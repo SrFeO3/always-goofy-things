@@ -40,7 +40,7 @@ export LLM_MODEL="muse-ember-1.1-free"
 without prompts; `fetch_web` stays at the default `---n` and asks `y/N`.
 
 ```bash
-always-goofy-things --provider-extras opencode \
+always-goofy-things \
   --unsafe-grant-file RW-- \
   --unsafe-grant-dev rust:--X-
 # go: --unsafe-grant-dev go:--X-

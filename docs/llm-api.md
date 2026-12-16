@@ -396,7 +396,7 @@ fn detect_provider(url: &str) -> LlmProvider {
 ```
 
 Notes:
-- `.../v1beta/openai/...` and `opencode.ai/inference/go/...` intentionally fall through to `OpenAi`/`OpenAiCompatible` (OpenAI Chat shape + `Authorization: Bearer` + `x-opencode-session` extra). Only direct `generativelanguage.googleapis.com` (non-`/openai/`) and Vertex `aiplatform.googleapis.com` become `Google`.
+- `.../v1beta/openai/...` and `opencode.ai/inference/go/...` intentionally fall through to `OpenAi`/`OpenAiCompatible` (OpenAI Chat shape + `Authorization: Bearer` + automatic `x-opencode-session` on `opencode.ai`). Only direct `generativelanguage.googleapis.com` (non-`/openai/`) and Vertex `aiplatform.googleapis.com` become `Google`.
 
 # Structured Outputs & JSON Parsing
 
@@ -536,3 +536,12 @@ fn extract_reasoning(message: &AssistantMessage) -> String {
 ### Client-held vs API-held state
 
 LLMs are stateless; only the history location differs. This app keeps history on the client (full `Session` resend every turn) and avoids API-held state (`previous_response_id` / `store` / `previous_interaction_id`), which gateways don't reliably support. A future native Gemini implementation does the same, including display-only `thought` signatures.
+
+# LLM Proxies / Gateways
+
+OpenCode Go (`opencode.ai`) requires a stable per-conversation session ID in
+`x-opencode-session` for routing and prompt caching; its docs do not cover every
+endpoint. This app therefore always sends the session UUIDv4 header to
+`opencode.ai` and subdomains, with no opt-in option, even where unused. No other
+proxy requires extra headers; optional ones include OpenRouter's `HTTP-Referer` /
+`X-Title` and Command Code's `x-cmd-zdr` (zero-data-retention opt-in).
