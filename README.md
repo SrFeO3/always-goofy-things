@@ -9,7 +9,7 @@ To demonstrate the core mechanics of iterative LLM function-calling and explore 
 
 ## Features
 - **Tool-Augmented Iteration**: Interleaves LLM calls with local computer operations; results feed back into the next call. Long work is split into a sequence of tasks, each in a fresh LLM session, and the LLM replans on its own between them to see it through.
-- **Open Standards & Fine-Grained Safety**: Supports Ollama, OpenAI (Chat Completions / Responses), and Anthropic-compatible APIs with streaming reasoning; each tool grant accepts an `r`/`w`/`x`/`n` mask the user sets (deny, confirm, or automatic per capability).
+- **Open Standards & Fine-Grained Safety**: Supports Ollama, OpenAI (Chat Completions / Responses), and Anthropic-compatible APIs with streaming reasoning; each tool grant accepts an `r`/`w`/`x`/`n` mask the user sets (deny, confirm, or automatic per capability). See [`--unsafe-grant-*`](docs/manual.md#grants-and-permissions) and the [autonomy demo](docs/unsafe-autonomy-demo.md).
 - **Local KB (`--features kb`)**: an optional local document library you can search and analyze with the AI. See [docs/kb.md](docs/kb.md).
 
 ## Requirements
@@ -42,7 +42,7 @@ Try one of these queries:
 - "@src/main.rs, @Cargo.toml Explain the structure of these files."
 - "Fetch RFC 9110 from the IETF website, extract the core changes regarding HTTP semantics compared to RFC 7230, and summarize them in 3 bullet points."
 
-Instead of per-call `y/N`, you can enable automatic grants on the host or in a container; they are powerful and dangerous. See [`--unsafe-grant-*`](docs/manual.md#grants-and-permissions) for the options, and [docs/unsafe-autonomy-demo.md](docs/unsafe-autonomy-demo.md) for a self-contained container demo.
+To enable more tools or skip per-call `y/N` prompts, see [Grants and Permissions](docs/manual.md#grants-and-permissions) and [Tool Restrictions](docs/manual.md#tool-restrictions---only-tools); automatic grants are powerful and dangerous. Try the [container demo](docs/unsafe-autonomy-demo.md) on a throwaway workspace.
 
 ## More Usage
 

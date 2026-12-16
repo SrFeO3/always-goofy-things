@@ -1,11 +1,13 @@
-# Unsafe Autonomy Demo (Dev Containers)
+# Fine-Grained Control over Unsafe Autonomy (Dev Containers)
 
 Self-contained Docker images with the agent binary and a Rust, Go, or C
 toolchain, set up to show **unsafe autonomy** on a throwaway workspace: reads,
 writes, and dev build/test run without `y/N`, so a flawed command can do real
-damage. Network reads keep the default grant and still ask.
+damage. Network reads keep the default grant and still ask. Granular scoping
+gives you as much control as possible, but it is not a safety guarantee.
 
-Images: `ghcr.io/srfeo3/always-goofy-things:rust-dev`, `:go-dev`, `:c-dev`.
+Images: `ghcr.io/srfeo3/always-goofy-things:rust-dev`,
+`ghcr.io/srfeo3/always-goofy-things:go-dev`, `ghcr.io/srfeo3/always-goofy-things:c-dev`.
 
 > [!CAUTION]
 > Automatic grants remove the confirmation gate. The agent can read, write, and
@@ -74,12 +76,46 @@ go run .    # Go
 ./game      # C
 ```
 
+## 6. Examples: more manual and automatic grants
+
+### 6-1. Enable `delete_file` (needs manual confirmation)
+
+`delete_file` is hidden by default (`fs_delete` is `(none)`). Granting `w`
+enables it; lowercase means each call still asks `y/N`. Deletion has no undo;
+the grant applies only to regular files in the workspace.
+
+```bash
+always-goofy-things --unsafe-grant-file RW-- --unsafe-grant-fs-delete w
+```
+
+```
+Create scratch.txt with a short note, delete it using delete_file, then list the
+remaining files.
+```
+
+### 6-2. Auto-allow `fetch_web` (runs automatically, no confirmation)
+
+`fetch_web` asks by default (`net` is `---n`). Uppercase `N` lets the agent make
+outbound requests without asking; fetched content also enters the conversation
+unreviewed. Avoid this for long runs without monitoring.
+
+```bash
+always-goofy-things --unsafe-grant-net ---N
+```
+
+```
+Fetch RFC 9110 from https://www.rfc-editor.org/rfc/rfc9110.html and summarize
+its HTTP methods.
+```
+
+See the [`--unsafe-grant-*`](manual.md#grants-and-permissions) option descriptions for details.
+
 ## Notes
 
 - Build/test use fixed `execute_dev_command` argv: rust=`cargo`, go=`go`, c=`make`.
-- `R` = automatic read, `W` = automatic write, `X` = automatic execution, `-` = denied/hidden.
+- Uppercase letters (`R`/`W`/`X`/`N`) run without asking; lowercase letters ask `y/N`; `-` = denied/hidden.
 - Editors (`nano`, `vi`) and other human-facing dev tools are bundled with the toolchain.
-- Other families (net/python/git) keep defaults: `fetch_web` asks, python/git keep their masks. Hide one with e.g. `--unsafe-grant-python ----`.
+- Other families (python/git) keep defaults. Hide one with e.g. `--unsafe-grant-python ----`.
 
 ## Image contents
 
