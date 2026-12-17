@@ -1073,6 +1073,11 @@ pub fn print_startup_info(
             automatic.join(", ")
         );
     }
+    if crate::tools::workspace_contains_app_private() {
+        println!(
+            "{C_YELLOW}[Warning] mini_python_interpreter filesystem mount is disabled: the workspace contains application-private directories.{RESET}"
+        );
+    }
     println!(
         "  llm-url            : {}{}",
         crate::secret::mask(&config.llm_url),

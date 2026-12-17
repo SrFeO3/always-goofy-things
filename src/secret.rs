@@ -1,8 +1,8 @@
 //! Secret acquisition and masking.
 //!
-//! Secrets come from the environment or an interactive prompt, never from a
-//! literal argument (argv and shell history are readable). They are masked in
-//! anything displayed or persisted.
+//! Simple masking of the LLM API key and database auth key in user-facing
+//! output, logs, and persisted sessions only; not a security boundary, and
+//! only 32+ byte values are masked to avoid a guessing oracle.
 
 use std::borrow::Cow;
 use std::io::IsTerminal;
@@ -19,9 +19,8 @@ use rustyline::hint::Hinter;
 use rustyline::history::DefaultHistory;
 use rustyline::validate::Validator;
 
-/// Exact-value masking is skipped below this length to avoid false positives
-/// (a two-character key would mask ordinary prose).
-const MIN_EXACT_LEN: usize = 8;
+/// Minimum total byte length for a registered secret; shorter values are not masked.
+const MIN_SECRET_BYTES: usize = 32;
 
 /// Registered secret values (values only; the env name is not stored).
 static SECRETS: RwLock<Vec<String>> = RwLock::new(Vec::new());
@@ -39,14 +38,44 @@ static URL_QUERY: LazyLock<regex::Regex> = LazyLock::new(|| {
     .expect("valid regex")
 });
 
-/// Remember a secret so later masking can redact it verbatim.
-pub(crate) fn register(value: &str) {
-    if value.len() < MIN_EXACT_LEN {
-        return;
+/// Whether the value meets the minimum registration length; entropy is not measured.
+pub(crate) fn is_maskable(value: &str) -> bool {
+    value.len() >= MIN_SECRET_BYTES
+}
+
+/// Register a secret for masking; returns false if it is too short.
+pub(crate) fn register(value: &str) -> bool {
+    if !is_maskable(value) {
+        return false;
     }
     let mut secrets = SECRETS.write().expect("secret registry poisoned");
     if !secrets.iter().any(|s| s == value) {
         secrets.push(value.to_string());
+    }
+    true
+}
+
+/// Whether `text` contains any registered secret value.
+pub(crate) fn contains_registered_secret(text: &str) -> bool {
+    let secrets = SECRETS.read().expect("secret registry poisoned");
+    secrets.iter().any(|secret| text.contains(secret.as_str()))
+}
+
+/// Whether any string value in a JSON value contains a registered secret.
+pub(crate) fn contains_registered_secret_json(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => contains_registered_secret(s),
+        serde_json::Value::Array(items) => items.iter().any(contains_registered_secret_json),
+        serde_json::Value::Object(map) => map.values().any(contains_registered_secret_json),
+        _ => false,
+    }
+}
+
+fn register_with_warning(value: &str, label: &str) {
+    if !register(value) {
+        eprintln!(
+            "[Warning] {label} is too short to register for masking (minimum {MIN_SECRET_BYTES} bytes); it will not be masked."
+        );
     }
 }
 
@@ -55,9 +84,12 @@ pub(crate) fn mask(text: &str) -> String {
     let mut out = text.to_string();
     {
         let secrets = SECRETS.read().expect("secret registry poisoned");
-        for secret in secrets.iter() {
-            if out.contains(secret) {
-                out = out.replace(secret, "***");
+        let mut ordered: Vec<&String> = secrets.iter().collect();
+        // Replace longer secrets first; a shorter substring must not partially mask a longer one.
+        ordered.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        for secret in ordered {
+            if out.contains(secret.as_str()) {
+                out = out.replace(secret.as_str(), "***");
             }
         }
     }
@@ -75,7 +107,13 @@ pub(crate) fn mask_json(value: &mut serde_json::Value) {
             }
         }
         serde_json::Value::Array(items) => items.iter_mut().for_each(mask_json),
-        serde_json::Value::Object(map) => map.values_mut().for_each(mask_json),
+        serde_json::Value::Object(map) => {
+            let entries = std::mem::take(map);
+            for (key, mut item) in entries {
+                mask_json(&mut item);
+                map.insert(mask(&key), item);
+            }
+        }
         _ => {}
     }
 }
@@ -93,7 +131,7 @@ pub(crate) fn resolve(
             if v.is_empty() {
                 return Ok(None);
             }
-            register(&v);
+            register_with_warning(&v, label);
             return Ok(Some(v));
         }
         (Some(v), _) => v,
@@ -108,7 +146,7 @@ pub(crate) fn resolve(
              omit the value to be prompted."
         ),
     };
-    register(&secret);
+    register_with_warning(&secret, label);
     Ok(Some(secret))
 }
 

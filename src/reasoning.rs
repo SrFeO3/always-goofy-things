@@ -569,26 +569,35 @@ pub(crate) async fn run_reasoning_loop<'a>(
                 let pretty = settings.pretty_level > 0;
                 let mut user_denied = false;
 
+                // Display copies mask secrets; execution uses the raw args.
+                let mut display_call = call.clone();
+                match &mut display_call.function.arguments {
+                    serde_json::Value::String(s) => *s = crate::secret::mask(s),
+                    value => crate::secret::mask_json(value),
+                }
+                let mut display_args = args.clone();
+                crate::secret::mask_json(&mut display_args);
+
                 // 0. Broken tool call diagnostic
                 pretty::pretty_print_broken_tool_call(
-                    &call,
-                    &args,
+                    &display_call,
+                    &display_args,
                     args_parse_error.as_deref(),
-                    &assistant_msg.content,
+                    &crate::secret::mask(&assistant_msg.content),
                 );
 
                 // 1. Show tool call request (LLM to Application)
                 println!("--- [TOOL EXECUTION REQUESTED] ---");
                 println!("Tool: {}{}{}", C_YELLOW, call.function.name, RESET);
                 if pretty {
-                    println!("Args (truncated): {}", pretty::truncate(&args),);
+                    println!("Args (truncated): {}", pretty::truncate(&display_args));
                 } else {
-                    println!("Args: {}{}{}", C_YELLOW, args, RESET);
+                    println!("Args: {}{}{}", C_YELLOW, display_args, RESET);
                 }
 
                 // 2. Pretty print command
                 if pretty {
-                    pretty::pretty_print_command(&call.function.name, &args);
+                    pretty::pretty_print_command(&call.function.name, &display_args);
                 }
 
                 // 3. Confirm and execute
@@ -703,7 +712,8 @@ pub(crate) async fn run_reasoning_loop<'a>(
                                             .unwrap_or_else(|| v.to_string())
                                     })
                                     .unwrap_or_default();
-                                let message: String = message.chars().take(512).collect();
+                                let message: String =
+                                    crate::secret::mask(&message).chars().take(512).collect();
                                 crate::applog::event(
                                     "error",
                                     "tool_error",
@@ -728,22 +738,31 @@ pub(crate) async fn run_reasoning_loop<'a>(
                     }
                 }
 
+                // The LLM gets the raw tool result; only the terminal display copy is masked here.
+                let tool_result_str = serde_json::to_string(&tool_result).unwrap();
+                let mut display_result = tool_result.clone();
+                crate::secret::mask_json(&mut display_result);
+
                 // 4. Pretty print result (only on Ok)
                 if pretty && !user_denied {
-                    pretty::pretty_print_result(&call.function.name, &tool_result, Some(&args));
+                    pretty::pretty_print_result(
+                        &call.function.name,
+                        &display_result,
+                        Some(&display_args),
+                    );
                 }
 
                 // 5. Show tool call response (Application to LLM)
-                let tool_result_str = serde_json::to_string(&tool_result).unwrap();
+                let display_result_str = serde_json::to_string(&display_result).unwrap();
                 if pretty {
                     println!(
                         "{}Tool Call Response: {}{}\n",
                         C_GRAY,
-                        pretty::truncate(&tool_result),
+                        pretty::truncate(&display_result),
                         RESET
                     );
                 } else {
-                    println!("Tool Call Response: {}\n", tool_result_str);
+                    println!("Tool Call Response: {}\n", display_result_str);
                 }
                 // Clone the label first: push_message borrows session mutably.
                 let label = session.label.clone();
@@ -898,12 +917,14 @@ pub(crate) async fn call_llm(
     let mut req_value = req.to_provider_json()?;
     let mut req_json = serde_json::to_string(&req_value)?;
     let mut request_bytes = req_json.len();
+    let display_llm_url = crate::secret::mask(&config.llm_url);
 
     // Debug output based on verbose_level
     match settings.verbose_level {
         3 | 4 => println!(
             "\x1b[90m--- [API REQUEST: {}] ---\n{}\x1b[0m",
-            config.llm_url, req_json
+            display_llm_url,
+            crate::secret::mask(&req_json)
         ),
         2 => {
             if settings.last_sent_count > 0 && settings.last_sent_count < req.messages.len() {
@@ -913,16 +934,18 @@ pub(crate) async fn call_llm(
                 let trunc_json = serde_json::to_string(&truncated_req)?;
                 println!(
                     "\x1b[90m--- [API REQUEST: {} (Verbose 2: Incremental)] ---\x1b[0m",
-                    config.llm_url
+                    display_llm_url
                 );
                 println!(
                     "\x1b[92;2;3m... [{} messages omitted] ...\x1b[0m\n\x1b[90m{}\x1b[0m",
-                    settings.last_sent_count, trunc_json
+                    settings.last_sent_count,
+                    crate::secret::mask(&trunc_json)
                 );
             } else {
                 println!(
                     "\x1b[90m--- [API REQUEST: {}] ---\n{}\x1b[0m",
-                    config.llm_url, req_json
+                    display_llm_url,
+                    crate::secret::mask(&req_json)
                 );
             }
         }
@@ -931,7 +954,7 @@ pub(crate) async fn call_llm(
             // Verbose 1+: Metadata
             println!(
                 "\x1b[90m--- [API REQUEST: {}] (Content-Length: {}) ---\x1b[0m",
-                config.llm_url,
+                display_llm_url,
                 req_json.len()
             );
         }
@@ -1052,7 +1075,8 @@ pub(crate) async fn call_llm(
             if settings.verbose_level >= 2 {
                 println!(
                     "\x1b[90m--- [API REQUEST: {} (Fallback: max_tokens)] ---\n{}\x1b[0m",
-                    config.llm_url, req_json
+                    display_llm_url,
+                    crate::secret::mask(&req_json)
                 );
             }
             res = apply_auth(&req_value).send().await?;
@@ -1142,7 +1166,7 @@ pub(crate) async fn call_llm(
             // comments (":" prefix). Both must be silently ignored by the client.
             if line.starts_with("event:") || line.starts_with(":") {
                 if settings.verbose_level >= 4 {
-                    println!("\x1b[90m[SSE] {}\x1b[0m", line);
+                    println!("\x1b[90m[SSE] {}\x1b[0m", crate::secret::mask(&line));
                 }
                 continue;
             }
@@ -1180,7 +1204,7 @@ pub(crate) async fn call_llm(
 
                 // 0. Verbose 4: Display all raw SSE lines
                 if settings.verbose_level >= 4 {
-                    println!("\x1b[90m[SSE] {}\x1b[0m", payload);
+                    println!("\x1b[90m[SSE] {}\x1b[0m", crate::secret::mask(payload));
                 }
 
                 // 0. Process Usage (Handle OpenAI format or Ollama native)
@@ -1208,7 +1232,7 @@ pub(crate) async fn call_llm(
                         .and_then(|v| v.as_array())
                         .is_some_and(|a| !a.is_empty());
                     if has_tool_calls {
-                        println!("\x1b[90m[TOOL RAW] {}\x1b[0m", payload);
+                        println!("\x1b[90m[TOOL RAW] {}\x1b[0m", crate::secret::mask(payload));
                     }
                 }
 
@@ -1257,10 +1281,10 @@ pub(crate) async fn call_llm(
             } else if let Err(e) = serde_json::from_str::<serde_json::Value>(payload) {
                 sse_parse_errors += 1;
                 if settings.verbose_level >= 1 {
+                    let preview: String = crate::secret::mask(payload).chars().take(120).collect();
                     println!(
                         "\x1b[93m[SSE Parse Warning] Skipping unparseable line: {} ({})\x1b[0m",
-                        payload.chars().take(120).collect::<String>(),
-                        e
+                        preview, e
                     );
                 }
             }

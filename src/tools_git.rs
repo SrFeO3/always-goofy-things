@@ -1897,14 +1897,8 @@ fn resolve_add_path(workspace: &Path, path: &str) -> Result<PathBuf> {
         }
     }
 
-    let absolute = workspace.join(path);
-    let resolved = match absolute
-        .parent()
-        .and_then(|parent| fs::canonicalize(parent).ok())
-    {
-        Some(parent) => parent.join(absolute.file_name().unwrap_or_default()),
-        None => absolute,
-    };
+    let resolved = crate::tools::resolve_workspace_path_no_follow(workspace, path)
+        .map_err(|err| path_outside(format!("'{path}' resolves outside the workspace: {err}")))?;
     if !resolved.starts_with(workspace) {
         return Err(path_outside(format!(
             "'{path}' resolves outside the workspace"
@@ -1941,20 +1935,14 @@ fn repo_path_for(repo: &Repo, absolute: &Path, label: &str) -> Result<BString> {
 /// Resolve a repo-relative path against the worktree without following its
 /// final component. Intermediate symlinks are resolved and must stay inside.
 fn checked_worktree_path(repo: &Repo, repo_path: &str) -> Result<PathBuf> {
-    let absolute = repo.worktree.join(Path::new(repo_path));
-    let resolved = match absolute
-        .parent()
-        .and_then(|parent| fs::canonicalize(parent).ok())
-    {
-        Some(parent) => parent.join(absolute.file_name().unwrap_or_default()),
-        None => absolute.clone(),
-    };
+    let resolved = crate::tools::resolve_workspace_path_no_follow(&repo.worktree, repo_path)
+        .map_err(|_| path_outside(format!("'{repo_path}' resolves outside the worktree")))?;
     if !resolved.starts_with(&repo.worktree) {
         return Err(path_outside(format!(
             "'{repo_path}' resolves outside the worktree"
         )));
     }
-    Ok(absolute)
+    Ok(resolved)
 }
 
 fn write_index(index: &mut gix::index::File) -> Result<()> {

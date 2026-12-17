@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -475,6 +476,7 @@ fn collect_dir(
     let excluded = exclude.clone();
     // The walker's filter must be `'static`, so it gets its own handle.
     let filter_root = root.to_path_buf();
+    let private_roots = crate::tools::app_private_roots();
     let mut builder = WalkBuilder::new(dir);
     builder
         .hidden(!include_hidden)
@@ -487,6 +489,9 @@ fn collect_dir(
         .follow_links(false);
     // `.git` is never searched; excluded directories are pruned entirely.
     builder.filter_entry(move |entry| {
+        if crate::tools::is_path_under_roots(entry.path(), &private_roots) {
+            return false;
+        }
         if entry.file_name() == OsStr::new(".git") {
             return false;
         }
@@ -1306,10 +1311,17 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".agt-tmp.{stamp}"));
     let temp = path.with_file_name(name);
-    fs::write(&temp, bytes).map_err(|e| {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|e| anyhow!("[FILE_WRITE_FAILED] {e}"))?;
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
         let _ = fs::remove_file(&temp);
-        anyhow!("[FILE_WRITE_FAILED] {e}")
-    })?;
+        return Err(anyhow!("[FILE_WRITE_FAILED] {e}"));
+    }
+    drop(file);
     if let Some(permissions) = permissions {
         let _ = fs::set_permissions(&temp, permissions);
     }

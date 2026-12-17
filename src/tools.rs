@@ -4,9 +4,10 @@
 //! approval and permissions ([`confirm_execute_tool`]), and validates shared
 //! workspace paths.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{Result, anyhow};
@@ -720,14 +721,6 @@ where
         ));
     }
 
-    // Path security check for tools that take 'path'. Git tools validate
-    // their own paths (and map failures to [GIT_PATH_OUTSIDE]).
-    if !crate::tools_git::is_git_tool(name)
-        && let Some(path) = args.get("path").and_then(|v| v.as_str())
-    {
-        validate_path(path)?;
-    }
-
     match name {
         "read_file" => {
             crate::tools_file::execute_read_file_with_limit(args, context.max_result_bytes)
@@ -849,58 +842,200 @@ pub(crate) fn workspace_root_or_cwd() -> PathBuf {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
-/// Resolve a workspace-relative path to an absolute path, enforcing the same
-/// containment policy as the tools: relative only, no escaping `..`, and the
-/// canonicalized result must stay under `root` (symlinks are resolved).
-/// Missing files are allowed as long as their parent resolves inside `root`.
-pub(crate) fn resolve_workspace_path(root: &Path, path: &str) -> Result<PathBuf> {
-    match crate::literal_check::check_relative_path(path) {
-        Ok(()) => {}
-        Err(crate::literal_check::PathViolation::Absolute) => {
-            return Err(anyhow!(
-                "[SECURITY_VIOLATION] Absolute paths are forbidden."
-            ));
-        }
-        Err(crate::literal_check::PathViolation::Traversal) => {
-            return Err(anyhow!(
-                "[SECURITY_VIOLATION] Directory traversal outside workspace is forbidden."
-            ));
-        }
+fn canonicalize_with_missing(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
     }
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = path;
+    loop {
+        let Some(name) = probe.file_name() else {
+            return path.to_path_buf();
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = probe.parent() else {
+            return path.to_path_buf();
+        };
+        if let Ok(canonical) = fs::canonicalize(parent) {
+            let mut out = canonical;
+            for part in suffix.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        probe = parent;
+    }
+}
 
-    let p = Path::new(path);
-    // Relative paths are interpreted under `root` (not the process CWD), so the
-    // check is self-contained and tests can use any root.
-    let abs = root.join(p);
-    let resolved = match fs::canonicalize(&abs) {
-        Ok(r) => r,
-        Err(_) => {
-            let Some(parent) = abs.parent() else {
-                return Ok(abs);
-            };
-            match fs::canonicalize(parent) {
-                Ok(parent_resolved) => parent_resolved.join(abs.file_name().unwrap_or_default()),
-                Err(_) => return Ok(abs), // no existing ancestor: lexically safe
+fn private_roots_from(paths: &crate::paths::Paths) -> Vec<PathBuf> {
+    [&paths.config_dir, &paths.data_dir, &paths.state_dir]
+        .into_iter()
+        .map(|dir| canonicalize_with_missing(dir))
+        .collect()
+}
+
+/// Application-private roots (config, data, state, KB/logs/sessions).
+pub(crate) fn app_private_roots() -> Vec<PathBuf> {
+    match crate::paths::get() {
+        Ok(paths) => private_roots_from(&paths),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Whether `path` is under any of `roots` (both already absolute; entry paths
+/// from tool walkers are built from resolved workspace paths).
+pub(crate) fn is_path_under_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| path.starts_with(root))
+}
+
+fn ensure_not_app_private(resolved: &Path, path: &str) -> Result<()> {
+    let roots = app_private_roots();
+    if !roots.is_empty() && is_path_under_roots(resolved, &roots) {
+        return Err(anyhow!(
+            "[SECURITY_VIOLATION] '{}' is in an application-private directory.",
+            path
+        ));
+    }
+    Ok(())
+}
+
+fn workspace_contains_roots(workspace: &Path, roots: &[PathBuf]) -> bool {
+    let workspace = canonicalize_with_missing(workspace);
+    roots
+        .iter()
+        .any(|root| root.starts_with(&workspace) || workspace.starts_with(root))
+}
+
+/// Whether the workspace contains an application-private directory (for
+/// Python mount confinement).
+pub(crate) fn workspace_contains_app_private() -> bool {
+    workspace_contains_roots(&workspace_root_or_cwd(), &app_private_roots())
+}
+
+fn has_git_component(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::Normal(name) if name == OsStr::new(".git")))
+}
+
+fn check_literal_relative_path(path: &str) -> Result<()> {
+    if path.is_empty() {
+        return Err(anyhow!("[INVALID_ARGUMENTS] Path must not be empty."));
+    }
+    match crate::literal_check::check_relative_path(path) {
+        Ok(()) => Ok(()),
+        Err(crate::literal_check::PathViolation::Absolute) => Err(anyhow!(
+            "[SECURITY_VIOLATION] Absolute paths are forbidden."
+        )),
+        Err(crate::literal_check::PathViolation::Traversal) => Err(anyhow!(
+            "[SECURITY_VIOLATION] Directory traversal outside workspace is forbidden."
+        )),
+    }
+}
+
+/// Resolve `path` under `root` one component at a time. Every existing prefix
+/// is canonicalized and checked against `root`, so a symlink anywhere in the
+/// path (including above not-yet-existing components) cannot escape.
+fn resolve_in_root(root: &Path, path: &str, follow_final: bool) -> Result<(PathBuf, PathBuf)> {
+    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let components: Vec<Component<'_>> = Path::new(path).components().collect();
+    let last = components.len().saturating_sub(1);
+    let mut current = root_canon.clone();
+    for (index, component) in components.iter().enumerate() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                current.pop();
+                if !current.starts_with(&root_canon) {
+                    return Err(anyhow!(
+                        "[SECURITY_VIOLATION] Directory traversal outside workspace is forbidden."
+                    ));
+                }
+            }
+            Component::Normal(name) => {
+                current.push(name);
+                if index == last && !follow_final {
+                    continue;
+                }
+                if let Ok(canonical) = fs::canonicalize(&current) {
+                    if !canonical.starts_with(&root_canon) {
+                        return Err(anyhow!(
+                            "[SECURITY_VIOLATION] Path resolves outside the workspace: '{}'",
+                            path
+                        ));
+                    }
+                    current = canonical;
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(anyhow!(
+                    "[SECURITY_VIOLATION] Absolute paths are forbidden."
+                ));
             }
         }
-    };
-
-    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    // Both sides are canonicalized, so on Windows the casing matches as well.
-    if !resolved.starts_with(&root) {
+    }
+    if !current.starts_with(&root_canon) {
         return Err(anyhow!(
             "[SECURITY_VIOLATION] Path resolves outside the workspace: '{}'",
             path
         ));
     }
+    Ok((root_canon, current))
+}
+
+/// Resolve a workspace-relative path to an absolute path, enforcing the same
+/// containment policy as the tools: relative only, no escaping `..`, and every
+/// resolved step must stay under `root` (symlinks are resolved).
+/// Missing files are allowed as long as their existing ancestor resolves inside
+/// `root`.
+pub(crate) fn resolve_workspace_path(root: &Path, path: &str) -> Result<PathBuf> {
+    check_literal_relative_path(path)?;
+    let (_, resolved) = resolve_in_root(root, path, true)?;
+    ensure_not_app_private(&resolved, path)?;
     Ok(resolved)
 }
 
-/// Validate a path stays inside the workspace: lexical fast reject, then
-/// canonicalize (resolving symlinks; parent for not-yet-existing paths) and
-/// check against the workspace root.
+/// [`resolve_workspace_path`] plus rejection of paths under `.git`, for tools
+/// that modify the workspace (read-only tools may inspect `.git`).
+pub(crate) fn validate_write_path(path: &str) -> Result<()> {
+    let root = workspace_root();
+    check_literal_relative_path(path)?;
+    let (root_canon, resolved) = resolve_in_root(root, path, true)?;
+    ensure_not_app_private(&resolved, path)?;
+    let resolved_relative = resolved.strip_prefix(&root_canon).ok();
+    if has_git_component(Path::new(path)) || resolved_relative.is_some_and(has_git_component) {
+        return Err(anyhow!("[SECURITY_VIOLATION] Path must not be under .git."));
+    }
+    Ok(())
+}
+
+/// Like [`resolve_workspace_path`] but leaves the final component unresolved,
+/// so callers that record or inspect a trailing symlink see the link itself.
+pub(crate) fn resolve_workspace_path_no_follow(root: &Path, path: &str) -> Result<PathBuf> {
+    check_literal_relative_path(path)?;
+    let (_, resolved) = resolve_in_root(root, path, false)?;
+    ensure_not_app_private(&resolved, path)?;
+    Ok(resolved)
+}
+
+/// Validate a path stays inside the workspace: literal check, component-wise
+/// canonicalization (resolving symlinks), and containment/app-private checks.
 pub(crate) fn validate_path(path: &str) -> Result<()> {
     resolve_workspace_path(workspace_root(), path).map(|_| ())
+}
+
+/// Decode an HTTP body using the Content-Type charset, falling back to UTF-8.
+pub(crate) fn decode_http_body(bytes: &[u8], content_type: &str) -> String {
+    let label = content_type.split(';').skip(1).find_map(|param| {
+        let (name, value) = param.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("charset")
+            .then(|| value.trim().trim_matches('"'))
+    });
+    let encoding = label
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    let (text, _, _) = encoding.decode(bytes);
+    text.into_owned()
 }
 
 /// Tool family a call belongs to; selects the mask.
@@ -979,6 +1114,9 @@ fn mask_of(policy: &crate::runtime::Policy, family: Family) -> Mask {
 /// Workspace mount mode chosen by the python grant: `r` read-only, `w`
 /// writable (implies `r`), neither no filesystem at all.
 fn python_mount(policy: &crate::runtime::Policy) -> crate::tools_pymini::MountPlan {
+    if workspace_contains_app_private() {
+        return crate::tools_pymini::MountPlan::None;
+    }
     let read = policy.python.allows(Class::Read);
     let write = policy.python.allows(Class::Write);
     if write {

@@ -122,6 +122,63 @@ fn test_conversation_round_trip_preserves_wire_format() {
     }
 }
 
+/// A session whose messages contained a registered secret cannot be restored
+/// (its masked history would be an oracle for the LLM).
+#[test]
+fn tainted_session_restore_is_refused() {
+    let _g = PERSIST_LOCK.lock().unwrap();
+    let _d = TestDir::new();
+    let label = "taint_restore";
+    let secret = "persist-taint-secret-0123456789abcd";
+    assert!(crate::secret::register(secret));
+
+    let message = Message {
+        role: "user".to_string(),
+        content: format!("value {secret} end"),
+        ..Default::default()
+    };
+    append_message_to_session(label, &message).unwrap();
+    assert!(last_taint_path(label).unwrap().exists());
+
+    init_session(label).unwrap();
+    assert!(previous_taint_path(label).unwrap().exists());
+
+    let err = restore_previous_session(label).unwrap_err().to_string();
+    assert!(err.contains("[SESSION_TAINTED]"), "{err}");
+    assert!(load_current_session(label).unwrap().is_empty());
+}
+
+/// Rewriting away the secret-bearing message clears the taint marker.
+#[test]
+fn rewrite_without_secret_clears_taint() {
+    let _g = PERSIST_LOCK.lock().unwrap();
+    let _d = TestDir::new();
+    let label = "taint_clear";
+    let secret = "persist-taint-secret-9876543210abcd";
+    assert!(crate::secret::register(secret));
+
+    let tainted = Message {
+        role: "user".to_string(),
+        content: format!("value {secret}"),
+        ..Default::default()
+    };
+    append_message_to_session(label, &tainted).unwrap();
+    assert!(last_taint_path(label).unwrap().exists());
+
+    let clean = Message {
+        role: "user".to_string(),
+        content: "clean".to_string(),
+        ..Default::default()
+    };
+    rewrite_session(label, &[clean]).unwrap();
+    assert!(!last_taint_path(label).unwrap().exists());
+
+    init_session(label).unwrap();
+    assert!(!previous_taint_path(label).unwrap().exists());
+    let restored = restore_previous_session(label).unwrap();
+    assert_eq!(restored.len(), 1);
+}
+
 /// `rewrite_session` must fully overwrite the on-disk session to match the
 /// in-memory `messages`: a truncated conversation must not leave the discarded
 /// turns in the file, and the rewritten wire format must round-trip exactly

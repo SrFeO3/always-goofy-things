@@ -145,7 +145,7 @@ fn test_read_file_rejects_range_on_image() {
 fn test_read_file_pdf_pages() {
     use pdf_oxide::api::Pdf;
 
-    let path = std::env::temp_dir().join(format!("read_file_pdf_{}.pdf", std::process::id()));
+    let path = get_temp_path("read_pdf").with_extension("pdf");
     let mut pdf =
         Pdf::from_markdown("# One\n\nBody one.\n\n## Two\n\nBody two.").expect("create pdf");
     pdf.save(&path).expect("save pdf");
@@ -171,7 +171,7 @@ fn test_read_file_pdf_pages() {
     let err = execute_read_file(&args).unwrap_err();
     assert!(err.to_string().contains("[INVALID_ARGUMENTS]"), "{}", err);
 
-    fs::remove_file(path).ok();
+    fs::remove_file(&path).ok();
 }
 
 #[test]
@@ -1377,6 +1377,22 @@ async fn test_fetch_web_validation() {
     let res = execute_fetch_web(&json!({ "url": "http://[::ffff:0a00:0001]/admin" })).await;
     let err = res.unwrap_err().to_string();
     assert!(err.contains("forbidden"), "got: {}", err);
+
+    // Local/reserved ranges beyond loopback/private: IPv6 link-local and
+    // multicast, and IPv4 shared address space.
+    let res = execute_fetch_web(&json!({ "url": "http://[fe80::1]/admin" })).await;
+    let err = res.unwrap_err().to_string();
+    assert!(err.contains("forbidden"), "got: {}", err);
+    let res = execute_fetch_web(&json!({ "url": "http://[ff02::1]/admin" })).await;
+    assert!(res.is_err());
+    let res = execute_fetch_web(&json!({ "url": "http://100.64.0.1/admin" })).await;
+    let err = res.unwrap_err().to_string();
+    assert!(err.contains("[SECURITY_VIOLATION]"), "got: {}", err);
+
+    // Domain resolution is validated by the custom DNS resolver.
+    let res = execute_fetch_web(&json!({ "url": "http://localhost/admin" })).await;
+    let err = res.unwrap_err().to_string();
+    assert!(err.contains("private/local"), "got: {}", err);
 }
 
 #[tokio::test]
@@ -1470,6 +1486,7 @@ fn test_validate_path_symlink_escape() {
     // Regular paths: existing file and a not-yet-existing subpath both pass.
     assert!(validate_path(target.to_str().unwrap()).is_ok());
     assert!(validate_path(ws.join("new_dir/file.txt").to_str().unwrap()).is_ok());
+    assert!(validate_path("").is_err());
 
     // The same escape through the dispatch path (execute_tool).
     let context = tool_context(|_| true);
@@ -2429,4 +2446,100 @@ fn nameless_calls_never_inherit_write_tools() {
     crate::compat_resilience::post_process_tool_calls(&mut calls, &defs);
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[1].function.name, "read_file");
+}
+
+#[test]
+fn private_roots_cover_config_data_and_state() {
+    let base = get_temp_path("private_roots");
+    fs::create_dir_all(&base).unwrap();
+    let base = fs::canonicalize(&base).unwrap();
+    let paths = crate::paths::Paths {
+        config_dir: base.join("config"),
+        data_dir: base.join("data"),
+        state_dir: base.join("state"),
+    };
+    fs::create_dir_all(&paths.state_dir).unwrap();
+    let roots = private_roots_from(&paths);
+
+    assert!(is_path_under_roots(
+        &paths.state_dir.join("logs").join("agent.jsonl"),
+        &roots
+    ));
+    assert!(!is_path_under_roots(&base.join("src"), &roots));
+    assert!(workspace_contains_roots(&base, &roots));
+    assert!(!workspace_contains_roots(&base.join("project"), &roots));
+
+    fs::remove_dir_all(&base).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn write_file_rejects_symlinked_ancestor_escape() {
+    use std::os::unix::fs::symlink;
+
+    let ws = get_temp_path("escape_ws");
+    fs::create_dir_all(&ws).unwrap();
+    let outside = std::env::temp_dir().join(format!(
+        "agt_escape_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&outside).unwrap();
+    let link = ws.join("link");
+    symlink(&outside, &link).unwrap();
+
+    // Missing intermediate directories below a symlinked ancestor must not be
+    // auto-created outside the workspace.
+    let target = link.join("new").join("sub").join("pwn.txt");
+    let target_str = target.to_str().unwrap();
+    let err = execute_write_file(&json!({ "path": target_str, "content": "pwn" }))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("[SECURITY_VIOLATION]"), "{err}");
+    assert!(!outside.join("new").exists());
+    assert!(crate::tools::validate_path(target_str).is_err());
+
+    fs::remove_dir_all(&ws).ok();
+    fs::remove_dir_all(&outside).ok();
+}
+
+#[test]
+fn write_and_replace_reject_git_paths() {
+    let ws = get_temp_path("gitwrite");
+    let gitdir = ws.join(".git");
+    fs::create_dir_all(&gitdir).unwrap();
+    let config = gitdir.join("config");
+    fs::write(&config, "[core]\n").unwrap();
+    let config_str = config.to_str().unwrap();
+
+    let err = execute_write_file(&json!({ "path": config_str, "content": "x" }))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("[SECURITY_VIOLATION]"), "{err}");
+    let err = execute_str_replace(&json!({
+        "path": config_str,
+        "old_string": "[core]",
+        "new_string": "[x]"
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("[SECURITY_VIOLATION]"), "{err}");
+
+    fs::remove_dir_all(&ws).ok();
+}
+
+#[test]
+fn decode_http_body_honors_charset() {
+    let shift_jis = [0x83, 0x65, 0x83, 0x58, 0x83, 0x67];
+    assert_eq!(
+        crate::tools::decode_http_body(&shift_jis, "text/html; charset=Shift_JIS"),
+        "テスト"
+    );
+    assert_eq!(
+        crate::tools::decode_http_body(b"plain", "text/plain"),
+        "plain"
+    );
 }

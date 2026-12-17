@@ -94,6 +94,140 @@ fn get_placeholders(db_type: &str) -> Result<DbPlaceholders> {
 // Query sanitization -- read-only enforcement
 // ---------------------------------------------------------------------------
 
+/// SQL words never allowed in a read-only query (quotes/comments ignored).
+const SQL_WRITE_KEYWORDS: &[&str] = &[
+    "INSERT", "UPDATE", "DELETE", "REPLACE", "UPSERT", "CREATE", "DROP", "ALTER", "TRUNCATE",
+    "MERGE", "GRANT", "REVOKE", "CALL", "EXEC", "EXECUTE", "LOAD", "ATTACH", "DETACH", "VACUUM",
+    "PRAGMA", "REINDEX", "RENAME", "OUTFILE", "DUMPFILE",
+];
+
+/// Reject a second statement and write/DDL keywords outside quotes and comments.
+fn scan_readonly_sql(query: &str, check_keywords: bool) -> Result<()> {
+    let bytes = query.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut token = String::new();
+    let flush = |token: &mut String| -> Result<()> {
+        if check_keywords
+            && SQL_WRITE_KEYWORDS
+                .iter()
+                .any(|keyword| token.eq_ignore_ascii_case(keyword))
+        {
+            bail!(
+                "[DB_READONLY_VIOLATION] Write operations are not allowed. \
+                 Only SELECT/SHOW/DESCRIBE/EXPLAIN are permitted."
+            );
+        }
+        token.clear();
+        Ok(())
+    };
+
+    while i < bytes.len() {
+        let byte = bytes[i];
+        // Backslash escaping differs between dialects (standard SQL vs
+        // backslash-escape strings); reject it to avoid parser differentials.
+        if byte == b'\\' {
+            bail!(
+                "[DB_READONLY_VIOLATION] Backslash escapes are not allowed in read-only queries."
+            );
+        }
+        if let Some(q) = quote {
+            if byte == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if byte == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            flush(&mut token)?;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if byte == b'#' {
+            flush(&mut token)?;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if byte == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            flush(&mut token)?;
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                bail!("[DB_READONLY_VIOLATION] Unclosed block comment.");
+            }
+            continue;
+        }
+        if byte == b'\'' || byte == b'"' || byte == b'`' {
+            flush(&mut token)?;
+            quote = Some(byte);
+            i += 1;
+            continue;
+        }
+        if byte == b';' {
+            flush(&mut token)?;
+            let mut j = i + 1;
+            loop {
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return Ok(());
+                }
+                if bytes[j] == b'-' && j + 1 < bytes.len() && bytes[j + 1] == b'-' {
+                    while j < bytes.len() && bytes[j] != b'\n' {
+                        j += 1;
+                    }
+                    continue;
+                }
+                if bytes[j] == b'#' {
+                    while j < bytes.len() && bytes[j] != b'\n' {
+                        j += 1;
+                    }
+                    continue;
+                }
+                if bytes[j] == b'/' && j + 1 < bytes.len() && bytes[j + 1] == b'*' {
+                    j += 2;
+                    while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+                        j += 1;
+                    }
+                    if j + 1 >= bytes.len() {
+                        bail!("[DB_READONLY_VIOLATION] Unclosed block comment.");
+                    }
+                    j += 2;
+                    continue;
+                }
+                bail!("[DB_READONLY_VIOLATION] Multiple statements are not allowed.");
+            }
+        }
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
+            token.push(byte as char);
+        } else {
+            flush(&mut token)?;
+        }
+        i += 1;
+    }
+    if quote.is_some() {
+        bail!("[DB_READONLY_VIOLATION] Unclosed string literal.");
+    }
+    flush(&mut token)
+}
+
 /// Validate that `query` starts with a read-only keyword (SELECT, SHOW,
 /// DESCRIBE/DESC, EXPLAIN, WITH). Leading whitespace and SQL comments
 /// (`-- ...\n`, `/* ... */`) are stripped before the check.
@@ -135,7 +269,10 @@ fn sanitize_query(query: &str) -> Result<()> {
     let first_word = s.split_whitespace().next().unwrap_or("").to_uppercase();
 
     match first_word.as_str() {
-        "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "WITH" => Ok(()),
+        "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "WITH" => {
+            // SHOW CREATE TABLE is read-only, so SHOW skips the keyword list.
+            scan_readonly_sql(&s, first_word != "SHOW")
+        }
         _ => bail!(
             "[DB_READONLY_VIOLATION] Write operations are not allowed. \
              Only SELECT/SHOW/DESCRIBE/EXPLAIN are permitted. \
@@ -231,21 +368,58 @@ fn add_auth_header(
     }
 }
 
-/// Map an HTTP response to a Result, translating HTTP errors to DB_xxx codes.
-async fn check_http_response(response: reqwest::Response, db_url: &str) -> Result<String> {
-    let status = response.status();
-    if status.is_success() {
-        return response
-            .text()
+/// Read at most `limit` bytes of a response body (prevents unbounded memory
+/// use); `truncated` is true when more data followed.
+async fn read_body_capped(
+    response: &mut reqwest::Response,
+    limit: usize,
+    content_type: &str,
+) -> Result<(String, bool)> {
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    loop {
+        let chunk = response
+            .chunk()
             .await
-            .map_err(|e| anyhow!("[DB_NETWORK_ERROR] Failed to read response body: {}", e));
+            .map_err(|e| anyhow!("[DB_NETWORK_ERROR] Failed to read response body: {}", e))?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        let remaining = limit.saturating_sub(bytes.len());
+        if chunk.len() > remaining {
+            bytes.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((
+        crate::tools::decode_http_body(&bytes, content_type),
+        truncated,
+    ))
+}
+
+/// Map an HTTP response to a Result, translating HTTP errors to DB_xxx codes.
+async fn check_http_response(
+    mut response: reqwest::Response,
+    db_url: &str,
+    max_bytes: usize,
+) -> Result<(String, bool)> {
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("text/plain")
+        .to_string();
+    if status.is_success() {
+        return read_body_capped(&mut response, max_bytes, &content_type).await;
     }
 
-    // Read error body for diagnostics
-    let body = response
-        .text()
+    // Read a bounded error body for diagnostics.
+    let (body, _) = read_body_capped(&mut response, 16_384, &content_type)
         .await
-        .unwrap_or_else(|_| "(unreadable)".to_string());
+        .unwrap_or_else(|_| ("(unreadable)".to_string(), false));
 
     match status.as_u16() {
         401 | 403 => bail!(
@@ -273,6 +447,13 @@ async fn check_http_response(response: reqwest::Response, db_url: &str) -> Resul
     }
 }
 
+fn truncated_result(text: &str, max_bytes_orig: usize) -> String {
+    format!(
+        "{}\n[DB_TRUNCATED] Result truncated at {} bytes. Use tighter WHERE filters, GROUP BY aggregation, or smaller LIMIT to retrieve complete data.",
+        text, max_bytes_orig
+    )
+}
+
 /// Truncate `body` to `max_bytes` at a valid UTF-8 boundary, appending
 /// a `[DB_TRUNCATED]` notice when truncation occurs.
 fn truncate_body(body: &str, max_bytes: usize, max_bytes_orig: usize) -> String {
@@ -286,11 +467,7 @@ fn truncate_body(body: &str, max_bytes: usize, max_bytes_orig: usize) -> String 
         boundary -= 1;
     }
 
-    let truncated = &body[..boundary];
-    format!(
-        "{}\n[DB_TRUNCATED] Result truncated at {} bytes. Use tighter WHERE filters, GROUP BY aggregation, or smaller LIMIT to retrieve complete data.",
-        truncated, max_bytes_orig
-    )
+    truncated_result(&body[..boundary], max_bytes_orig)
 }
 
 /// Max chars of a DB error detail kept in an error message. Bodies can be
@@ -354,8 +531,14 @@ pub(crate) async fn execute_data_search(ctx: &DbContext, query: &str) -> Result<
                 }
             })?;
 
-            let text = check_http_response(response, &ctx.db_url).await?;
-            let truncated = truncate_body(&text, ctx.db_max_bytes, ctx.db_max_bytes);
+            let (text, read_truncated) =
+                check_http_response(response, &ctx.db_url, ctx.db_max_bytes.saturating_add(4))
+                    .await?;
+            let truncated = if read_truncated && text.len() <= ctx.db_max_bytes {
+                truncated_result(&text, ctx.db_max_bytes)
+            } else {
+                truncate_body(&text, ctx.db_max_bytes, ctx.db_max_bytes)
+            };
             Ok(json!({"content": truncated}))
         }
 
@@ -385,8 +568,14 @@ pub(crate) async fn execute_data_search(ctx: &DbContext, query: &str) -> Result<
                 }
             })?;
 
-            let text = check_http_response(response, &ctx.db_url).await?;
-            let truncated = truncate_body(&text, ctx.db_max_bytes, ctx.db_max_bytes);
+            let (text, read_truncated) =
+                check_http_response(response, &ctx.db_url, ctx.db_max_bytes.saturating_add(4))
+                    .await?;
+            let truncated = if read_truncated && text.len() <= ctx.db_max_bytes {
+                truncated_result(&text, ctx.db_max_bytes)
+            } else {
+                truncate_body(&text, ctx.db_max_bytes, ctx.db_max_bytes)
+            };
             Ok(json!({"content": truncated}))
         }
 
@@ -416,8 +605,14 @@ pub(crate) async fn execute_data_search(ctx: &DbContext, query: &str) -> Result<
                 }
             })?;
 
-            let text = check_http_response(response, &ctx.db_url).await?;
-            let truncated = truncate_body(&text, ctx.db_max_bytes, ctx.db_max_bytes);
+            let (text, read_truncated) =
+                check_http_response(response, &ctx.db_url, ctx.db_max_bytes.saturating_add(4))
+                    .await?;
+            let truncated = if read_truncated && text.len() <= ctx.db_max_bytes {
+                truncated_result(&text, ctx.db_max_bytes)
+            } else {
+                truncate_body(&text, ctx.db_max_bytes, ctx.db_max_bytes)
+            };
             Ok(json!({"content": truncated}))
         }
 
@@ -428,9 +623,25 @@ pub(crate) async fn execute_data_search(ctx: &DbContext, query: &str) -> Result<
     }
 }
 
+fn validate_table_name(table: &str) -> Result<()> {
+    if table.is_empty()
+        || table.len() > 128
+        || table.contains("--")
+        || !table
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '$' | '-'))
+    {
+        bail!(
+            "[INVALID_ARGUMENTS] 'table' must be a simple table name (letters, digits, _, ., $, -)."
+        );
+    }
+    Ok(())
+}
+
 /// Discover the database schema: list all tables, or describe a specific table.
 pub(crate) async fn execute_data_schema(ctx: &DbContext, table: Option<&str>) -> Result<Value> {
-    let query = if let Some(table_name) = table {
+    let query = if let Some(table_name) = table.map(str::trim) {
+        validate_table_name(table_name)?;
         match ctx.db_type.as_str() {
             "clickhouse" => format!("DESCRIBE TABLE {}", table_name),
             _ => format!("DESCRIBE {}", table_name),

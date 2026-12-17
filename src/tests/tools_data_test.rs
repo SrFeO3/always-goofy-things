@@ -224,6 +224,40 @@ fn test_sanitize_leading_comment() {
     assert!(sanitize_query("-- comment\nDROP TABLE t").is_err());
 }
 
+#[test]
+fn test_sanitize_rejects_multiple_statements_and_with_writes() {
+    assert!(sanitize_query("SELECT 1; DROP TABLE t").is_err());
+    assert!(sanitize_query("SELECT 1;").is_ok());
+    assert!(sanitize_query("SELECT 1; -- note").is_ok());
+    assert!(sanitize_query("SELECT 1; SELECT 2").is_err());
+    assert!(sanitize_query("WITH x AS (SELECT 1) DELETE FROM t").is_err());
+    assert!(sanitize_query("WITH x AS (SELECT 1) UPDATE t SET a=1").is_err());
+    assert!(sanitize_query("show create table t").is_ok());
+    assert!(sanitize_query("SELECT 'a;b' AS x").is_ok());
+    assert!(sanitize_query("SELECT 'delete' AS word").is_ok());
+    assert!(sanitize_query("SELECT deleted FROM t").is_ok());
+    assert!(sanitize_query("SELECT 1 INTO/*c*/OUTFILE '/tmp/x'").is_err());
+    assert!(sanitize_query("SELECT 1/*c*/").is_ok());
+    assert!(sanitize_query("SELECT 1 /* unclosed").is_err());
+}
+
+#[test]
+fn test_sanitize_rejects_backslash_and_unclosed_quote() {
+    assert!(sanitize_query("SELECT 'a\\'; DELETE FROM t").is_err());
+    assert!(sanitize_query("SELECT 'unterminated").is_err());
+    assert!(sanitize_query("SELECT 'safe' AS x").is_ok());
+}
+
+#[test]
+fn test_table_names_are_validated() {
+    assert!(validate_table_name("events").is_ok());
+    assert!(validate_table_name("system.tables").is_ok());
+    assert!(validate_table_name("events; DROP TABLE t").is_err());
+    assert!(validate_table_name("events -- comment").is_err());
+    assert!(validate_table_name("a--b").is_err());
+    assert!(validate_table_name("").is_err());
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests: DB error detail truncation (improvement 4a: head-cap,
 // DB-independent)

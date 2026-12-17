@@ -4,7 +4,8 @@
 //! an exact match first, then whitespace-tolerant fuzzy fallbacks.
 
 use std::fs;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use base64::Engine as _;
@@ -12,7 +13,10 @@ use regex::Regex;
 use serde_json::json;
 
 use crate::file::{self, FileType};
-use crate::tools::{MAX_FILE_SIZE, validate_path};
+use crate::tools::{
+    MAX_FILE_SIZE, is_path_under_roots, resolve_workspace_path, validate_path, validate_write_path,
+    workspace_root_or_cwd,
+};
 use crate::tools_fuzzy::{
     build_full_fuzzy_pattern, build_full_skip_blank_pattern, build_space_fuzzy_pattern,
     build_tab_fuzzy_pattern, build_tab_skip_blank_pattern,
@@ -92,6 +96,19 @@ pub(crate) fn execute_read_file_with_limit(
     let path = args["path"]
         .as_str()
         .ok_or_else(|| anyhow!("[MISSING_PARAMETER] path is required"))?;
+    validate_path(path)?;
+
+    let metadata = fs::metadata(path)
+        .map_err(|e| anyhow!("[FILE_READ_FAILED] Could not stat '{}': {}", path, e))?;
+    if !metadata.is_file() {
+        return Err(anyhow!(
+            "[INVALID_ARGUMENTS] '{}' is not a regular file.",
+            path
+        ));
+    }
+    if metadata.len() > MAX_FILE_SIZE {
+        return Err(anyhow!("[FILE_TOO_LARGE] File exceeds 10MB limit"));
+    }
 
     let file_type = file::classify_file(path);
 
@@ -254,7 +271,7 @@ pub(crate) fn execute_write_file(args: &serde_json::Value) -> Result<serde_json:
         .as_str()
         .ok_or_else(|| anyhow!("[MISSING_PARAMETER] content is required"))?;
 
-    validate_path(path)?;
+    validate_write_path(path)?;
 
     if content.len() as u64 > MAX_FILE_SIZE {
         return Err(anyhow!("[FILE_TOO_LARGE] File content exceeds 10MB limit"));
@@ -285,10 +302,16 @@ fn atomic_write_with_dir(path: &str, content: &str) -> Result<usize> {
             .as_nanos()
     );
 
-    if let Err(e) = fs::write(&tmp_path, content) {
+    let mut temp = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    if let Err(e) = temp.write_all(content.as_bytes()) {
+        drop(temp);
         let _ = fs::remove_file(&tmp_path);
         return Err(e.into());
     }
+    drop(temp);
 
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
@@ -468,10 +491,16 @@ pub(crate) fn execute_str_replace(args: &serde_json::Value) -> Result<serde_json
         .as_str()
         .ok_or_else(|| anyhow!("[MISSING_PARAMETER] new_string is required"))?;
 
-    validate_path(path)?;
+    validate_write_path(path)?;
 
     let metadata = fs::metadata(path)
         .map_err(|e| anyhow!("[FILE_READ_FAILED] Could not stat '{}': {}", path, e))?;
+    if !metadata.is_file() {
+        return Err(anyhow!(
+            "[INVALID_ARGUMENTS] '{}' is not a regular file.",
+            path
+        ));
+    }
     if metadata.len() > MAX_FILE_SIZE {
         return Err(anyhow!("[FILE_TOO_LARGE] File exceeds 10MB limit"));
     }
@@ -689,6 +718,7 @@ struct ListWalk {
     name_contains: Option<String>,
     exclude_dirs: Vec<String>,
     entry_type: ListEntryType,
+    private_roots: Vec<PathBuf>,
 }
 
 impl ListWalk {
@@ -738,6 +768,9 @@ impl ListWalk {
         children.sort_by_key(|a| a.file_name());
 
         for entry in children {
+            if is_path_under_roots(&entry.path(), &self.private_roots) {
+                continue;
+            }
             let name = entry.file_name();
             let base: &str = &name.to_string_lossy();
             let rel = format!("{}{}", prefix, base);
@@ -888,6 +921,7 @@ pub(crate) fn execute_list_directory(
     let path = args["path"]
         .as_str()
         .ok_or_else(|| anyhow!("[MISSING_PARAMETER] path is required"))?;
+    let target = resolve_workspace_path(&workspace_root_or_cwd(), path)?;
     let include_hidden = args["include_hidden"].as_bool().unwrap_or(false);
     let recursive = args["recursive"].as_bool().unwrap_or(false);
     let offset = usize::try_from(args["offset"].as_u64().unwrap_or(0)).unwrap_or(usize::MAX);
@@ -920,8 +954,9 @@ pub(crate) fn execute_list_directory(
         name_contains,
         exclude_dirs,
         entry_type,
+        private_roots: crate::tools::app_private_roots(),
     };
-    walk.walk(Path::new(path), "", true)?;
+    walk.walk(&target, "", true)?;
 
     let mut entries = walk.entries;
     let mut truncated = entries.len() > limit || walk.hit_cap;

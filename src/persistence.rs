@@ -44,6 +44,27 @@ fn previous_session_path(label: &str) -> Result<PathBuf> {
     Ok(sessions_dir()?.join(format!("{label}.previous.jsonl")))
 }
 
+/// Marker: the active session contains (or contained) a registered secret and
+/// must not be replayed to the LLM after masking.
+fn last_taint_path(label: &str) -> Result<PathBuf> {
+    Ok(sessions_dir()?.join(format!("{label}.last.tainted")))
+}
+
+/// Marker for the previous (restorable) session.
+fn previous_taint_path(label: &str) -> Result<PathBuf> {
+    Ok(sessions_dir()?.join(format!("{label}.previous.tainted")))
+}
+
+fn mark_tainted(path: &Path) -> Result<()> {
+    crate::paths::ensure_parent(path)?;
+    let _file = crate::paths::create_file(path)?;
+    Ok(())
+}
+
+fn clear_taint(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
 /// Path to the stats file for one day (`<label>.<YYYYMMDD>.jsonl`).
 fn stats_path(label: &str, day: &str) -> Result<PathBuf> {
     Ok(stats_dir()?.join(format!("{label}.{day}.jsonl")))
@@ -62,8 +83,11 @@ fn archive_path(label: &str, task_index: usize, ts: &str) -> Result<PathBuf> {
 pub fn init_session(label: &str) -> Result<()> {
     let last_path = last_session_path(label)?;
     crate::paths::ensure_parent(&last_path)?;
+    let last_taint = last_taint_path(label)?;
+    let prev_taint = previous_taint_path(label)?;
 
     if !last_path.exists() {
+        clear_taint(&last_taint);
         crate::paths::create_file(&last_path)?;
         return Ok(());
     }
@@ -80,9 +104,21 @@ pub fn init_session(label: &str) -> Result<()> {
                 prev_path.display()
             )
         })?;
+        clear_taint(&prev_taint);
+        if last_taint.exists() {
+            std::fs::rename(&last_taint, &prev_taint).with_context(|| {
+                format!(
+                    "Failed to move {} to {}",
+                    last_taint.display(),
+                    prev_taint.display()
+                )
+            })?;
+        }
         crate::paths::create_file(&last_path)?;
+        clear_taint(&last_taint);
     } else {
         crate::paths::create_file(&last_path)?;
+        clear_taint(&last_taint);
     }
 
     Ok(())
@@ -91,7 +127,7 @@ pub fn init_session(label: &str) -> Result<()> {
 /// Serialize one `Message` to its JSONL line (the shared wire format for
 /// append and rewrite). Registered secrets and URL credentials are masked
 /// before the line is written.
-fn serialize_message(message: &Message) -> Result<String> {
+fn serialize_message(message: &Message) -> Result<(String, bool)> {
     let mut json_val = serde_json::to_value(message)
         .with_context(|| format!("Failed to serialize message: role={}", message.role))?;
 
@@ -110,17 +146,23 @@ fn serialize_message(message: &Message) -> Result<String> {
         json_val["attached_files"] = serde_json::Value::Array(files);
     }
 
+    let tainted = crate::secret::contains_registered_secret_json(&json_val);
     crate::secret::mask_json(&mut json_val);
-
-    serde_json::to_string(&json_val)
-        .with_context(|| format!("Failed to serialize message: role={}", message.role))
+    let json = serde_json::to_string(&json_val)
+        .with_context(|| format!("Failed to serialize message: role={}", message.role))?;
+    Ok((json, tainted))
 }
 
 /// Append one `Message` as a JSON line to `<label>.last.jsonl`.
 pub fn append_message_to_session(label: &str, message: &Message) -> Result<()> {
     let path = last_session_path(label)?;
     crate::paths::ensure_parent(&path)?;
-    let json = serialize_message(message)?;
+    let (json, tainted) = serialize_message(message)?;
+    // Mark before appending so a crash/failure cannot leave a masked line
+    // without the restore-refusal marker.
+    if tainted {
+        mark_tainted(&last_taint_path(label)?)?;
+    }
 
     let mut file = crate::paths::open_append(&path)?;
     writeln!(file, "{}", json)
@@ -134,8 +176,11 @@ pub fn rewrite_session(label: &str, messages: &[Message]) -> Result<()> {
     crate::paths::ensure_parent(&path)?;
 
     let mut content = String::new();
+    let mut tainted = false;
     for m in messages {
-        content.push_str(&serialize_message(m)?);
+        let (line, message_tainted) = serialize_message(m)?;
+        tainted |= message_tainted;
+        content.push_str(&line);
         content.push('\n');
     }
 
@@ -149,6 +194,10 @@ pub fn rewrite_session(label: &str, messages: &[Message]) -> Result<()> {
     std::fs::write(&tmp, content)
         .with_context(|| format!("Failed to write temp session file {}", tmp.display()))?;
     crate::paths::set_mode(&tmp, 0o600)?;
+    let marker = last_taint_path(label)?;
+    if tainted {
+        mark_tainted(&marker)?;
+    }
     std::fs::rename(&tmp, &path).with_context(|| {
         format!(
             "Failed to replace {} with {}",
@@ -156,6 +205,9 @@ pub fn rewrite_session(label: &str, messages: &[Message]) -> Result<()> {
             tmp.display()
         )
     })?;
+    if !tainted {
+        clear_taint(&marker);
+    }
 
     Ok(())
 }
@@ -164,9 +216,16 @@ pub fn rewrite_session(label: &str, messages: &[Message]) -> Result<()> {
 /// return the messages.
 pub fn restore_previous_session(label: &str) -> Result<Vec<Message>> {
     let prev_path = previous_session_path(label)?;
+    let prev_taint = previous_taint_path(label)?;
 
     if !prev_path.exists() {
+        clear_taint(&prev_taint);
         return Ok(Vec::new());
+    }
+    if prev_taint.exists() {
+        return Err(anyhow::anyhow!(
+            "[SESSION_TAINTED] Previous session cannot be restored because it contains masked secret data."
+        ));
     }
 
     let messages = read_messages_from(&prev_path)?;
@@ -177,6 +236,7 @@ pub fn restore_previous_session(label: &str) -> Result<Vec<Message>> {
     let mut destination = crate::paths::create_file(&last_path)?;
     std::io::copy(&mut source, &mut destination)
         .with_context(|| format!("Failed to restore {}", last_path.display()))?;
+    clear_taint(&last_taint_path(label)?);
     Ok(messages)
 }
 
@@ -185,6 +245,7 @@ pub fn restore_previous_session(label: &str) -> Result<Vec<Message>> {
 pub fn archive_todo_session(label: &str, task_index: usize) -> Result<()> {
     let last_path = last_session_path(label)?;
     if !last_path.exists() {
+        clear_taint(&last_taint_path(label)?);
         return Ok(());
     }
 
@@ -212,6 +273,7 @@ pub fn archive_todo_session(label: &str, task_index: usize) -> Result<()> {
             archive_path.display()
         )
     })?;
+    clear_taint(&last_taint_path(label)?);
 
     Ok(())
 }

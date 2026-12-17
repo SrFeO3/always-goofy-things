@@ -1,46 +1,36 @@
 //! Tools: `fetch_web`.
 //!
 //! Fetches an http/https URL in-process, rejecting private and local
-//! destinations at entry and on every redirect hop, then returns HTML stripped
-//! to text (capped at 20 KB).
+//! destinations at entry and on every redirect hop with DNS results pinned,
+//! then returns HTML stripped to text (capped at 20 KB).
 
-use std::net::IpAddr;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use regex::Regex;
 use reqwest::redirect;
 use serde_json::json;
+use url::Host;
+
+/// Cap on the raw response body read before HTML stripping (memory bound).
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum redirect hops followed.
+const MAX_REDIRECTS: usize = 5;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) async fn execute_fetch_web(args: &serde_json::Value) -> Result<serde_json::Value> {
     let url = args["url"]
         .as_str()
         .ok_or_else(|| anyhow!("[MISSING_PARAMETER] url is required"))?;
-    validate_url_deep(url).await?;
-
-    // Re-validate every redirect hop instead of following blindly.
-    // Policy::none() is not used because docs.rs crate links redirect to
-    // the latest version (https://docs.rs/<crate> -> /<crate>/latest/<crate>/).
-    let redirect_policy = redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.stop(); // hop cap
-        }
-        let target = attempt.url();
-        if let Some(prev) = attempt.previous().last()
-            && prev.scheme() == "https"
-            && target.scheme() == "http"
-        {
-            return attempt.stop(); // no https -> http downgrade
-        }
-        match validate_url_sync(target) {
-            Ok(()) => attempt.follow(),
-            Err(_) => attempt.stop(),
-        }
-    });
-
+    let target =
+        reqwest::Url::parse(url).map_err(|_| anyhow!("[INVALID_URL] Malformed URL: {}", url))?;
+    validate_url_sync(&target)?;
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(redirect_policy)
+        .timeout(REQUEST_TIMEOUT)
+        .redirect(redirect_policy())
+        .dns_resolver(ValidatingDns)
         .build()
         .map_err(|e| {
             anyhow!(
@@ -48,27 +38,27 @@ pub(crate) async fn execute_fetch_web(args: &serde_json::Value) -> Result<serde_
                 e
             )
         })?;
+    let mut response = client
+        .get(target.clone())
+        .send()
+        .await
+        .map_err(|e| send_error(&target, &e))?;
 
-    let res = client.get(url).send().await.map_err(|e| {
-        anyhow!(
-            "[NETWORK_REQUEST_FAILED] Failed to send request to '{}': {}",
-            url,
-            e
-        )
-    })?;
-    let content_type = res
+    let content_type = response
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("text/html")
         .to_string();
-    let body = res.text().await.map_err(|e| {
-        anyhow!(
-            "[NETWORK_REQUEST_FAILED] Failed to read response from '{}': {}",
-            url,
-            e
-        )
-    })?;
+    let (body, _) = read_body_capped(&mut response, MAX_RESPONSE_BYTES, &content_type)
+        .await
+        .map_err(|e| {
+            anyhow!(
+                "[NETWORK_REQUEST_FAILED] Failed to read response from '{}': {}",
+                target,
+                e
+            )
+        })?;
 
     let clean_text = strip_html_tags(&body);
     let truncated_content = if clean_text.len() > 20480 {
@@ -90,8 +80,86 @@ pub(crate) async fn execute_fetch_web(args: &serde_json::Value) -> Result<serde_
     }))
 }
 
-/// Scheme and host-level SSRF checks without DNS. Used at entry and for each
-/// redirect hop.
+fn send_error(url: &reqwest::Url, error: &reqwest::Error) -> anyhow::Error {
+    let mut source = std::error::Error::source(error);
+    while let Some(err) = source {
+        let text = err.to_string();
+        if text.contains("[SECURITY_VIOLATION]") || text.contains("[NETWORK_REQUEST_FAILED]") {
+            return anyhow!("{text}");
+        }
+        source = err.source();
+    }
+    anyhow!(
+        "[NETWORK_REQUEST_FAILED] Failed to send request to '{}': {}",
+        url,
+        error
+    )
+}
+
+fn redirect_policy() -> redirect::Policy {
+    redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_REDIRECTS {
+            return attempt.error(io::Error::other("too many redirects"));
+        }
+        let target = attempt.url();
+        if let Err(error) = validate_url_sync(target) {
+            return attempt.error(io::Error::other(error.to_string()));
+        }
+        if let Some(previous) = attempt.previous().last()
+            && previous.scheme() == "https"
+            && target.scheme() == "http"
+        {
+            return attempt.error(io::Error::other(
+                "[SECURITY_VIOLATION] Refusing redirect from https to http.",
+            ));
+        }
+        attempt.follow()
+    })
+}
+
+fn dns_error(message: String) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(io::Error::other(message))
+}
+
+/// Custom DNS resolver: validates every resolved address and uses the checked
+/// addresses directly, preventing DNS rebinding on initial requests/redirects.
+struct ValidatingDns;
+
+impl reqwest::dns::Resolve for ValidatingDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 80))
+                .await
+                .map_err(|e| {
+                    dns_error(format!(
+                        "[NETWORK_REQUEST_FAILED] DNS resolution failed for '{}': {}",
+                        host, e
+                    ))
+                })?
+                .collect();
+            if addrs.is_empty() {
+                return Err(dns_error(format!(
+                    "[NETWORK_REQUEST_FAILED] DNS resolution returned no addresses for '{}'.",
+                    host
+                )));
+            }
+            for addr in &mut addrs {
+                if is_blocked_ip(&addr.ip()) {
+                    return Err(dns_error(format!(
+                        "[SECURITY_VIOLATION] '{}' resolves to a private/local address.",
+                        host
+                    )));
+                }
+                // reqwest replaces port 0 with the URL's scheme default port.
+                addr.set_port(0);
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// Scheme and host-level SSRF checks without DNS.
 fn validate_url_sync(url: &reqwest::Url) -> Result<()> {
     if url.scheme() != "http" && url.scheme() != "https" {
         return Err(anyhow!(
@@ -106,9 +174,9 @@ fn validate_url_sync(url: &reqwest::Url) -> Result<()> {
         .host()
         .ok_or_else(|| anyhow!("[INVALID_URL] Missing host: {}", url))?;
     match host {
-        url::Host::Ipv4(v4) => reject_blocked_ip(&IpAddr::V4(v4))?,
-        url::Host::Ipv6(v6) => reject_blocked_ip(&IpAddr::V6(v6))?,
-        url::Host::Domain(domain) => {
+        Host::Ipv4(v4) => reject_blocked_ip(&IpAddr::V4(v4))?,
+        Host::Ipv6(v6) => reject_blocked_ip(&IpAddr::V6(v6))?,
+        Host::Domain(domain) => {
             // Decimal / octal / hex / short IP notations that IpAddr cannot parse
             // (e.g. 2130706433, 0177.0.0.1, 0x7f.0.0.1, 127.1) all resolve to
             // loopback or private addresses; reject them outright.
@@ -118,42 +186,6 @@ fn validate_url_sync(url: &reqwest::Url) -> Result<()> {
                     domain
                 ));
             }
-        }
-    }
-    Ok(())
-}
-
-/// validate_url_sync plus a DNS pre-resolution check (DNS rebinding mitigation;
-/// a full fix requires a network namespace / proxy).
-async fn validate_url_deep(url: &str) -> Result<()> {
-    let parsed =
-        reqwest::Url::parse(url).map_err(|_| anyhow!("[INVALID_URL] Malformed URL: {}", url))?;
-    validate_url_sync(&parsed)?;
-
-    // Literal hosts (IPv4, IPv6, and mapped IPv6) were fully checked by
-    // validate_url_sync; only domain names need a DNS pre-resolution check.
-    let url::Host::Domain(domain) = parsed
-        .host()
-        .ok_or_else(|| anyhow!("[INVALID_URL] Missing host: {}", url))?
-    else {
-        return Ok(());
-    };
-    let port = parsed
-        .port()
-        .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
-    let addrs = tokio::net::lookup_host((domain, port)).await.map_err(|e| {
-        anyhow!(
-            "[NETWORK_REQUEST_FAILED] DNS resolution failed for '{}': {}",
-            domain,
-            e
-        )
-    })?;
-    for addr in addrs {
-        if is_blocked_ip(&addr.ip()) {
-            return Err(anyhow!(
-                "[SECURITY_VIOLATION] '{}' resolves to a private/local address.",
-                domain
-            ));
         }
     }
     Ok(())
@@ -170,22 +202,65 @@ fn reject_blocked_ip(ip: &IpAddr) -> Result<()> {
 
 fn is_blocked_ip(ip: &IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
-        }
+        IpAddr::V4(v4) => is_blocked_v4(*v4),
         IpAddr::V6(v6) => {
-            // IPv4-mapped IPv6 (::ffff:127.0.0.1 etc.) must be checked as IPv4:
-            // it is neither loopback nor ULA in v6 terms but connects to the
-            // mapped IPv4 address.
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified();
+            // IPv4-mapped and IPv4-compatible IPv6 addresses must be checked
+            // as IPv4: they are neither loopback nor ULA in v6 terms but
+            // connect to the embedded IPv4 address.
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return is_blocked_v4(v4);
             }
-            v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (first & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (first & 0xffc0) == 0xfe80 // fe80::/10 link local
+                || (first & 0xffc0) == 0xfec0 // fec0::/10 site local
+                || (first & 0xff00) == 0xff00 // ff00::/8 multicast
         }
     }
+}
+
+fn is_blocked_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 shared
+        || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2)) // reserved / documentation
+        || (o[0] == 198 && (o[1] & 0xfe) == 18) // 198.18.0.0/15 benchmarking
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // documentation
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // documentation
+        || o[0] >= 240 // reserved / broadcast
+}
+
+async fn read_body_capped(
+    response: &mut reqwest::Response,
+    limit: usize,
+    content_type: &str,
+) -> std::result::Result<(String, bool), reqwest::Error> {
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    loop {
+        let Some(chunk) = response.chunk().await? else {
+            break;
+        };
+        let remaining = limit.saturating_sub(bytes.len());
+        if chunk.len() > remaining {
+            bytes.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((
+        crate::tools::decode_http_body(&bytes, content_type),
+        truncated,
+    ))
 }
 
 /// True when the host looks like an IP literal in an unusual notation that

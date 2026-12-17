@@ -1244,7 +1244,7 @@ fn handle_history(arg: Option<&str>, messages: &Vec<Message>) {
     if show_all {
         let json = serde_json::to_string_pretty(messages)
             .unwrap_or_else(|e| format!("Error serializing messages: {}", e));
-        println!("{}", json);
+        println!("{}", crate::secret::mask(&json));
         return;
     }
 
@@ -1333,7 +1333,7 @@ fn handle_history(arg: Option<&str>, messages: &Vec<Message>) {
                         let reason_str = decision
                             .reason
                             .as_deref()
-                            .map(|r| format!(": {}", r))
+                            .map(|r| format!(": {}", crate::secret::mask(r)))
                             .unwrap_or_default();
                         println!(
                             "         Decision({}): {}{}{}{}",
@@ -1363,6 +1363,7 @@ fn handle_history(arg: Option<&str>, messages: &Vec<Message>) {
 
 /// Truncate a string to a max length, appending "..." if truncated.
 fn truncate_and_flatten(s: &str, max: usize) -> String {
+    let s = crate::secret::mask(s);
     let chars: Vec<char> = s.chars().take(max + 1).collect();
     let result = if chars.len() > max {
         let truncated: String = chars[..max].iter().collect();
