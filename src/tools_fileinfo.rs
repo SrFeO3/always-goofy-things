@@ -3,7 +3,7 @@
 //! Reports lstat metadata (`stat_file`: type, size, mode, mtime, symlink
 //! target, plus a text/binary/empty hint with a magic-number format guess) and
 //! renders unified diffs (`diff_files`) between two regular files. Both
-//! validate paths with [`resolve_workspace_path`] and never follow or open
+//! validate paths with [`resolve_read_path`] and never follow or open
 //! symlinks, FIFOs, or devices.
 
 use std::fs;
@@ -16,7 +16,8 @@ use gix::diff::blob::unified_diff::{ConsumeBinaryHunk, ContextSize};
 use gix::diff::blob::{Algorithm, InternedInput, diff_with_slider_heuristics};
 use serde_json::{Map, Value, json};
 
-use crate::tools::{MAX_FILE_SIZE, resolve_workspace_path, workspace_root_or_cwd};
+use crate::path_policy::resolve_read_path;
+use crate::tools::{MAX_FILE_SIZE, workspace_root_or_cwd};
 
 /// Bytes inspected for the content/format hint in `stat_file`.
 const HEAD_BYTES: u64 = 8192;
@@ -98,7 +99,7 @@ fn stat_entry(root: &Path, path: &str) -> Value {
     let mut entry = Map::new();
     entry.insert("path".to_string(), json!(path));
 
-    let resolved = match resolve_workspace_path(root, path) {
+    let resolved = match resolve_read_path(root, path) {
         Ok(resolved) => resolved,
         Err(err) => {
             entry.insert("error".to_string(), json!(err.to_string()));
@@ -362,8 +363,8 @@ pub(crate) fn execute_diff_files(args: &Value, max_result_bytes: usize) -> Resul
     let context = parse_context(args)?;
 
     let root = workspace_root_or_cwd();
-    let old_resolved = resolve_workspace_path(&root, &old_path)?;
-    let new_resolved = resolve_workspace_path(&root, &new_path)?;
+    let old_resolved = resolve_read_path(&root, &old_path)?;
+    let new_resolved = resolve_read_path(&root, &new_path)?;
     let old_meta = regular_file_meta(&root, &old_path)?;
     let new_meta = regular_file_meta(&root, &new_path)?;
     if old_meta.len() > MAX_FILE_SIZE || new_meta.len() > MAX_FILE_SIZE {

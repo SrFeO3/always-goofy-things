@@ -83,7 +83,7 @@ impl Check {
         sql_probe: &dyn Fn(&str) -> Result<bool>,
     ) -> VerifyResult {
         let resolved = match self {
-            Check::FileNonEmpty(p) => match crate::tools::resolve_workspace_path(root, p) {
+            Check::FileNonEmpty(p) => match crate::path_policy::resolve_read_path(root, p) {
                 Ok(x) => Check::FileNonEmpty(x.to_string_lossy().into_owned()),
                 Err(e) => {
                     return VerifyResult::Fail {
@@ -91,14 +91,16 @@ impl Check {
                     };
                 }
             },
-            Check::FileContains(p, needle) => match crate::tools::resolve_workspace_path(root, p) {
-                Ok(x) => Check::FileContains(x.to_string_lossy().into_owned(), needle.clone()),
-                Err(e) => {
-                    return VerifyResult::Fail {
-                        reason: format!("{}: {:#}", p, e),
-                    };
+            Check::FileContains(p, needle) => {
+                match crate::path_policy::resolve_read_path(root, p) {
+                    Ok(x) => Check::FileContains(x.to_string_lossy().into_owned(), needle.clone()),
+                    Err(e) => {
+                        return VerifyResult::Fail {
+                            reason: format!("{}: {:#}", p, e),
+                        };
+                    }
                 }
-            },
+            }
             Check::SqlEmpty(_) => self.clone(),
         };
         resolved.eval(sql_probe)

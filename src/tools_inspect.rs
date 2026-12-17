@@ -12,7 +12,7 @@ use md5::Md5;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::tools::resolve_workspace_path;
+use crate::path_policy::resolve_read_path;
 use crate::tools_text::{fit_items, render_line, split_lines};
 
 /// Inline input and file caps in bytes (`read_file` / `json_query` parity).
@@ -234,7 +234,7 @@ fn opt_bool_flag(args: &Value, key: &str) -> Result<Option<bool>> {
 /// files are allowed, matching `read_file`.
 fn read_workspace_file(path: &str) -> Result<Vec<u8>> {
     let root = crate::tools::workspace_root_or_cwd();
-    let resolved = resolve_workspace_path(&root, path).map_err(|_| security_violation())?;
+    let resolved = resolve_read_path(&root, path).map_err(|_| security_violation())?;
     let meta = fs::metadata(&resolved)
         .map_err(|_| invalid_args("'path' does not exist or is not a file."))?;
     if !meta.is_file() {

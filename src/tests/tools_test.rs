@@ -5,6 +5,7 @@ use regex::Regex;
 use serde_json::json;
 
 use crate::grant::Mask;
+use crate::path_policy::validate_read_path;
 use crate::tools_bash::{cap_bash_stream, execute_bash};
 use crate::tools_fetch::{execute_fetch_web, strip_html_tags};
 use crate::tools_file::{
@@ -1461,7 +1462,7 @@ fn test_cap_bash_stream_keeps_tail_within_budget() {
 
 #[cfg(unix)]
 #[test]
-fn test_validate_path_symlink_escape() {
+fn test_validate_read_path_symlink_escape() {
     use std::os::unix::fs::symlink;
 
     // Scratch dir under ./tmp; the workspace root is the package root (see
@@ -1474,19 +1475,25 @@ fn test_validate_path_symlink_escape() {
     let link = ws.join("evil_link");
     symlink("/etc/passwd", &link).unwrap();
     let link_str = link.to_str().unwrap();
-    assert!(validate_path(link_str).is_err());
+    assert!(validate_read_path(workspace_root(), link_str).is_err());
 
     // A symlink pointing inside the workspace is allowed.
     let target = ws.join("real.txt");
     fs::write(&target, "data").unwrap();
     let inner_link = ws.join("inner_link");
     symlink(&target, &inner_link).unwrap();
-    assert!(validate_path(inner_link.to_str().unwrap()).is_ok());
+    assert!(validate_read_path(workspace_root(), inner_link.to_str().unwrap()).is_ok());
 
     // Regular paths: existing file and a not-yet-existing subpath both pass.
-    assert!(validate_path(target.to_str().unwrap()).is_ok());
-    assert!(validate_path(ws.join("new_dir/file.txt").to_str().unwrap()).is_ok());
-    assert!(validate_path("").is_err());
+    assert!(validate_read_path(workspace_root(), target.to_str().unwrap()).is_ok());
+    assert!(
+        validate_read_path(
+            workspace_root(),
+            ws.join("new_dir/file.txt").to_str().unwrap()
+        )
+        .is_ok()
+    );
+    assert!(validate_read_path(workspace_root(), "").is_err());
 
     // The same escape through the dispatch path (execute_tool).
     let context = tool_context(|_| true);
@@ -2448,30 +2455,6 @@ fn nameless_calls_never_inherit_write_tools() {
     assert_eq!(calls[1].function.name, "read_file");
 }
 
-#[test]
-fn private_roots_cover_config_data_and_state() {
-    let base = get_temp_path("private_roots");
-    fs::create_dir_all(&base).unwrap();
-    let base = fs::canonicalize(&base).unwrap();
-    let paths = crate::paths::Paths {
-        config_dir: base.join("config"),
-        data_dir: base.join("data"),
-        state_dir: base.join("state"),
-    };
-    fs::create_dir_all(&paths.state_dir).unwrap();
-    let roots = private_roots_from(&paths);
-
-    assert!(is_path_under_roots(
-        &paths.state_dir.join("logs").join("agent.jsonl"),
-        &roots
-    ));
-    assert!(!is_path_under_roots(&base.join("src"), &roots));
-    assert!(workspace_contains_roots(&base, &roots));
-    assert!(!workspace_contains_roots(&base.join("project"), &roots));
-
-    fs::remove_dir_all(&base).ok();
-}
-
 #[cfg(unix)]
 #[test]
 fn write_file_rejects_symlinked_ancestor_escape() {
@@ -2500,7 +2483,7 @@ fn write_file_rejects_symlinked_ancestor_escape() {
         .to_string();
     assert!(err.contains("[SECURITY_VIOLATION]"), "{err}");
     assert!(!outside.join("new").exists());
-    assert!(crate::tools::validate_path(target_str).is_err());
+    assert!(validate_read_path(workspace_root(), target_str).is_err());
 
     fs::remove_dir_all(&ws).ok();
     fs::remove_dir_all(&outside).ok();

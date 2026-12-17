@@ -1,8 +1,9 @@
 //! Secret acquisition and masking.
 //!
-//! Simple masking of the LLM API key and database auth key in user-facing
-//! output, logs, and persisted sessions only; not a security boundary, and
-//! only 32+ byte values are masked to avoid a guessing oracle.
+//! Registered secrets (LLM API key and DB auth key, 32+ bytes) are masked by
+//! exact value. `mask_registered` is the base rule for LLM/outbound data;
+//! `mask_registered_with_url` adds URL credentials for display/logs/persistence.
+//! Masking is best-effort, not a security boundary.
 
 use std::borrow::Cow;
 use std::io::IsTerminal;
@@ -25,12 +26,14 @@ const MIN_SECRET_BYTES: usize = 32;
 /// Registered secret values (values only; the env name is not stored).
 static SECRETS: RwLock<Vec<String>> = RwLock::new(Vec::new());
 
-/// `scheme://userinfo@` - userinfo is masked regardless of length.
+/// `scheme://userinfo@` - userinfo is masked by `mask_registered_with_url`
+/// regardless of length.
 static URL_USERINFO: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?i)(\b[a-z][a-z0-9+.\-]*://)[^/\s@]+@").expect("valid regex")
 });
 
-/// Suspicious query parameters are masked regardless of length.
+/// Suspicious query parameters are masked by `mask_registered_with_url`
+/// regardless of length.
 static URL_QUERY: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
         r#"(?i)([?&](?:api[_-]?key|apikey|token|access[_-]?token|auth|password|passwd|secret|sig|signature|key)=)[^&\s"'<>]+"#,
@@ -79,43 +82,63 @@ fn register_with_warning(value: &str, label: &str) {
     }
 }
 
-/// Redact registered secrets and URL credentials from `text`.
-pub(crate) fn mask(text: &str) -> String {
+/// Redact registered secret values only from `text`; URL parameters are untouched.
+pub(crate) fn mask_registered(text: &str) -> String {
     let mut out = text.to_string();
-    {
-        let secrets = SECRETS.read().expect("secret registry poisoned");
-        let mut ordered: Vec<&String> = secrets.iter().collect();
-        // Replace longer secrets first; a shorter substring must not partially mask a longer one.
-        ordered.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
-        for secret in ordered {
-            if out.contains(secret.as_str()) {
-                out = out.replace(secret.as_str(), "***");
-            }
+    let secrets = SECRETS.read().expect("secret registry poisoned");
+    let mut ordered: Vec<&String> = secrets.iter().collect();
+    // Replace longer secrets first; a shorter substring must not partially mask a longer one.
+    ordered.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    for secret in ordered {
+        if out.contains(secret.as_str()) {
+            out = out.replace(secret.as_str(), "***");
         }
     }
-    let out = URL_USERINFO.replace_all(&out, "${1}***@").into_owned();
-    URL_QUERY.replace_all(&out, "${1}***").into_owned()
+    out
 }
 
-/// Redact every string in a JSON value, in place.
-pub(crate) fn mask_json(value: &mut serde_json::Value) {
+fn mask_json_with(value: &mut serde_json::Value, mask_fn: fn(&str) -> String) {
     match value {
         serde_json::Value::String(s) => {
-            let masked = mask(s);
+            let masked = mask_fn(s);
             if masked != *s {
                 *s = masked;
             }
         }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(mask_json),
+        serde_json::Value::Array(items) => {
+            items
+                .iter_mut()
+                .for_each(|item| mask_json_with(item, mask_fn));
+        }
         serde_json::Value::Object(map) => {
             let entries = std::mem::take(map);
             for (key, mut item) in entries {
-                mask_json(&mut item);
-                map.insert(mask(&key), item);
+                mask_json_with(&mut item, mask_fn);
+                map.insert(mask_fn(&key), item);
             }
         }
         _ => {}
     }
+}
+
+/// Redact registered secrets in every string value and object key, in place.
+pub(crate) fn mask_registered_json(value: &mut serde_json::Value) {
+    mask_json_with(value, mask_registered);
+}
+
+/// Redact registered secrets plus URL credentials and suspicious query
+/// parameters for user-facing display, logs, and persisted sessions. This is
+/// `mask_registered` plus the URL redaction layer.
+pub(crate) fn mask_registered_with_url(text: &str) -> String {
+    let out = mask_registered(text);
+    let out = URL_USERINFO.replace_all(&out, "${1}***@").into_owned();
+    URL_QUERY.replace_all(&out, "${1}***").into_owned()
+}
+
+/// Mask registered secrets and URL credentials in every string value and
+/// object key, in place.
+pub(crate) fn mask_registered_with_url_json(value: &mut serde_json::Value) {
+    mask_json_with(value, mask_registered_with_url);
 }
 
 /// Resolve a secret-valued CLI option: an env value is used as-is, `-` reads

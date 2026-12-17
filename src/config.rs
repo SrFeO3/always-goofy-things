@@ -246,7 +246,7 @@ impl Store {
         let Some(path) = self.path.clone() else {
             bail!("[CONFIG_ERROR] Config is disabled (--no-config); cannot save.");
         };
-        crate::paths::ensure_parent(&path)?;
+        crate::app_dirs::ensure_parent(&path)?;
         let target = if path.exists() {
             std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())
         } else {
@@ -260,7 +260,7 @@ impl Store {
 
         std::fs::write(&tmp, self.doc.to_string())
             .with_context(|| format!("[CONFIG_ERROR] Failed to write {}", tmp.display()))?;
-        crate::paths::set_mode(&tmp, 0o644)?;
+        crate::app_dirs::set_mode(&tmp, 0o644)?;
         std::fs::rename(&tmp, &target).with_context(|| {
             format!(
                 "[CONFIG_ERROR] Failed to replace {} with {}",

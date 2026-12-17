@@ -423,7 +423,7 @@ pub fn try_handle_slash_command(
                     crate::applog::error("slash_command", &e.to_string());
                     eprintln!(
                         "\x1b[91mSlash command error: {}\x1b[0m",
-                        crate::secret::mask(&e.to_string())
+                        crate::secret::mask_registered_with_url(&e.to_string())
                     );
                     Some(SlashCmdResult::NoAdvance)
                 }
@@ -443,7 +443,7 @@ pub fn try_handle_slash_command(
                 crate::applog::error("slash_command", &e.to_string());
                 eprintln!(
                     "\x1b[91mSlash command error: {}\x1b[0m",
-                    crate::secret::mask(&e.to_string())
+                    crate::secret::mask_registered_with_url(&e.to_string())
                 );
                 Some(SlashCmdResult::NoAdvance)
             }
@@ -457,7 +457,7 @@ pub fn try_handle_slash_command(
                 crate::applog::error("slash_command", &e.to_string());
                 eprintln!(
                     "\x1b[91mSlash command error: {}\x1b[0m",
-                    crate::secret::mask(&e.to_string())
+                    crate::secret::mask_registered_with_url(&e.to_string())
                 );
                 Some(SlashCmdResult::NoAdvance)
             }
@@ -472,7 +472,7 @@ pub fn try_handle_slash_command(
                 crate::applog::error("slash_command", &e.to_string());
                 eprintln!(
                     "\x1b[91mSlash command error: {}\x1b[0m",
-                    crate::secret::mask(&e.to_string())
+                    crate::secret::mask_registered_with_url(&e.to_string())
                 );
                 Some(SlashCmdResult::NoAdvance)
             }
@@ -897,7 +897,7 @@ fn raw_value(key: &str, settings: &Settings, config: &Config) -> Option<String> 
 /// The display value of `key` (secrets masked; unset values labelled).
 fn show_value(key: &str, settings: &Settings, config: &Config) -> String {
     match key {
-        "llm.url" => crate::secret::mask(&config.llm_url),
+        "llm.url" => crate::secret::mask_registered_with_url(&config.llm_url),
         "llm.provider" => config
             .provider
             .map(|p| p.to_string())
@@ -905,7 +905,7 @@ fn show_value(key: &str, settings: &Settings, config: &Config) -> String {
         "tools.only-tools" if config.only_tools.is_empty() => "all".to_string(),
         "db.type" if config.db_type.is_none() => "(none)".to_string(),
         "db.url" => match config.db_url.as_deref() {
-            Some(url) => crate::secret::mask(url),
+            Some(url) => crate::secret::mask_registered_with_url(url),
             None => "(none)".to_string(),
         },
         _ => raw_value(key, settings, config).unwrap_or_else(|| "(none)".to_string()),
@@ -1244,7 +1244,7 @@ fn handle_history(arg: Option<&str>, messages: &Vec<Message>) {
     if show_all {
         let json = serde_json::to_string_pretty(messages)
             .unwrap_or_else(|e| format!("Error serializing messages: {}", e));
-        println!("{}", crate::secret::mask(&json));
+        println!("{}", crate::secret::mask_registered_with_url(&json));
         return;
     }
 
@@ -1333,7 +1333,7 @@ fn handle_history(arg: Option<&str>, messages: &Vec<Message>) {
                         let reason_str = decision
                             .reason
                             .as_deref()
-                            .map(|r| format!(": {}", crate::secret::mask(r)))
+                            .map(|r| format!(": {}", crate::secret::mask_registered_with_url(r)))
                             .unwrap_or_default();
                         println!(
                             "         Decision({}): {}{}{}{}",
@@ -1363,7 +1363,7 @@ fn handle_history(arg: Option<&str>, messages: &Vec<Message>) {
 
 /// Truncate a string to a max length, appending "..." if truncated.
 fn truncate_and_flatten(s: &str, max: usize) -> String {
-    let s = crate::secret::mask(s);
+    let s = crate::secret::mask_registered_with_url(s);
     let chars: Vec<char> = s.chars().take(max + 1).collect();
     let result = if chars.len() > max {
         let truncated: String = chars[..max].iter().collect();

@@ -161,7 +161,7 @@ pub(crate) fn default_kb_dir() -> Option<PathBuf> {
             .map(|b| format!("{:02x}", b))
             .collect::<String>()
     };
-    crate::paths::get()
+    crate::app_dirs::get()
         .ok()
         .map(|paths| paths.kb_root().join(format!("kb-{}-{}", sanitized, hash)))
 }

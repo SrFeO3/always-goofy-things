@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 
-use crate::paths;
+use crate::app_dirs;
 use crate::secret;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -25,8 +25,8 @@ pub(crate) fn init(enabled: bool) -> Result<()> {
         return Ok(());
     }
 
-    let dir = paths::get()?.logs_dir();
-    paths::ensure_dir(&dir)?;
+    let dir = app_dirs::get()?.logs_dir();
+    app_dirs::ensure_dir(&dir)?;
     *LOG_DIR.lock().expect("app log lock poisoned") = Some(dir);
     ENABLED.store(true, Ordering::Relaxed);
     Ok(())
@@ -70,12 +70,12 @@ pub(crate) fn event(level: &str, name: &str, fields: &[(&str, serde_json::Value)
     }
 
     let mut value = serde_json::Value::Object(object);
-    secret::mask_json(&mut value);
+    secret::mask_registered_with_url_json(&mut value);
     let mut line = value.to_string();
     line.push('\n');
 
     let path = dir.join(file_name(ts));
-    if let Ok(mut file) = paths::open_append(&path) {
+    if let Ok(mut file) = app_dirs::open_append(&path) {
         let _ = file.write_all(line.as_bytes());
     }
 }

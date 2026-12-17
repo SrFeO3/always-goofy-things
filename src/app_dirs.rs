@@ -1,4 +1,4 @@
-//! Platform directory layout.
+//! Application directory layout (config, data, state).
 //!
 //! Unix uses the XDG base directories; Windows uses Known Folders. Every
 //! subsystem resolves its roots through this module.
@@ -170,5 +170,5 @@ pub(crate) fn create_file(path: &Path) -> Result<std::fs::File> {
 }
 
 #[cfg(test)]
-#[path = "tests/paths_test.rs"]
-mod tests;
+#[path = "tests/app_dirs_test.rs"]
+mod app_dirs_test;

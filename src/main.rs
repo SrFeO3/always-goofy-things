@@ -26,6 +26,7 @@ use anyhow::{Result, anyhow};
 use rustyline::error::ReadlineError;
 use rustyline::{Cmd, DefaultEditor, KeyEvent};
 
+mod app_dirs;
 mod applog;
 mod attach;
 mod cmd;
@@ -47,7 +48,7 @@ mod kb_schema;
 mod literal_check;
 mod llm_stats;
 mod model;
-mod paths;
+mod path_policy;
 mod persistence;
 mod pretty;
 mod pretty_data;
@@ -311,7 +312,10 @@ async fn main() -> Result<()> {
                     }
                     Err(e) => {
                         applog::error("job_error", &e.to_string());
-                        eprintln!("\x1b[91mJob error: {}\x1b[0m", secret::mask(&e.to_string()));
+                        eprintln!(
+                            "\x1b[91mJob error: {}\x1b[0m",
+                            secret::mask_registered_with_url(&e.to_string())
+                        );
                         // `error` = could not reach a resumable state;
                         // `interrupted` = state was saved (job.rs / todo_job.rs).
                         println!("[END] job: error");
@@ -320,7 +324,10 @@ async fn main() -> Result<()> {
                 },
                 Err(msg) => {
                     applog::error("slash_command_error", &msg);
-                    eprintln!("\x1b[91mSlash command error: {}\x1b[0m", secret::mask(&msg));
+                    eprintln!(
+                        "\x1b[91mSlash command error: {}\x1b[0m",
+                        secret::mask_registered_with_url(&msg)
+                    );
                     continue;
                 }
             }

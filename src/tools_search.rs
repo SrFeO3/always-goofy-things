@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,7 @@ use ignore::WalkBuilder;
 use regex::bytes::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 
-use crate::tools::resolve_workspace_path;
+use crate::path_policy::{PathPolicy, resolve_user_path};
 use crate::tools_text::{fit_items, render_line, split_lines};
 
 /// Cap for `pattern` in bytes (regex or literal), for both `search_text` and
@@ -339,12 +339,6 @@ fn include_ok(include: &[Pattern], rel: &str) -> bool {
     include.is_empty() || matches_any(include, rel)
 }
 
-fn has_git_component(path: &str) -> bool {
-    Path::new(path)
-        .components()
-        .any(|c| matches!(c, Component::Normal(n) if n == OsStr::new(".git")))
-}
-
 fn workspace_abs() -> PathBuf {
     let root = crate::tools::workspace_root_or_cwd();
     fs::canonicalize(&root).unwrap_or(root)
@@ -422,17 +416,7 @@ fn collect_candidates(
     state: &mut SearchState,
 ) -> Result<Vec<(String, PathBuf)>> {
     let root = workspace_abs();
-    if has_git_component(path) {
-        return Err(security_violation());
-    }
-    let target = resolve_workspace_path(&root, path).map_err(|_| security_violation())?;
-    // Re-check the canonical path so a symlink cannot reach `.git`.
-    if target
-        .components()
-        .any(|c| matches!(c, Component::Normal(n) if n == OsStr::new(".git")))
-    {
-        return Err(security_violation());
-    }
+    let target = resolve_user_path(&root, path).map_err(|_| security_violation())?;
     let meta = fs::metadata(&target).map_err(|_| search_failed())?;
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
 
@@ -476,7 +460,7 @@ fn collect_dir(
     let excluded = exclude.clone();
     // The walker's filter must be `'static`, so it gets its own handle.
     let filter_root = root.to_path_buf();
-    let private_roots = crate::tools::app_private_roots();
+    let policy = PathPolicy::for_root(root);
     let mut builder = WalkBuilder::new(dir);
     builder
         .hidden(!include_hidden)
@@ -489,7 +473,7 @@ fn collect_dir(
         .follow_links(false);
     // `.git` is never searched; excluded directories are pruned entirely.
     builder.filter_entry(move |entry| {
-        if crate::tools::is_path_under_roots(entry.path(), &private_roots) {
+        if policy.excludes_abs(entry.path()) {
             return false;
         }
         if entry.file_name() == OsStr::new(".git") {

@@ -24,8 +24,9 @@ pub(crate) async fn execute_fetch_web(args: &serde_json::Value) -> Result<serde_
     let url = args["url"]
         .as_str()
         .ok_or_else(|| anyhow!("[MISSING_PARAMETER] url is required"))?;
+    let url = crate::secret::mask_registered(url);
     let target =
-        reqwest::Url::parse(url).map_err(|_| anyhow!("[INVALID_URL] Malformed URL: {}", url))?;
+        reqwest::Url::parse(&url).map_err(|_| anyhow!("[INVALID_URL] Malformed URL: {}", url))?;
     validate_url_sync(&target)?;
     let client = reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)

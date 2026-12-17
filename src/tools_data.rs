@@ -496,6 +496,7 @@ fn truncate_error_body(body: &str) -> String {
 /// Execute a read-only query against the configured database.
 pub(crate) async fn execute_data_search(ctx: &DbContext, query: &str) -> Result<Value> {
     sanitize_query(query)?;
+    let query = crate::secret::mask_registered(query);
 
     let client = build_http_client(ctx.db_timeout)?;
 
@@ -508,7 +509,7 @@ pub(crate) async fn execute_data_search(ctx: &DbContext, query: &str) -> Result<
                 format!("{}?format=csvWithNames", ctx.db_url)
             };
 
-            let body = format!("sql={}", urlencoding(query));
+            let body = format!("sql={}", urlencoding(&query));
             let builder = client
                 .post(&url)
                 .header("Content-Type", "application/x-www-form-urlencoded")
@@ -580,7 +581,7 @@ pub(crate) async fn execute_data_search(ctx: &DbContext, query: &str) -> Result<
         }
 
         "influxdb" => {
-            let payload = json!({"query": query});
+            let payload = json!({"query": query.as_str()});
 
             let builder = client
                 .post(&ctx.db_url)

@@ -1121,7 +1121,7 @@ pub(crate) async fn run_kb_analyze(
     note.push_str(&options.note);
     if options.reset {
         let root = crate::tools::workspace_root_or_cwd();
-        let exists = crate::tools::resolve_workspace_path(&root, &deliverable)
+        let exists = crate::path_policy::resolve_read_path(&root, &deliverable)
             .map(|p| p.exists())
             .unwrap_or(false);
         if exists {

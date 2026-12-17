@@ -16,9 +16,12 @@ fn registration_requires_32_bytes() {
 fn masks_registered_secret_values() {
     let secret = "sk-abcdefghijklmnopqrstuvwxyz0123456789";
     register(secret);
-    assert_eq!(mask(&format!("key={secret}")), "key=***");
     assert_eq!(
-        mask(&format!("twice {secret} and {secret}")),
+        mask_registered_with_url(&format!("key={secret}")),
+        "key=***"
+    );
+    assert_eq!(
+        mask_registered_with_url(&format!("twice {secret} and {secret}")),
         "twice *** and ***"
     );
 }
@@ -27,7 +30,7 @@ fn masks_registered_secret_values() {
 #[test]
 fn short_values_are_not_masked_verbatim() {
     register("abc");
-    assert_eq!(mask("abc def"), "abc def");
+    assert_eq!(mask_registered_with_url("abc def"), "abc def");
 }
 
 /// A shorter registered secret that is a prefix of a longer one must not leave
@@ -38,35 +41,77 @@ fn longer_secret_wins_over_prefix_secret() {
     let longer = format!("{shorter}-extra");
     register(shorter);
     register(&longer);
-    assert_eq!(mask(&longer), "***");
+    assert_eq!(mask_registered_with_url(&longer), "***");
 }
 
 /// URL userinfo is masked regardless of its length.
 #[test]
 fn url_userinfo_is_always_masked() {
     assert_eq!(
-        mask("https://u:p@example.com/x"),
+        mask_registered_with_url("https://u:p@example.com/x"),
         "https://***@example.com/x"
     );
-    assert_eq!(mask("https://a@example.com/x"), "https://***@example.com/x");
-    assert_eq!(mask("https://example.com/x"), "https://example.com/x");
+    assert_eq!(
+        mask_registered_with_url("https://a@example.com/x"),
+        "https://***@example.com/x"
+    );
+    assert_eq!(
+        mask_registered_with_url("https://example.com/x"),
+        "https://example.com/x"
+    );
 }
 
 /// Suspicious query parameters are masked regardless of value length.
 #[test]
 fn suspicious_query_parameters_are_masked() {
     assert_eq!(
-        mask("https://example.com/x?api_key=abc&y=1"),
+        mask_registered_with_url("https://example.com/x?api_key=abc&y=1"),
         "https://example.com/x?api_key=***&y=1"
     );
     assert_eq!(
-        mask("https://example.com/x?a=1&access_token=zzz"),
+        mask_registered_with_url("https://example.com/x?a=1&access_token=zzz"),
         "https://example.com/x?a=1&access_token=***"
     );
     assert_eq!(
-        mask("https://example.com/x?q=hello"),
+        mask_registered_with_url("https://example.com/x?q=hello"),
         "https://example.com/x?q=hello"
     );
+}
+
+/// Registered-only masking leaves ordinary URL credentials/query parameters alone.
+#[test]
+fn registered_mask_skips_url_credentials() {
+    let secret = "sk-registered-only-abcdefghijklmnopqrstuvwxyz";
+    register(secret);
+    assert_eq!(mask_registered(&format!("key={secret}")), "key=***");
+    assert_eq!(
+        mask_registered("https://u:p@example.com/x?token=abc&q=1"),
+        "https://u:p@example.com/x?token=abc&q=1"
+    );
+    assert_eq!(
+        mask_registered(&format!("https://example.com/x?token={secret}")),
+        "https://example.com/x?token=***"
+    );
+}
+
+/// Registered-only JSON masking preserves ordinary URL credentials in values and keys.
+#[test]
+fn registered_json_mask_preserves_url_credentials() {
+    let secret = "sk-json-registered-only-abcdefghijklmnopqrstuvwxyz";
+    register(secret);
+    let mut value = serde_json::json!({
+        "url": "https://u:p@example.com/x?token=t",
+        "note": secret,
+    });
+    let mut object = serde_json::Map::new();
+    object.insert(secret.to_string(), serde_json::json!(secret));
+    let map = value.as_object_mut().unwrap();
+    map.extend(object);
+    mask_registered_json(&mut value);
+    let text = value.to_string();
+    assert!(!text.contains(secret), "{text}");
+    assert!(text.contains("u:p@"), "{text}");
+    assert!(text.contains("token=t"), "{text}");
 }
 
 /// Masking walks nested JSON so app-log fields are covered too.
@@ -79,7 +124,7 @@ fn masks_nested_json_values() {
         "items": [secret, 3],
         "nested": { "note": secret },
     });
-    mask_json(&mut value);
+    mask_registered_with_url_json(&mut value);
     let text = value.to_string();
     assert!(!text.contains(secret), "{text}");
     assert!(!text.contains("u:p@"), "{text}");
@@ -88,7 +133,7 @@ fn masks_nested_json_values() {
     let mut object = serde_json::Map::new();
     object.insert(secret.to_string(), serde_json::json!(secret));
     let mut keyed = serde_json::Value::Object(object);
-    mask_json(&mut keyed);
+    mask_registered_with_url_json(&mut keyed);
     let keyed_text = keyed.to_string();
     assert!(!keyed_text.contains(secret), "{keyed_text}");
 }

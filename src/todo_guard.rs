@@ -111,7 +111,7 @@ pub(crate) fn llm_guard_declared_outputs(root: &Path, report: &str) -> Vec<Strin
     extract_output_paths(report)
         .into_iter()
         .filter(|p| {
-            crate::tools::resolve_workspace_path(root, p)
+            crate::path_policy::resolve_read_path(root, p)
                 .map(|path| !path.exists())
                 .unwrap_or(true)
         })

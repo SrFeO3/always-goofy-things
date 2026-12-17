@@ -385,7 +385,7 @@ pub(crate) async fn run_reasoning_loop<'a>(
                 println!(
                     "\x1b[91m⚠️ LLM API Error (HTTP {}; not retried): {}\x1b[0m",
                     api_err.status,
-                    crate::secret::mask(&e.to_string())
+                    crate::secret::mask_registered_with_url(&e.to_string())
                 );
                 println!("Conversation history preserved. Fix the request or start a new session.");
                 end_reason = EndReason::LlmError;
@@ -404,7 +404,7 @@ pub(crate) async fn run_reasoning_loop<'a>(
             if limit > 0 && llm_error_count >= limit {
                 println!(
                     "\x1b[91m⚠️ LLM Connection Error: {}\x1b[0m",
-                    crate::secret::mask(&e.to_string())
+                    crate::secret::mask_registered_with_url(&e.to_string())
                 );
                 println!("Conversation history preserved. You can try again or rephrase.");
                 end_reason = EndReason::LlmError;
@@ -416,14 +416,14 @@ pub(crate) async fn run_reasoning_loop<'a>(
                     "\x1b[93m[retry {}/{}] LLM error: {}; retrying in {}s\x1b[0m",
                     llm_error_count,
                     limit,
-                    crate::secret::mask(&e.to_string()),
+                    crate::secret::mask_registered_with_url(&e.to_string()),
                     delay.as_secs()
                 );
             } else {
                 println!(
                     "\x1b[93m[retry {}] LLM error: {}; retrying in {}s\x1b[0m",
                     llm_error_count,
-                    crate::secret::mask(&e.to_string()),
+                    crate::secret::mask_registered_with_url(&e.to_string()),
                     delay.as_secs()
                 );
             }
@@ -572,18 +572,18 @@ pub(crate) async fn run_reasoning_loop<'a>(
                 // Display copies mask secrets; execution uses the raw args.
                 let mut display_call = call.clone();
                 match &mut display_call.function.arguments {
-                    serde_json::Value::String(s) => *s = crate::secret::mask(s),
-                    value => crate::secret::mask_json(value),
+                    serde_json::Value::String(s) => *s = crate::secret::mask_registered_with_url(s),
+                    value => crate::secret::mask_registered_with_url_json(value),
                 }
                 let mut display_args = args.clone();
-                crate::secret::mask_json(&mut display_args);
+                crate::secret::mask_registered_with_url_json(&mut display_args);
 
                 // 0. Broken tool call diagnostic
                 pretty::pretty_print_broken_tool_call(
                     &display_call,
                     &display_args,
                     args_parse_error.as_deref(),
-                    &crate::secret::mask(&assistant_msg.content),
+                    &crate::secret::mask_registered_with_url(&assistant_msg.content),
                 );
 
                 // 1. Show tool call request (LLM to Application)
@@ -713,7 +713,10 @@ pub(crate) async fn run_reasoning_loop<'a>(
                                     })
                                     .unwrap_or_default();
                                 let message: String =
-                                    crate::secret::mask(&message).chars().take(512).collect();
+                                    crate::secret::mask_registered_with_url(&message)
+                                        .chars()
+                                        .take(512)
+                                        .collect();
                                 crate::applog::event(
                                     "error",
                                     "tool_error",
@@ -731,17 +734,18 @@ pub(crate) async fn run_reasoning_loop<'a>(
                                 "{}*{} Tool execution failed: {}",
                                 C_RED,
                                 RESET,
-                                crate::secret::mask(&e.to_string())
+                                crate::secret::mask_registered_with_url(&e.to_string())
                             );
                             tool_result = json!({"error": e.to_string()});
                         }
                     }
                 }
 
-                // The LLM gets the raw tool result; only the terminal display copy is masked here.
+                // Keep the raw result locally; registered secrets are masked when
+                // the LLM request is built, and the display copy uses display masking.
                 let tool_result_str = serde_json::to_string(&tool_result).unwrap();
                 let mut display_result = tool_result.clone();
-                crate::secret::mask_json(&mut display_result);
+                crate::secret::mask_registered_with_url_json(&mut display_result);
 
                 // 4. Pretty print result (only on Ok)
                 if pretty && !user_denied {
@@ -914,17 +918,19 @@ pub(crate) async fn call_llm(
         max_tokens_fallback: false,
         anthropic_block_binding,
     };
+    // Mask registered secrets before any request body leaves the process.
     let mut req_value = req.to_provider_json()?;
+    crate::secret::mask_registered_json(&mut req_value);
     let mut req_json = serde_json::to_string(&req_value)?;
     let mut request_bytes = req_json.len();
-    let display_llm_url = crate::secret::mask(&config.llm_url);
+    let display_llm_url = crate::secret::mask_registered_with_url(&config.llm_url);
 
     // Debug output based on verbose_level
     match settings.verbose_level {
         3 | 4 => println!(
             "\x1b[90m--- [API REQUEST: {}] ---\n{}\x1b[0m",
             display_llm_url,
-            crate::secret::mask(&req_json)
+            crate::secret::mask_registered_with_url(&req_json)
         ),
         2 => {
             if settings.last_sent_count > 0 && settings.last_sent_count < req.messages.len() {
@@ -939,13 +945,13 @@ pub(crate) async fn call_llm(
                 println!(
                     "\x1b[92;2;3m... [{} messages omitted] ...\x1b[0m\n\x1b[90m{}\x1b[0m",
                     settings.last_sent_count,
-                    crate::secret::mask(&trunc_json)
+                    crate::secret::mask_registered_with_url(&trunc_json)
                 );
             } else {
                 println!(
                     "\x1b[90m--- [API REQUEST: {}] ---\n{}\x1b[0m",
                     display_llm_url,
-                    crate::secret::mask(&req_json)
+                    crate::secret::mask_registered_with_url(&req_json)
                 );
             }
         }
@@ -1063,6 +1069,7 @@ pub(crate) async fn call_llm(
         {
             req.max_tokens_fallback = true;
             req_value = req.to_provider_json()?;
+            crate::secret::mask_registered_json(&mut req_value);
             req_json = serde_json::to_string(&req_value)?;
             request_bytes = req_json.len();
             send_start = std::time::Instant::now();
@@ -1076,7 +1083,7 @@ pub(crate) async fn call_llm(
                 println!(
                     "\x1b[90m--- [API REQUEST: {} (Fallback: max_tokens)] ---\n{}\x1b[0m",
                     display_llm_url,
-                    crate::secret::mask(&req_json)
+                    crate::secret::mask_registered_with_url(&req_json)
                 );
             }
             res = apply_auth(&req_value).send().await?;
@@ -1166,7 +1173,10 @@ pub(crate) async fn call_llm(
             // comments (":" prefix). Both must be silently ignored by the client.
             if line.starts_with("event:") || line.starts_with(":") {
                 if settings.verbose_level >= 4 {
-                    println!("\x1b[90m[SSE] {}\x1b[0m", crate::secret::mask(&line));
+                    println!(
+                        "\x1b[90m[SSE] {}\x1b[0m",
+                        crate::secret::mask_registered_with_url(&line)
+                    );
                 }
                 continue;
             }
@@ -1204,7 +1214,10 @@ pub(crate) async fn call_llm(
 
                 // 0. Verbose 4: Display all raw SSE lines
                 if settings.verbose_level >= 4 {
-                    println!("\x1b[90m[SSE] {}\x1b[0m", crate::secret::mask(payload));
+                    println!(
+                        "\x1b[90m[SSE] {}\x1b[0m",
+                        crate::secret::mask_registered_with_url(payload)
+                    );
                 }
 
                 // 0. Process Usage (Handle OpenAI format or Ollama native)
@@ -1221,7 +1234,7 @@ pub(crate) async fn call_llm(
                 {
                     println!(
                         "\x1b[91m[Backend Error] {}\x1b[0m",
-                        crate::secret::mask(&msg)
+                        crate::secret::mask_registered_with_url(&msg)
                     );
                 }
 
@@ -1232,7 +1245,10 @@ pub(crate) async fn call_llm(
                         .and_then(|v| v.as_array())
                         .is_some_and(|a| !a.is_empty());
                     if has_tool_calls {
-                        println!("\x1b[90m[TOOL RAW] {}\x1b[0m", crate::secret::mask(payload));
+                        println!(
+                            "\x1b[90m[TOOL RAW] {}\x1b[0m",
+                            crate::secret::mask_registered_with_url(payload)
+                        );
                     }
                 }
 
@@ -1281,7 +1297,10 @@ pub(crate) async fn call_llm(
             } else if let Err(e) = serde_json::from_str::<serde_json::Value>(payload) {
                 sse_parse_errors += 1;
                 if settings.verbose_level >= 1 {
-                    let preview: String = crate::secret::mask(payload).chars().take(120).collect();
+                    let preview: String = crate::secret::mask_registered_with_url(payload)
+                        .chars()
+                        .take(120)
+                        .collect();
                     println!(
                         "\x1b[93m[SSE Parse Warning] Skipping unparseable line: {} ({})\x1b[0m",
                         preview, e
@@ -1330,7 +1349,7 @@ pub(crate) async fn call_llm(
                 {
                     println!(
                         "\x1b[91m[Backend Error] {}\x1b[0m",
-                        crate::secret::mask(&msg)
+                        crate::secret::mask_registered_with_url(&msg)
                     );
                 }
 

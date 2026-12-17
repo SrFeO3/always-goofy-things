@@ -255,7 +255,7 @@ fn opt_usize(args: &Value, key: &str) -> Result<Option<usize>> {
 fn read_workspace_file(path: &str) -> Result<Vec<u8>> {
     let root = crate::tools::workspace_root_or_cwd();
     let resolved =
-        crate::tools::resolve_workspace_path(&root, path).map_err(|_| security_violation())?;
+        crate::path_policy::resolve_read_path(&root, path).map_err(|_| security_violation())?;
     let meta = std::fs::metadata(&resolved)
         .map_err(|_| invalid_args("'path' does not exist or is not a file."))?;
     if !meta.is_file() {

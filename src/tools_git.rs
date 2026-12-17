@@ -15,7 +15,9 @@ use gix::bstr::{BStr, BString, ByteSlice};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::tools::resolve_workspace_path;
+use crate::path_policy::{
+    PathPolicy, has_git_component, resolve_user_path, resolve_user_path_no_follow,
+};
 
 pub(crate) const GIT_TOOL_NAMES: &[&str] = &[
     "repo_status",
@@ -123,10 +125,7 @@ fn open(root: &Path) -> Result<Repo> {
         .strip_prefix(&worktree)
         .unwrap_or(Path::new(""))
         .to_path_buf();
-    if prefix
-        .components()
-        .any(|component| component.as_os_str() == ".git")
-    {
+    if has_git_component(&prefix) {
         return Err(anyhow!(
             "[GIT_WORKTREE_MISMATCH] workspace root must not be inside .git"
         ));
@@ -195,6 +194,14 @@ fn out_of_scope_staged(paths: &[String]) -> anyhow::Error {
     anyhow!(
         "[GIT_OUT_OF_SCOPE_STAGED] the index has staged changes outside the workspace: {}. \
          Commit or unstage them first.",
+        paths.join(", ")
+    )
+}
+
+fn private_staged(paths: &[String]) -> anyhow::Error {
+    anyhow!(
+        "[GIT_PATH_OUTSIDE] the index has staged changes in an application-private directory: {}. \
+         Unstage them before committing.",
         paths.join(", ")
     )
 }
@@ -305,10 +312,24 @@ fn signature_string(signature: &gix::actor::SignatureRef<'_>) -> String {
 struct PathFilter {
     prefix: String,
     requested: Vec<BString>,
+    policy: PathPolicy,
 }
 
 impl PathFilter {
     fn new(repo: &Repo, paths: &[String]) -> Result<Self> {
+        Self::with_policy(repo, paths, PathPolicy::for_root(&repo.worktree))
+    }
+
+    #[cfg(test)]
+    fn with_private_roots(repo: &Repo, paths: &[String], roots: Vec<PathBuf>) -> Result<Self> {
+        Self::with_policy(
+            repo,
+            paths,
+            PathPolicy::with_private_roots(&repo.worktree, roots),
+        )
+    }
+
+    fn with_policy(repo: &Repo, paths: &[String], policy: PathPolicy) -> Result<Self> {
         let mut requested = Vec::with_capacity(paths.len());
         for path in paths {
             if path.is_empty() {
@@ -322,6 +343,7 @@ impl PathFilter {
         Ok(Self {
             prefix: path_to_slash(&repo.prefix),
             requested,
+            policy,
         })
     }
 
@@ -343,7 +365,17 @@ impl PathFilter {
         out
     }
 
+    fn is_excluded(&self, repo_path: &BStr) -> bool {
+        let Ok(relative) = gix::path::from_bstr(repo_path) else {
+            return true;
+        };
+        self.policy.excludes_user_relative(relative.as_ref())
+    }
+
     fn output(&self, repo_path: &BStr) -> Option<String> {
+        if self.is_excluded(repo_path) {
+            return None;
+        }
         let value = repo_path.to_str_lossy();
         if self.prefix.is_empty() {
             return (!value.is_empty()).then(|| value.into_owned());
@@ -378,17 +410,11 @@ fn literal_pattern(path: &str) -> BString {
 }
 
 fn repo_relative_input(repo: &Repo, path: &str) -> Result<BString> {
-    let absolute = resolve_workspace_path(&repo.workspace, path)
+    let absolute = resolve_user_path(&repo.workspace, path)
         .map_err(|err| path_outside(format!("'{path}': {err}")))?;
     let relative = absolute
         .strip_prefix(&repo.workspace)
         .map_err(|_| path_outside(format!("'{path}' does not resolve inside the workspace")))?;
-    if relative
-        .components()
-        .any(|component| component.as_os_str() == ".git")
-    {
-        return Err(path_outside(format!("'{path}' is under .git")));
-    }
     let relative = path_to_slash(relative);
     if relative.chars().any(char::is_control) {
         return Err(invalid_args("paths must not contain control characters"));
@@ -1884,41 +1910,19 @@ fn parse_required_paths(args: &Value) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Resolve a workspace-relative path without following a trailing symlink, so
+/// Resolve a user workspace path without following a trailing symlink, so
 /// staging a link records the link itself even if it points outside.
 fn resolve_add_path(workspace: &Path, path: &str) -> Result<PathBuf> {
-    match crate::literal_check::check_relative_path(path) {
-        Ok(()) => {}
-        Err(crate::literal_check::PathViolation::Absolute) => {
-            return Err(path_outside(format!("'{path}' is absolute")));
-        }
-        Err(crate::literal_check::PathViolation::Traversal) => {
-            return Err(path_outside(format!("'{path}' escapes the workspace")));
-        }
-    }
-
-    let resolved = crate::tools::resolve_workspace_path_no_follow(workspace, path)
-        .map_err(|err| path_outside(format!("'{path}' resolves outside the workspace: {err}")))?;
-    if !resolved.starts_with(workspace) {
-        return Err(path_outside(format!(
-            "'{path}' resolves outside the workspace"
-        )));
-    }
-    Ok(resolved)
+    resolve_user_path_no_follow(workspace, path)
+        .map_err(|err| path_outside(format!("'{path}': {err}")))
 }
 
 /// Convert a resolved workspace path to the repository-relative form used by
-/// the index, validating `.git` access.
+/// the index.
 fn repo_path_for(repo: &Repo, absolute: &Path, label: &str) -> Result<BString> {
     let relative = absolute
         .strip_prefix(&repo.workspace)
         .map_err(|_| path_outside(format!("'{label}' resolves outside the workspace")))?;
-    if relative
-        .components()
-        .any(|component| component.as_os_str() == ".git")
-    {
-        return Err(path_outside(format!("'{label}' is under .git")));
-    }
     let relative = path_to_slash(relative);
     let prefix = path_to_slash(&repo.prefix);
     let full = match (prefix.is_empty(), relative.is_empty()) {
@@ -1935,14 +1939,8 @@ fn repo_path_for(repo: &Repo, absolute: &Path, label: &str) -> Result<BString> {
 /// Resolve a repo-relative path against the worktree without following its
 /// final component. Intermediate symlinks are resolved and must stay inside.
 fn checked_worktree_path(repo: &Repo, repo_path: &str) -> Result<PathBuf> {
-    let resolved = crate::tools::resolve_workspace_path_no_follow(&repo.worktree, repo_path)
-        .map_err(|_| path_outside(format!("'{repo_path}' resolves outside the worktree")))?;
-    if !resolved.starts_with(&repo.worktree) {
-        return Err(path_outside(format!(
-            "'{repo_path}' resolves outside the worktree"
-        )));
-    }
-    Ok(resolved)
+    resolve_user_path_no_follow(&repo.worktree, repo_path)
+        .map_err(|err| path_outside(format!("'{repo_path}': {err}")))
 }
 
 fn write_index(index: &mut gix::index::File) -> Result<()> {
@@ -2056,7 +2054,12 @@ fn build_tree(repo: &Repo, index: &gix::index::File) -> Result<gix::hash::Object
 /// Stage tracked modifications, type changes, mode changes, and deletions
 /// under `prefix` (the `git commit -a` subset). Returns whether anything
 /// changed.
-fn stage_tracked_changes(repo: &Repo, index: &mut gix::index::File, prefix: &BStr) -> Result<bool> {
+fn stage_tracked_changes(
+    repo: &Repo,
+    index: &mut gix::index::File,
+    prefix: &BStr,
+    filter: &PathFilter,
+) -> Result<bool> {
     let entries: Vec<(BString, gix::hash::ObjectId, gix::index::entry::Mode)> = {
         let backing = index.path_backing();
         index
@@ -2066,7 +2069,10 @@ fn stage_tracked_changes(repo: &Repo, index: &mut gix::index::File, prefix: &BSt
             // Submodule (gitlink) entries point at a directory on disk; they are
             // neither modifications nor deletions for `commit -a`.
             .filter(|entry| !entry.mode.contains(gix::index::entry::Mode::COMMIT))
-            .filter(|entry| under(entry.path_in(backing), prefix))
+            .filter(|entry| {
+                let path = entry.path_in(backing);
+                under(path, prefix) && filter.matches(path)
+            })
             .map(|entry| (BString::from(entry.path_in(backing)), entry.id, entry.mode))
             .collect()
     };
@@ -2377,6 +2383,7 @@ fn execute_commit(repo: &Repo, args: &Value) -> Result<Value> {
         )));
     }
 
+    let filter = PathFilter::new(repo, &[])?;
     let prefix = BString::from(path_to_slash(&repo.prefix));
     let staged_before = staged_changes(repo, &index)?;
     if let Some(change) = staged_before
@@ -2387,11 +2394,19 @@ fn execute_commit(repo: &Repo, args: &Value) -> Result<Value> {
             .unwrap_or_else(|| change.path.to_str_lossy().into_owned());
         return Err(out_of_scope_staged(&[path]));
     }
+    if let Some(change) = staged_before
+        .iter()
+        .find(|change| !filter.matches(change.path.as_bstr()))
+    {
+        let path = output_path(repo, change.path.as_bstr())
+            .unwrap_or_else(|| change.path.to_str_lossy().into_owned());
+        return Err(private_staged(&[path]));
+    }
 
     let mut changed = !staged_before.is_empty();
     let mut staged_now = false;
     if stage_all {
-        staged_now = stage_tracked_changes(repo, &mut index, prefix.as_bstr())?;
+        staged_now = stage_tracked_changes(repo, &mut index, prefix.as_bstr(), &filter)?;
         changed |= staged_now;
     }
     if !changed {
@@ -2437,7 +2452,8 @@ fn execute_commit(repo: &Repo, args: &Value) -> Result<Value> {
     let mut files = Vec::new();
     let mut truncated = false;
     for change in changes {
-        if !under(change.path.as_bstr(), prefix.as_bstr()) {
+        if !under(change.path.as_bstr(), prefix.as_bstr()) || !filter.matches(change.path.as_bstr())
+        {
             continue;
         }
         let Some(path) = output_path(repo, change.path.as_bstr()) else {

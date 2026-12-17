@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
-use super::execute;
+use super::{PathFilter, checked_worktree_path, execute, open};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -630,6 +630,41 @@ fn run(name: &str, args: Value, repo: &Path) -> Value {
 
 fn run_err(name: &str, args: Value, repo: &Path) -> String {
     execute(name, &args, repo, 0).unwrap_err().to_string()
+}
+
+#[test]
+fn path_filter_excludes_private_directories() {
+    let repo = init_repo("private-filter");
+    let handle = open(repo.path()).unwrap();
+    let secret = repo.path().join("secret-dir");
+    fs::create_dir_all(&secret).unwrap();
+    let filter =
+        PathFilter::with_private_roots(&handle, &[], vec![fs::canonicalize(&secret).unwrap()])
+            .unwrap();
+
+    let matches = |path: &str| filter.matches(gix::bstr::BStr::new(path.as_bytes()));
+    assert!(matches("public.txt"));
+    assert!(!matches("secret-dir"));
+    assert!(!matches("secret-dir/file.txt"));
+    assert!(matches("secret-dir2/file.txt"));
+    assert!(!matches("../secret-dir/file.txt"));
+    assert!(!matches("/secret-dir/file.txt"));
+    assert!(!matches(".git"));
+    assert!(!matches(".git/config"));
+
+    let worktree = fs::canonicalize(repo.path()).unwrap();
+    let all_private = PathFilter::with_private_roots(&handle, &[], vec![worktree]).unwrap();
+    assert!(!all_private.matches(gix::bstr::BStr::new(&b"public.txt"[..])));
+}
+
+#[test]
+fn checked_worktree_path_rejects_git_paths() {
+    let repo = init_repo("checked-worktree");
+    let handle = open(repo.path()).unwrap();
+    let err = checked_worktree_path(&handle, ".git/config")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("[GIT_PATH_OUTSIDE]"), "{err}");
 }
 
 fn git_stdout(repo: &Path, args: &[&str]) -> String {

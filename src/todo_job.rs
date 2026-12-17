@@ -577,7 +577,7 @@ fn finalize_plan(plan: &Plan, states: &HashMap<String, TaskState>, root: &Path) 
     let mut missing: Vec<String> = Vec::new();
     let mut invalid: Vec<String> = Vec::new();
     for d in &plan.deliverables {
-        match crate::tools::resolve_workspace_path(root, d) {
+        match crate::path_policy::resolve_read_path(root, d) {
             Ok(path) if matches!(std::fs::metadata(&path), Ok(m) if m.len() > 0) => {}
             Ok(_) => missing.push(d.clone()),
             Err(_) => invalid.push(d.clone()),

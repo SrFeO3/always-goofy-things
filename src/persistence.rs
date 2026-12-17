@@ -21,17 +21,17 @@ use crate::model::Message;
 
 /// `<state>/sessions`.
 pub(crate) fn sessions_dir() -> Result<PathBuf> {
-    Ok(crate::paths::get()?.sessions_dir())
+    Ok(crate::app_dirs::get()?.sessions_dir())
 }
 
 /// `<state>/stats`.
 fn stats_dir() -> Result<PathBuf> {
-    Ok(crate::paths::get()?.stats_dir())
+    Ok(crate::app_dirs::get()?.stats_dir())
 }
 
 /// `<state>/archives`.
 fn archives_dir() -> Result<PathBuf> {
-    Ok(crate::paths::get()?.archives_dir())
+    Ok(crate::app_dirs::get()?.archives_dir())
 }
 
 /// Path to the current session file.
@@ -56,8 +56,8 @@ fn previous_taint_path(label: &str) -> Result<PathBuf> {
 }
 
 fn mark_tainted(path: &Path) -> Result<()> {
-    crate::paths::ensure_parent(path)?;
-    let _file = crate::paths::create_file(path)?;
+    crate::app_dirs::ensure_parent(path)?;
+    let _file = crate::app_dirs::create_file(path)?;
     Ok(())
 }
 
@@ -82,13 +82,13 @@ fn archive_path(label: &str, task_index: usize, ts: &str) -> Result<PathBuf> {
 /// - If empty or only the system prompt, just truncate it.
 pub fn init_session(label: &str) -> Result<()> {
     let last_path = last_session_path(label)?;
-    crate::paths::ensure_parent(&last_path)?;
+    crate::app_dirs::ensure_parent(&last_path)?;
     let last_taint = last_taint_path(label)?;
     let prev_taint = previous_taint_path(label)?;
 
     if !last_path.exists() {
         clear_taint(&last_taint);
-        crate::paths::create_file(&last_path)?;
+        crate::app_dirs::create_file(&last_path)?;
         return Ok(());
     }
 
@@ -114,10 +114,10 @@ pub fn init_session(label: &str) -> Result<()> {
                 )
             })?;
         }
-        crate::paths::create_file(&last_path)?;
+        crate::app_dirs::create_file(&last_path)?;
         clear_taint(&last_taint);
     } else {
-        crate::paths::create_file(&last_path)?;
+        crate::app_dirs::create_file(&last_path)?;
         clear_taint(&last_taint);
     }
 
@@ -147,7 +147,7 @@ fn serialize_message(message: &Message) -> Result<(String, bool)> {
     }
 
     let tainted = crate::secret::contains_registered_secret_json(&json_val);
-    crate::secret::mask_json(&mut json_val);
+    crate::secret::mask_registered_with_url_json(&mut json_val);
     let json = serde_json::to_string(&json_val)
         .with_context(|| format!("Failed to serialize message: role={}", message.role))?;
     Ok((json, tainted))
@@ -156,7 +156,7 @@ fn serialize_message(message: &Message) -> Result<(String, bool)> {
 /// Append one `Message` as a JSON line to `<label>.last.jsonl`.
 pub fn append_message_to_session(label: &str, message: &Message) -> Result<()> {
     let path = last_session_path(label)?;
-    crate::paths::ensure_parent(&path)?;
+    crate::app_dirs::ensure_parent(&path)?;
     let (json, tainted) = serialize_message(message)?;
     // Mark before appending so a crash/failure cannot leave a masked line
     // without the restore-refusal marker.
@@ -164,7 +164,7 @@ pub fn append_message_to_session(label: &str, message: &Message) -> Result<()> {
         mark_tainted(&last_taint_path(label)?)?;
     }
 
-    let mut file = crate::paths::open_append(&path)?;
+    let mut file = crate::app_dirs::open_append(&path)?;
     writeln!(file, "{}", json)
         .with_context(|| format!("Failed to write to session file {}", path.display()))?;
     Ok(())
@@ -173,7 +173,7 @@ pub fn append_message_to_session(label: &str, message: &Message) -> Result<()> {
 /// Overwrite `<label>.last.jsonl` with exactly `messages`, atomically.
 pub fn rewrite_session(label: &str, messages: &[Message]) -> Result<()> {
     let path = last_session_path(label)?;
-    crate::paths::ensure_parent(&path)?;
+    crate::app_dirs::ensure_parent(&path)?;
 
     let mut content = String::new();
     let mut tainted = false;
@@ -193,7 +193,7 @@ pub fn rewrite_session(label: &str, messages: &[Message]) -> Result<()> {
     ));
     std::fs::write(&tmp, content)
         .with_context(|| format!("Failed to write temp session file {}", tmp.display()))?;
-    crate::paths::set_mode(&tmp, 0o600)?;
+    crate::app_dirs::set_mode(&tmp, 0o600)?;
     let marker = last_taint_path(label)?;
     if tainted {
         mark_tainted(&marker)?;
@@ -230,10 +230,10 @@ pub fn restore_previous_session(label: &str) -> Result<Vec<Message>> {
 
     let messages = read_messages_from(&prev_path)?;
     let last_path = last_session_path(label)?;
-    crate::paths::ensure_parent(&last_path)?;
+    crate::app_dirs::ensure_parent(&last_path)?;
     let mut source = std::fs::File::open(&prev_path)
         .with_context(|| format!("Failed to open {}", prev_path.display()))?;
-    let mut destination = crate::paths::create_file(&last_path)?;
+    let mut destination = crate::app_dirs::create_file(&last_path)?;
     std::io::copy(&mut source, &mut destination)
         .with_context(|| format!("Failed to restore {}", last_path.display()))?;
     clear_taint(&last_taint_path(label)?);
@@ -251,7 +251,7 @@ pub fn archive_todo_session(label: &str, task_index: usize) -> Result<()> {
 
     let ts = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S").to_string();
     let archive_path = archive_path(label, task_index, &ts)?;
-    crate::paths::ensure_parent(&archive_path)?;
+    crate::app_dirs::ensure_parent(&archive_path)?;
     // Keep an existing archive from the same second instead of overwriting it.
     if archive_path.exists() {
         let backup = archive_path.with_file_name(format!(
@@ -333,9 +333,9 @@ fn read_messages_from(path: &Path) -> Result<Vec<Message>> {
 pub fn save_call_record(label: &str, rec: &crate::llm_stats::LlmCallRecord) -> Result<()> {
     let day = rec.timestamp.strftime("%Y%m%d").to_string();
     let path = stats_path(label, &day)?;
-    crate::paths::ensure_parent(&path)?;
+    crate::app_dirs::ensure_parent(&path)?;
     let json = serde_json::to_string(rec).context("Failed to serialize LLM call record")?;
-    let mut file = crate::paths::open_append(&path)?;
+    let mut file = crate::app_dirs::open_append(&path)?;
     writeln!(file, "{}", json)
         .with_context(|| format!("Failed to write to stats file {}", path.display()))?;
     Ok(())
@@ -393,7 +393,7 @@ pub fn load_stats(label: &str) -> Result<Vec<crate::llm_stats::LlmCallRecord>> {
 
 /// Apply retention to the state directory. Called once at startup.
 pub(crate) fn prune_state() {
-    let Ok(paths) = crate::paths::get() else {
+    let Ok(paths) = crate::app_dirs::get() else {
         return;
     };
     prune_dir(&paths.logs_dir(), 30, 100);

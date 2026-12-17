@@ -374,7 +374,7 @@ fn test_todo_archive_keeps_each_run() {
     let _d = TestDir::new();
     let label = "archive_keep";
     let task_index = 3usize;
-    let archives_dir = crate::paths::get().unwrap().archives_dir();
+    let archives_dir = crate::app_dirs::get().unwrap().archives_dir();
 
     append_message_to_session(
         label,
@@ -448,7 +448,7 @@ fn test_todo_archive_uses_state_override() {
 
     archive_todo_session(label, task_index).unwrap();
 
-    let archives_dir = crate::paths::get().unwrap().archives_dir();
+    let archives_dir = crate::app_dirs::get().unwrap().archives_dir();
     let archived: Vec<_> = std::fs::read_dir(&archives_dir)
         .unwrap()
         .filter_map(|e| e.ok())
@@ -558,7 +558,7 @@ fn test_legacy_lines_without_session_id_still_load() {
     let legacy =
         "{\"role\":\"system\",\"content\":\"sys\"}\n{\"role\":\"user\",\"content\":\"q1\"}\n";
     let path = last_session_path(label).unwrap();
-    crate::paths::ensure_parent(&path).unwrap();
+    crate::app_dirs::ensure_parent(&path).unwrap();
     std::fs::write(&path, legacy).unwrap();
 
     let loaded = load_current_session(label).unwrap();
@@ -604,7 +604,7 @@ fn test_legacy_lines_without_content_blocks_still_load() {
 
     let legacy = "{\"role\":\"assistant\",\"content\":\"old answer\"}\n";
     let path = last_session_path(label).unwrap();
-    crate::paths::ensure_parent(&path).unwrap();
+    crate::app_dirs::ensure_parent(&path).unwrap();
     std::fs::write(&path, legacy).unwrap();
 
     let loaded = load_current_session(label).unwrap();
@@ -619,8 +619,8 @@ fn test_legacy_lines_without_content_blocks_still_load() {
 fn test_prune_dir_enforces_file_count() {
     let _g = PERSIST_LOCK.lock().unwrap();
     let _d = TestDir::new();
-    let dir = crate::paths::get().unwrap().logs_dir();
-    crate::paths::ensure_dir(&dir).unwrap();
+    let dir = crate::app_dirs::get().unwrap().logs_dir();
+    crate::app_dirs::ensure_dir(&dir).unwrap();
 
     for day in 0..5 {
         std::fs::write(dir.join(format!("agent.2026010{day}.jsonl")), "").unwrap();

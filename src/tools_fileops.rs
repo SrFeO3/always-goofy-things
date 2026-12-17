@@ -4,14 +4,14 @@
 //! workspace-relative and outside `.git`; the source is checked with
 //! `symlink_metadata` so directories, symlinks, FIFOs, and devices are rejected.
 
-use std::ffi::OsStr;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
-use crate::tools::{resolve_workspace_path, workspace_root_or_cwd};
+use crate::path_policy::resolve_user_path;
+use crate::tools::workspace_root_or_cwd;
 
 fn invalid(msg: &str) -> anyhow::Error {
     anyhow!("[INVALID_ARGUMENTS] {msg}")
@@ -25,19 +25,11 @@ fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     }
 }
 
-fn has_git_component(path: &Path) -> bool {
-    path.components()
-        .any(|c| matches!(c, Component::Normal(n) if n == OsStr::new(".git")))
-}
-
 /// Validate `path` with the shared workspace checks, reject `.git`, and return
 /// the raw and canonicalized absolute paths.
 fn checked_paths(root: &Path, path: &str) -> Result<(PathBuf, PathBuf)> {
-    let resolved = resolve_workspace_path(root, path)?;
+    let resolved = resolve_user_path(root, path)?;
     let abs = root.join(path);
-    if has_git_component(Path::new(path)) || has_git_component(&resolved) {
-        return Err(anyhow!("[SECURITY_VIOLATION] Path must not be under .git."));
-    }
     Ok((abs, resolved))
 }
 

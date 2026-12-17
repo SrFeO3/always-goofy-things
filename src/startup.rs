@@ -531,7 +531,7 @@ impl Config {
         } else if let Some(path) = env_config {
             (Some(absolutize(path)?), true)
         } else {
-            (Some(crate::paths::get()?.config_file()), false)
+            (Some(crate::app_dirs::get()?.config_file()), false)
         };
         let store = config::Store::open(path, explicit)?;
         if explicit {
@@ -1008,9 +1008,9 @@ pub fn print_startup_info(
     println!("CONFIGURATION:");
     println!("  working-dir        : {}", current_dir.display());
     let config_line = match resolution.store.path.as_deref() {
-        Some(path) if resolution.store.exists => crate::paths::describe_config_file(Some(path)),
+        Some(path) if resolution.store.exists => crate::app_dirs::describe_config_file(Some(path)),
         Some(path) => format!("{} (not found)", path.display()),
-        None => crate::paths::describe_config_file(None),
+        None => crate::app_dirs::describe_config_file(None),
     };
     println!("  config-file        : {}", config_line);
     println!(
@@ -1080,7 +1080,7 @@ pub fn print_startup_info(
     }
     println!(
         "  llm-url            : {}{}",
-        crate::secret::mask(&config.llm_url),
+        crate::secret::mask_registered_with_url(&config.llm_url),
         resolution.note("llm_url")
     );
     println!("  llm-provider       : {}", provider);
@@ -1279,7 +1279,7 @@ pub fn print_startup_info(
         );
         println!(
             "  db-url             : {}{}",
-            crate::secret::mask(db_url),
+            crate::secret::mask_registered_with_url(db_url),
             resolution.note("db_url")
         );
         println!(
