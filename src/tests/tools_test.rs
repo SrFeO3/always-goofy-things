@@ -559,6 +559,11 @@ fn test_list_directory_hidden_and_sorted() {
     fs::write(dir.join("b.txt"), "b").unwrap();
     fs::write(dir.join("a.txt"), "a").unwrap();
     fs::write(dir.join(".hidden"), "h").unwrap();
+    fs::create_dir_all(dir.join(".ssh")).unwrap();
+    fs::write(dir.join(".ssh/config"), "x").unwrap();
+    fs::write(dir.join(".env"), "x").unwrap();
+    fs::write(dir.join(".env.local"), "x").unwrap();
+    fs::write(dir.join(".envrc"), "x").unwrap();
 
     let res = execute_list_directory(&json!({ "path": dir.to_str().unwrap() }), 0).unwrap();
     assert_eq!(list_names(&res), vec!["a.txt", "b.txt", "sub"]);
@@ -570,7 +575,11 @@ fn test_list_directory_hidden_and_sorted() {
         0,
     )
     .unwrap();
-    assert!(list_names(&res).contains(&".hidden".to_string()));
+    let names = list_names(&res);
+    assert!(names.contains(&".hidden".to_string()));
+    for secret in [".ssh", ".env", ".env.local", ".envrc"] {
+        assert!(!names.contains(&secret.to_string()), "{secret}: {names:?}");
+    }
 
     fs::remove_dir_all(dir).ok();
 }

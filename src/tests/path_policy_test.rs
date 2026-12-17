@@ -82,6 +82,53 @@ fn user_paths_reject_git_but_reads_allow_it() {
     fs::remove_dir_all(&root).ok();
 }
 
+#[test]
+fn secret_paths_are_rejected_and_excluded() {
+    let root = temp_dir("secret");
+    fs::create_dir_all(root.join(".ssh")).unwrap();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join(".ssh/config"), "x").unwrap();
+    fs::write(root.join(".env"), "TOKEN=1").unwrap();
+    fs::write(root.join(".env.local"), "TOKEN=1").unwrap();
+    fs::write(root.join(".envrc"), "x").unwrap();
+    fs::write(root.join("sub/.env.production"), "TOKEN=1").unwrap();
+    fs::write(root.join("environment.txt"), "x").unwrap();
+    let policy = PathPolicy::with_private_roots(&root, Vec::new());
+
+    for path in [
+        ".ssh/config",
+        ".env",
+        ".env.local",
+        ".envrc",
+        "sub/.env.production",
+    ] {
+        let err = policy.resolve_read(path).unwrap_err().to_string();
+        assert!(err.contains("[SECURITY_VIOLATION]"), "{path}: {err}");
+        assert!(policy.resolve_user(path).is_err(), "{path}");
+        assert!(policy.resolve_user_no_follow(path).is_err(), "{path}");
+        assert!(policy.excludes_user_relative(Path::new(path)), "{path}");
+        assert!(policy.excludes_abs(&root.join(path)), "{path}");
+    }
+    assert!(policy.resolve_read("environment.txt").is_ok());
+    assert!(!policy.excludes_user_relative(Path::new("environment.txt")));
+    assert!(!policy.excludes_abs(&root.join("environment.txt")));
+    assert!(policy.resolve_read(".ENV").is_err());
+    assert!(policy.resolve_read(".SSH/config").is_err());
+    assert!(policy.resolve_read(".Env.Local").is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let link = root.join("sub/secret_link");
+        symlink(root.join(".env"), &link).unwrap();
+        assert!(policy.resolve_read("sub/secret_link").is_err());
+        assert!(policy.resolve_user("sub/secret_link").is_err());
+        assert!(policy.resolve_user_no_follow("sub/secret_link").is_err());
+    }
+
+    fs::remove_dir_all(&root).ok();
+}
+
 #[cfg(unix)]
 #[test]
 fn user_paths_reject_git_through_symlinks() {

@@ -687,7 +687,7 @@ fn base_system_sections(
     if is_enabled("search_text") {
         retrieval_names.push("search_text");
         retrieval_lines.push(
-            "- search_text: Search workspace files with a Rust regex; respects .gitignore, skips .git/hidden/binary, and supports include/exclude globs, context lines, case_sensitive, fixed_strings, invert, and limit/offset paging.",
+            "- search_text: Search workspace files with a Rust regex; respects .gitignore, skips .git, .ssh, .env, hidden, and binary files, and supports include/exclude globs, context lines, case_sensitive, fixed_strings, invert, and limit/offset paging.",
         );
     }
     if is_enabled("json_query") {

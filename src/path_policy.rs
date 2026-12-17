@@ -1,10 +1,10 @@
 //! File and path access policy for all tools and job checks.
 //!
-//! Resolves workspace-relative file paths and repository-relative paths with
-//! literal checks, symlink-safe containment, and application-private directory
-//! exclusion. `.git` is handled here: read-only tools may inspect it, user
-//! paths reject it, and git write tools update only `.git` internals through
-//! gix, never worktree files.
+//! Resolves workspace-relative and repository-relative paths with literal
+//! checks, symlink-safe containment, and application-private or secret path
+//! exclusion (`.ssh`, `.env`, `.env.*`, `.envrc`). `.git` is rejected on user
+//! paths but read-only tools may inspect it; git write tools update only `.git`
+//! internals through gix, never worktree files.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -56,6 +56,17 @@ impl PathPolicy {
     ) -> Result<PathBuf> {
         check_literal_relative_path(path)?;
         let resolved = resolve_in_root(&self.root, path, follow_final)?;
+        if has_secret_component(Path::new(path))
+            || has_secret_component(&resolved)
+            || (!follow_final
+                && fs::canonicalize(&resolved)
+                    .ok()
+                    .is_some_and(|target| has_secret_component(&target)))
+        {
+            return Err(anyhow!(
+                "[SECURITY_VIOLATION] Path must not reference secret paths (.ssh, .env, .env.*, .envrc)."
+            ));
+        }
         if !self.private_roots.is_empty() && is_path_under_roots(&resolved, &self.private_roots) {
             return Err(anyhow!(
                 "[SECURITY_VIOLATION] '{}' is in an application-private directory.",
@@ -68,14 +79,13 @@ impl PathPolicy {
         Ok(resolved)
     }
 
-    /// Whether an absolute path is under an application-private root.
+    /// Whether an absolute path is under an app-private root or secret path.
     pub(crate) fn excludes_abs(&self, path: &Path) -> bool {
-        is_path_under_roots(path, &self.private_roots)
+        is_path_under_roots(path, &self.private_roots) || has_secret_component(path)
     }
 
-    /// Whether a root-relative path is excluded from user file paths: under an
-    /// application-private root or containing `.git`. Non-normal components
-    /// are conservatively excluded.
+    /// Whether a root-relative user file path is excluded: app-private root,
+    /// secret, `.git`, or a non-normal component.
     pub(crate) fn excludes_user_relative(&self, relative: &Path) -> bool {
         if !relative
             .components()
@@ -83,7 +93,9 @@ impl PathPolicy {
         {
             return true;
         }
-        has_git_component(relative) || self.excludes_abs(&self.root.join(relative))
+        has_git_component(relative)
+            || has_secret_component(relative)
+            || self.excludes_abs(&self.root.join(relative))
     }
 }
 
@@ -122,6 +134,24 @@ pub(crate) fn validate_write_path(root: &Path, path: &str) -> Result<()> {
 pub(crate) fn has_git_component(path: &Path) -> bool {
     path.components()
         .any(|component| matches!(component, Component::Normal(name) if name == OsStr::new(".git")))
+}
+
+/// Secret file/directory name (`.ssh`, `.env`, `.env.*`, `.envrc`), matched
+/// ASCII case-insensitively.
+fn is_secret_name(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    name.eq_ignore_ascii_case(".ssh")
+        || name.eq_ignore_ascii_case(".env")
+        || name.eq_ignore_ascii_case(".envrc")
+        || (name.len() >= 5 && name.as_bytes()[..5].eq_ignore_ascii_case(b".env."))
+}
+
+/// Whether `path` contains a secret component.
+fn has_secret_component(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::Normal(name) if is_secret_name(name)))
 }
 
 /// Whether the workspace contains an application-private directory (for

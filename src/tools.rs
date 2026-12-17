@@ -234,7 +234,7 @@ pub fn get_tool_definitions(
                     "properties": {
                         "path": { "type": "string", "description": "Path relative to the workspace root. Do not start with '/' or '../'." },
                         "recursive": { "type": "boolean", "default": false, "description": "Descend into subdirectories (like ls -R)." },
-                        "include_hidden": { "type": "boolean", "default": false, "description": "Include dot-entries such as .git and .env (like ls -a)." },
+                        "include_hidden": { "type": "boolean", "default": false, "description": "Include dot-entries (like ls -a); .ssh and .env paths are always excluded." },
                         "offset": { "type": "integer", "default": 0, "description": "Number of entries to skip (for pagination). Counts filtered entries." },
                         "limit": { "type": "integer", "default": 200, "description": "Maximum entries to return (1-1000, after filtering)." },
                         "file_name_starts_with": { "type": "string", "description": "Match against the entry name only (not the path), case-sensitively. Empty or omitted means no filtering." },
@@ -298,7 +298,7 @@ pub fn get_tool_definitions(
             "type": "function",
             "function": {
                 "name": "replace_text",
-                "description": "Replace every match of a regex across workspace files, like `sed -i` but line-local: a pattern never matches across lines. Use it for mechanical edits in many files (renames, constant changes) and for replacing all occurrences in one file; use str_replace_editor for a single block. Respects .gitignore, skips .git, hidden and binary files, and symlinks. Set dry_run=true to count the changes without writing.",
+                "description": "Replace every match of a regex across workspace files, like `sed -i` but line-local: a pattern never matches across lines. Use it for mechanical edits in many files (renames, constant changes) and for replacing all occurrences in one file; use str_replace_editor for a single block. Respects .gitignore, skips .git, .ssh, .env, hidden and binary files, and symlinks. Set dry_run=true to count the changes without writing.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -309,7 +309,7 @@ pub fn get_tool_definitions(
                         "exclude": { "type": "array", "items": { "type": "string" }, "description": "Workspace-relative globs to exclude." },
                         "case_sensitive": { "type": "boolean", "default": true, "description": "Set false for a case-insensitive match." },
                         "fixed_strings": { "type": "boolean", "default": false, "description": "Treat pattern as a literal string instead of a regex." },
-                        "include_hidden": { "type": "boolean", "default": false, "description": "Include hidden files and directories. .git is always excluded." },
+                        "include_hidden": { "type": "boolean", "default": false, "description": "Include hidden files and directories. .git, .ssh, and .env paths are always excluded." },
                         "dry_run": { "type": "boolean", "default": false, "description": "Report the files and counts that would change without writing." }
                     },
                     "required": ["pattern", "replacement"]
@@ -320,7 +320,7 @@ pub fn get_tool_definitions(
             "type": "function",
             "function": {
                 "name": "search_text",
-                "description": "Search workspace files with a Rust (RE2-like) regular expression; no lookaround or backreferences. Respects .gitignore and skips .git, hidden files, and binary files. Use include/exclude for globs, context for surrounding lines, and fixed_strings for literal text. Set invert=true for lines that do not match.",
+                "description": "Search workspace files with a Rust (RE2-like) regular expression; no lookaround or backreferences. Respects .gitignore and skips .git, .ssh, .env, hidden files, and binary files. Use include/exclude for globs, context for surrounding lines, and fixed_strings for literal text. Set invert=true for lines that do not match.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -335,7 +335,7 @@ pub fn get_tool_definitions(
                         "context": { "type": "integer", "default": 0, "description": "Lines of context before and after each match (0-10)." },
                         "limit": { "type": "integer", "default": 200, "description": "Maximum matches (or files) to return (1-1000)." },
                         "offset": { "type": "integer", "default": 0, "description": "Matches (or files) to skip for pagination (0-10000)." },
-                        "include_hidden": { "type": "boolean", "default": false, "description": "Include hidden files and directories. .git is always excluded." }
+                        "include_hidden": { "type": "boolean", "default": false, "description": "Include hidden files and directories. .git, .ssh, and .env paths are always excluded." }
                     },
                     "required": ["pattern"]
                 }

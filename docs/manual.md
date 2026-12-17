@@ -168,6 +168,7 @@ Each table below is one family: the tools it covers, and the position each tool 
 - `execute_dev_command` reads only `x` from each profile's mask: the `argv` is fixed by you and the LLM only picks an action. Profiles: `rust`, `go`, `c`, plus `[dev_commands.<NAME>]` tables.
 - `n` is network reach as one bit (no in/out split); currently only `net` reads it.
 - `data_search` / `data_schema` need `--db-type`; the `kb_*` tools need a binary built with `--features kb`.
+- `.ssh`, `.env`, `.env.*`, and `.envrc` paths are excluded from all file, search, and git tools; `.git` paths are readable by read-only tools. `mini_python_interpreter` mounts the workspace without path filtering, and `execute_dev_command` / `execute_bash` run with host access, so these grants bypass path policy.
 - `--only-tools` is a separate filter: a tool must be both listed there and permitted by its family's grant, otherwise it is hidden and refuses to execute.
 
 ## Development Commands (`execute_dev_command`)

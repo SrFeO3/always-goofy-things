@@ -651,10 +651,81 @@ fn path_filter_excludes_private_directories() {
     assert!(!matches("/secret-dir/file.txt"));
     assert!(!matches(".git"));
     assert!(!matches(".git/config"));
+    assert!(!matches(".ssh"));
+    assert!(!matches(".ssh/config"));
+    assert!(!matches(".env"));
+    assert!(!matches(".env.local"));
+    assert!(!matches(".envrc"));
+    assert!(matches("environment.txt"));
 
     let worktree = fs::canonicalize(repo.path()).unwrap();
     let all_private = PathFilter::with_private_roots(&handle, &[], vec![worktree]).unwrap();
     assert!(!all_private.matches(gix::bstr::BStr::new(&b"public.txt"[..])));
+}
+
+#[test]
+fn git_tools_reject_and_hide_secret_paths() {
+    let repo = init_repo("secret-paths");
+    write(repo.path(), ".env", "TOKEN=secret\n");
+    write(repo.path(), ".env.local", "TOKEN=secret\n");
+    write(repo.path(), ".ssh/config", "Host *\n");
+    write(repo.path(), "public.txt", "public\n");
+
+    let initial_status = status(repo.path());
+    let untracked = array(&initial_status, "untracked");
+    assert!(has_path(untracked, "public.txt", Some("?")));
+    for secret in [".env", ".env.local", ".ssh/config"] {
+        assert!(
+            !has_path(untracked, secret, Some("?")),
+            "{secret}: {untracked:?}"
+        );
+    }
+    for path in [".env", ".env.local", ".ssh/config"] {
+        let err = run_err("repo_add", json!({ "paths": [path] }), repo.path());
+        assert!(err.contains("[GIT_PATH_OUTSIDE]"), "{path}: {err}");
+        let err = run_err("repo_diff", json!({ "paths": [path] }), repo.path());
+        assert!(err.contains("[GIT_PATH_OUTSIDE]"), "{path}: {err}");
+    }
+
+    // Even if the index was staged externally, git tools hide it and refuse to
+    // commit it.
+    git_ok(repo.path(), &["add", ".env", ".env.local", ".ssh/config"]);
+    let status_after = status(repo.path());
+    let staged = array(&status_after, "staged");
+    for secret in [".env", ".env.local", ".ssh/config"] {
+        assert!(!has_path(staged, secret, None), "{secret}: {staged:?}");
+    }
+    let diff = execute("repo_diff", &json!({ "staged": true }), repo.path(), 0).unwrap();
+    for secret in [".env", ".env.local", ".ssh/config"] {
+        assert!(
+            !has_path(array(&diff, "files"), secret, None),
+            "{secret}: {diff:?}"
+        );
+    }
+    let err = run_err(
+        "repo_commit",
+        json!({ "type": "feat", "message": "leak" }),
+        repo.path(),
+    );
+    assert!(err.contains("[GIT_PATH_OUTSIDE]"), "{err}");
+}
+
+#[test]
+fn restore_skips_secret_paths() {
+    let repo = init_repo("restore-secret");
+    write(repo.path(), "sub/a.txt", "one\n");
+    write(repo.path(), "sub/.env", "TOKEN=secret\n");
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-q", "-m", "init"]);
+    write(repo.path(), "sub/a.txt", "two\n");
+    run("repo_add", json!({"paths": ["sub/a.txt"]}), repo.path());
+
+    let result = run(
+        "repo_restore",
+        json!({"paths": ["sub"], "staged": true}),
+        repo.path(),
+    );
+    assert_eq!(result["restored"], json!(["sub/a.txt"]));
 }
 
 #[test]

@@ -378,6 +378,63 @@ fn dot_git_is_rejected() {
 }
 
 #[test]
+fn secret_paths_are_never_searched_or_replaced() {
+    let dir = temp_dir("secret");
+    fs::create_dir_all(dir.join(".ssh")).unwrap();
+    fs::write(dir.join(".ssh/config"), "needle\n").unwrap();
+    fs::write(dir.join(".env"), "needle\n").unwrap();
+    fs::write(dir.join(".env.local"), "needle\n").unwrap();
+    fs::write(dir.join(".envrc"), "needle\n").unwrap();
+    fs::write(dir.join("normal.txt"), "needle\n").unwrap();
+    let path = dir.to_str().unwrap();
+
+    let res = search(json!({
+        "pattern": "needle",
+        "path": path,
+        "include_hidden": true,
+        "files_with_matches": true
+    }));
+    let files: Vec<&str> = res["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(files.len(), 1);
+    assert!(files[0].ends_with("normal.txt"));
+
+    let res = replace(json!({
+        "pattern": "needle",
+        "replacement": "changed",
+        "path": path,
+        "include_hidden": true,
+        "dry_run": true
+    }));
+    assert_eq!(res["files_changed"], 1);
+    assert_eq!(res["replacements"], 1);
+
+    for name in [".env", ".env.local", ".envrc", ".ssh/config"] {
+        let direct = format!("{path}/{name}");
+        let err = run(
+            request(json!({ "pattern": "needle", "path": direct })),
+            None,
+            0,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("[SECURITY_VIOLATION]"), "{name}: {err}");
+        let err = replace_err(json!({
+            "pattern": "needle",
+            "replacement": "changed",
+            "path": direct
+        }));
+        assert!(err.contains("[SECURITY_VIOLATION]"), "{name}: {err}");
+    }
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn search_module_spawns_no_process() {
     let src = include_str!("../tools_search.rs");
     for needle in ["Command::new", "run_captured", "std::process"] {

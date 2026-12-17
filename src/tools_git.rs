@@ -198,9 +198,9 @@ fn out_of_scope_staged(paths: &[String]) -> anyhow::Error {
     )
 }
 
-fn private_staged(paths: &[String]) -> anyhow::Error {
+fn excluded_staged(paths: &[String]) -> anyhow::Error {
     anyhow!(
-        "[GIT_PATH_OUTSIDE] the index has staged changes in an application-private directory: {}. \
+        "[GIT_PATH_OUTSIDE] the index has staged changes in an excluded path: {}. \
          Unstage them before committing.",
         paths.join(", ")
     )
@@ -2266,6 +2266,7 @@ fn execute_restore(repo: &Repo, args: &Value) -> Result<Value> {
         return Err(sparse_index_error());
     }
     let source_index = repo.inner.index_from_tree(&tree_id).map_err(internal)?;
+    let filter = PathFilter::new(repo, &[])?;
 
     let mut requested = Vec::new();
     for path in &paths {
@@ -2280,7 +2281,9 @@ fn execute_restore(repo: &Repo, args: &Value) -> Result<Value> {
         let mut entries = std::collections::BTreeMap::new();
         for entry in source_index.entries() {
             let path = entry.path_in(backing);
-            if requested.iter().any(|req| under(path, req.as_bstr())) {
+            if requested.iter().any(|req| under(path, req.as_bstr()))
+                && filter.matches(path.as_bstr())
+            {
                 entries.insert(
                     BString::from(path),
                     StagedFile {
@@ -2304,6 +2307,7 @@ fn execute_restore(repo: &Repo, args: &Value) -> Result<Value> {
                 requested
                     .iter()
                     .any(|req| under(path.as_bstr(), req.as_bstr()))
+                    && filter.matches(path.as_bstr())
             })
             .collect()
     };
@@ -2331,7 +2335,7 @@ fn execute_restore(repo: &Repo, args: &Value) -> Result<Value> {
     let mut restored: Vec<String> = current_paths
         .iter()
         .chain(source_entries.iter().map(|entry| &entry.path))
-        .filter_map(|path| output_path(repo, path.as_bstr()))
+        .filter_map(|path| filter.output(path.as_bstr()))
         .collect();
     restored.sort();
     restored.dedup();
@@ -2400,7 +2404,7 @@ fn execute_commit(repo: &Repo, args: &Value) -> Result<Value> {
     {
         let path = output_path(repo, change.path.as_bstr())
             .unwrap_or_else(|| change.path.to_str_lossy().into_owned());
-        return Err(private_staged(&[path]));
+        return Err(excluded_staged(&[path]));
     }
 
     let mut changed = !staged_before.is_empty();
