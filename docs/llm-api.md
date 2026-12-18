@@ -539,9 +539,13 @@ LLMs are stateless; only the history location differs. This app keeps history on
 
 # LLM Proxies / Gateways
 
-OpenCode Go (`opencode.ai`) requires a stable per-conversation session ID in
-`x-opencode-session` for routing and prompt caching; its docs do not cover every
-endpoint. This app therefore always sends the session UUIDv4 header to
-`opencode.ai` and subdomains, with no opt-in option, even where unused. No other
-proxy requires extra headers; optional ones include OpenRouter's `HTTP-Referer` /
-`X-Title` and Command Code's `x-cmd-zdr` (zero-data-retention opt-in).
+Some gateways require a stable per-conversation session ID; this app always
+sends the session UUIDv4 in the header each host names, to the host and its
+subdomains, even where unused:
+
+- OpenCode Go (`opencode.ai`): `x-opencode-session` (routing and prompt caching)
+- Command Code Provider API (`commandcode.ai`): `CommandCode-Session-Id`
+
+No other gateway requires extra headers. Optional headers (not implemented):
+OpenRouter's `HTTP-Referer` / `X-Title` and Command Code's `x-cmd-zdr`
+(zero-data-retention opt-in).

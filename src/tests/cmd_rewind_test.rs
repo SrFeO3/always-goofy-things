@@ -606,6 +606,10 @@ fn helper_restore_interrupted_turn_counts_one_fewer() {
     // The conversation itself is restored verbatim (all 4 messages).
     assert_eq!(user_count(&session.messages), 2);
     assert_eq!(session.messages.len(), 4);
+    assert!(
+        !session.id.is_empty() && session.messages.iter().all(|m| m.session_id == session.id),
+        "legacy restored messages must all be stamped with a fresh session ID"
+    );
 
     unsafe { std::env::remove_var("AGT_TEST_ROOT") };
     let _ = std::fs::remove_dir_all(&dir);

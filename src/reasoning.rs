@@ -1029,21 +1029,18 @@ pub(crate) async fn call_llm(
             builder
         };
 
-        // OpenCode expects a stable session ID in `x-opencode-session` for
-        // routing and prompt caching.
-        if compat_provider::is_opencode_url(&config.llm_url)
+        // Gateways (OpenCode, Command Code) require a stable
+        // per-conversation session header.
+        if let Some(header) = compat_provider::session_header_for(&config.llm_url)
             && let Some(sid) = messages
                 .first()
                 .map(|m| m.session_id.as_str())
                 .filter(|s| !s.is_empty())
         {
             if settings.verbose_level >= 1 {
-                println!(
-                    "{}[SESSION: x-opencode-session] {}{}",
-                    C_DIM_GRAY, sid, RESET
-                );
+                println!("{}[SESSION: {}] {}{}", C_DIM_GRAY, header, sid, RESET);
             }
-            builder.header("x-opencode-session", sid)
+            builder.header(header, sid)
         } else {
             builder
         }

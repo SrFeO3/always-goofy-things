@@ -256,7 +256,7 @@ Controls which provider-specific API format is used. If not set, the provider is
 - `ollama` - Ollama API format. Endpoint: `/api/chat`
 - `anthropic` - Anthropic-compatible API format. Endpoint: `/v1/messages` (gratuitously dissimilar). Signed `thinking` / `redacted_thinking` blocks are stored and replayed verbatim so multi-turn tool use keeps its reasoning (required by Claude Sonnet 5.5 and later). When calling the official API, the request also enables `thinking.block_binding.prefix_mismatch_behavior = "drop_block"` with the `thinking-binding-controls-2026-08-01` beta header, so a changed prefix (`system`, `tools`, or an earlier message) drops the affected reasoning instead of failing with `Invalid signature`.
 
-Requests to `opencode.ai` (and subdomains) automatically include the `x-opencode-session` header with the stable per-conversation session UUID (OpenCode Go uses it for routing and prompt caching).
+Requests to `opencode.ai` (and subdomains) automatically include `x-opencode-session`, and requests to `commandcode.ai` (and subdomains) include `CommandCode-Session-Id`, both with the stable per-conversation session UUID (OpenCode Go uses it for routing and prompt caching; Command Code requires it per conversation).
 
 ## Tool Result Format (`TOOL_RESULT_FORMAT`)
 

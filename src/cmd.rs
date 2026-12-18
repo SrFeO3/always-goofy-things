@@ -1431,11 +1431,15 @@ pub(crate) fn handle_restore(
         return Err(anyhow!("User cancelled the restore"));
     }
 
-    // Replace messages with restored ones
+    // Replace messages with restored ones.
     session.messages.clear();
     session.messages.extend(restored);
 
+    // Stamp the adopted ID on every message (legacy files lack per-message IDs).
     session.id = adopt_restored_id(&session.messages);
+    for msg in &mut session.messages {
+        msg.session_id.clone_from(&session.id);
+    }
 
     // --- Re-read attached file contents from disk (paths-only were persisted) ---
     {

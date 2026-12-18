@@ -100,16 +100,19 @@ struct AnthropicRequestDto {
     stream: bool,
 }
 
-/// Whether `url` targets OpenCode (`opencode.ai` or a subdomain).
-pub fn is_opencode_url(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let host = host.to_ascii_lowercase();
-    host == "opencode.ai" || host.ends_with(".opencode.ai")
+/// Gateways requiring a per-conversation session header: (domain, header).
+static SESSION_HEADERS: &[(&str, &str)] = &[
+    ("opencode.ai", "x-opencode-session"),
+    ("commandcode.ai", "CommandCode-Session-Id"),
+];
+
+/// Session header an LLM gateway requires, if any. The value is the stable
+/// per-conversation session ID. Hosts match the domain or a subdomain.
+pub fn session_header_for(url: &str) -> Option<&'static str> {
+    let host = url::Url::parse(url).ok()?.host_str()?.to_ascii_lowercase();
+    SESSION_HEADERS.iter().find_map(|&(domain, header)| {
+        (host == domain || host.ends_with(&format!(".{domain}"))).then_some(header)
+    })
 }
 
 /// Detect LLM provider from URL

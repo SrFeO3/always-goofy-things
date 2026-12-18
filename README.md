@@ -35,7 +35,7 @@ export LLM_URL="https://generativelanguage.googleapis.com/v1beta/openai/chat/com
 cargo run -- -m gemini-3.5-flash-lite
 ```
 
-Other OpenAI-compatible gateways such as OpenRouter work the same way; `--llm-provider` selects the API format (OpenAI- or Anthropic-compatible). OpenCode's proprietary required session header is sent automatically.
+Other OpenAI-compatible gateways such as OpenRouter work the same way; `--llm-provider` selects the API format (OpenAI- or Anthropic-compatible). Proprietary required session headers for OpenCode Go and Command Code are sent automatically.
 
 Try one of these queries:
 - "Who are you and what tools can you use?"

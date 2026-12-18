@@ -995,17 +995,47 @@ fn test_detect_provider_routes_deepseek_anthropic_endpoint() {
 }
 
 #[test]
-fn opencode_url_matches_host_and_subdomains_only() {
-    assert!(is_opencode_url(
-        "https://opencode.ai/inference/go/openai/v1/chat/completions"
-    ));
-    assert!(is_opencode_url(
-        "https://api.opencode.ai/v1/chat/completions"
-    ));
-    assert!(!is_opencode_url("https://opencode.ai.example.com/v1"));
-    assert!(!is_opencode_url("https://notopencode.ai/v1"));
-    assert!(!is_opencode_url("http://localhost:11434/api/chat"));
-    assert!(!is_opencode_url("not a url"));
+fn session_header_for_gateway_hosts() {
+    for (url, header) in [
+        (
+            "https://opencode.ai/inference/go/openai/v1/chat/completions",
+            "x-opencode-session",
+        ),
+        (
+            "https://api.opencode.ai/v1/chat/completions",
+            "x-opencode-session",
+        ),
+        (
+            "https://api.commandcode.ai/provider/v1/chat/completions",
+            "CommandCode-Session-Id",
+        ),
+        (
+            "https://commandcode.ai/provider/v1/models",
+            "CommandCode-Session-Id",
+        ),
+        (
+            "https://API.COMMANDCODE.AI/provider/v1/models",
+            "CommandCode-Session-Id",
+        ),
+    ] {
+        assert_eq!(session_header_for(url), Some(header), "{url}");
+    }
+}
+
+#[test]
+fn session_header_for_rejects_other_hosts() {
+    for url in [
+        "https://opencode.ai.example.com/v1",
+        "https://notopencode.ai/v1",
+        "https://commandcode.ai.example.com/provider/v1",
+        "https://notcommandcode.ai/v1",
+        "https://opencode.ai@evil.example/v1",
+        "https://api.openai.com/v1/chat/completions",
+        "http://localhost:11434/api/chat",
+        "not a url",
+    ] {
+        assert_eq!(session_header_for(url), None, "{url}");
+    }
 }
 
 // ------------------------------------------------------------------
